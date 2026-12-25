@@ -1,0 +1,156 @@
+namespace pulse.array
+
+/// A value a test expects.
+priv struct Want {
+    index: u64
+    text: Vec<u8>
+}
+
+priv fn draw(mut r: u64, below: u64) -> u64 {
+    r ^= r << 13
+    r ^= r >> 7
+    r ^= r << 17
+    (r >> 16) % below
+}
+
+/// A value: integers and texts of lengths where the form changes.
+priv fn some_text(mut r: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    match draw(mut r, 8) {
+        0 => v.push_i64(INT_MAX - 2 + draw(mut r, 5).to_i64()),
+        1 => v.push_i64(-INT_MAX - 3 + draw(mut r, 5).to_i64()),
+        2 => v.push_i64(draw(mut r, 1 << 40).to_i64()),
+        3 => v.resize_u8(250 + draw(mut r, 10), 'x'),
+        4 => v.resize_u8(draw(mut r, 1000), 'y'),
+        _ => v.resize_u8(draw(mut r, 12), 'a' + draw(mut r, 4).to_u8()),
+    }
+    v
+}
+
+priv fn put(mut want: Vec<Want>, index: u64, move text: Vec<u8>) -> bool {
+    let i: u64 = 0
+    while i < want.len() && want[i].index < index { i += 1 }
+    if i < want.len() && want[i].index == index { want[i].text = move text; return false }
+    want.insert(i, Want { index, text: move text }) ?? ()
+    true
+}
+
+priv fn drop_range(mut want: Vec<Want>, lo: u64, hi: u64) -> u64 {
+    let rest: Vec<Want> = []
+    let n: u64 = 0
+    for w in want { if w.index < lo || w.index > hi { rest.push(Want { index: w.index, text: w.text.clone() }) } else { n += 1 } }
+    want = move rest
+    n
+}
+
+/// Checks every way to read `a` against `want`, and what it counts.
+priv fn same(a: Array, want: Vec<Want>) -> bool {
+    let scratch: Vec<u8> = []
+    if a.count() != want.len() { return false }
+    if a.len() != (if want.len() == 0 { 0 } else { want[want.len() - 1].index + 1 }) { return false }
+    let at = a.at_or_after(0)
+    for w in want {
+        let .Some(x) = at else { return false }
+        if x.index != w.index || !a.value(x, mut scratch).eq(w.text) { return false }
+        let .Some(found) = a.find(w.index) else { return false }
+        if !a.value(found, mut scratch).eq(w.text) { return false }
+        at = a.next(x, false)
+    }
+    if at is .Some(_) { return false }
+    at = a.at_or_before(LAST)
+    for i in 0..want.len() {
+        let .Some(x) = at else { return false }
+        if x.index != want[want.len() - 1 - i].index { return false }
+        at = a.next(x, true)
+    }
+    if at is .Some(_) { return false }
+    let held: u64 = 0
+    let tables: u64 = 0
+    let seen = NONE
+    for c in a.chunks {
+        if c.slices.len() == 0 { return false }
+        held += c.room()
+        for s in c.slices {
+            held += s.size()
+            if s.id / FLAT_DIR != seen { seen = s.id / FLAT_DIR; tables += 1 }
+            // Never more than four words for a value.
+            if s.words.len() > pulse.cmd.most(s.n.to_u64() * 4, 8) { return false }
+        }
+    }
+    held == a.held && tables == a.tables
+}
+
+priv fn between(want: Vec<Want>, lo: u64, hi: u64) -> u64 {
+    let n: u64 = 0
+    for w in want { if w.index >= lo && w.index <= hi { n += 1 } }
+    n
+}
+
+test "random changes give the same values as a sorted list" (seed: u64) {
+    let r = seed | 1
+    for round in 0u64..10 {
+        let shape = Shape { slice: 256 << draw(mut r, 3), kmin: draw(mut r, 8), kmax: 8 + draw(mut r, 20) }
+        let a = Array.new(shape)
+        let want: Vec<Want> = []
+        // Rounds differ in how far apart the indexes are.
+        let spread: u64 = [40u64, 600, 5_000, 600_000, 1 << 60][round % 5]
+        for step in 0u64..700 {
+            let i = draw(mut r, spread)
+            let what = draw(mut r, 100)
+            if what < 50 {
+                let x = some_text(mut r)
+                let added = a.set(i, x, shape)
+                assert put(mut want, i, move x) == added
+            } else if what < 60 {
+                let n = 1 + draw(mut r, 60)
+                let j = i
+                while j < i + n {
+                    let k = a.together(j, i + n - j)
+                    a.expect(j, k, shape)
+                    for t in j..j + k {
+                        let x = some_text(mut r)
+                        let _ = a.set(t, x, shape)
+                        let _ = put(mut want, t, move x)
+                    }
+                    j += k
+                }
+            } else if what < 80 {
+                let near = if want.len() > 0 && what < 75 { want[draw(mut r, want.len())].index } else { i }
+                let gone = drop_range(mut want, near, near)
+                if a.find(near) is .Some(at) { a.remove(at, shape); assert gone == 1 } else { assert gone == 0 }
+            } else if what < 82 {
+                let hi = i + draw(mut r, spread / 4)
+                assert a.remove_range(i, hi, shape) == drop_range(mut want, i, hi)
+            } else {
+                let hi = i + draw(mut r, spread / 2)
+                assert a.count_range(i, hi) == between(want, i, hi)
+                let after = NONE
+                let before = NONE
+                for w in want { if w.index <= i { before = w.index }; if w.index >= i && after == NONE { after = w.index } }
+                assert (if a.at_or_after(i) is .Some(at) { at.index } else { NONE }) == after
+                assert (if a.at_or_before(i) is .Some(at) { at.index } else { NONE }) == before
+            }
+            if step % 20 == 0 { assert same(a, want) }
+        }
+        assert same(a, want)
+        let b = a.duplicate()
+        assert same(b, want)
+        assert a.remove_range(0, LAST, shape) == want.len()
+        assert a.count() == 0 && a.held == 0 && a.tables == 0
+        let n: u64 = 0
+        while b.count() > 0 { n += b.free_some(100) }
+        assert n == want.len()
+    }
+}
+
+test "a value at the last index takes little" {
+    let shape = Shape {}
+    let a = Array.new(shape)
+    assert a.set(LAST, b"x", shape)
+    assert a.set(0, b"y", shape)
+    assert a.len() == NONE
+    assert a.size() < 1000 * std.mem.size_of<Slice>()
+    let at = a.find(LAST) ?? return
+    assert a.next(at, false) is .None
+    assert a.count_range(0, LAST) == 2
+}

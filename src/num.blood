@@ -1418,6 +1418,87 @@ pub fn push_ext_decimal(mut out: str, x: Ext) {
     }
 }
 
+/// Appends `x` as C's `%.17Lg` prints it: 17 digits without zeros at the end, and an exponent when
+/// the number is below 0.0001 or has more than 17 digits before the point.
+pub fn push_ext_general(mut out: str, x: Ext) {
+    if x.kind == 3u8 { out.push("nan"); return }
+    if x.neg { out.push("-") }
+    if x.kind == 2u8 { out.push("inf"); return }
+    if x.kind == 0u8 || x.sig == 0u64 { out.push("0"); return }
+    // The value is `a` / 10^point, exactly.
+    let a = big_from_u64(x.sig)
+    let point: u64 = 0
+    if x.exp >= 63i32 { a.shl_bits((x.exp - 63i32).to_u64()) } else {
+        point = (63i32 - x.exp).to_u64()
+        a.mul5(point)
+    }
+    // Decimal digits, the last one first.
+    let digits: Vec<u8> = []
+    while !big_is_zero(a) {
+        let part = big_div_small(mut a, 1_000_000_000u32)
+        for _ in 0u64..9 { digits.push((part % 10u32).to_u8()); part /= 10u32 }
+    }
+    while digits.len() > 1u64 && digits[digits.len() - 1u64] == 0u8 { digits.truncate(digits.len() - 1u64) }
+    let n = digits.len()
+    let exp = n.to_i64() - 1i64 - point.to_i64()
+    // The first 17, the first one first, rounded to even.
+    let d: Vec<u8> = []
+    for i in 0..n { if i < 17u64 { d.push(digits[n - 1u64 - i]) } }
+    if n > 17u64 {
+        let next = digits[n - 18u64]
+        let more = false
+        for i in 0..n - 18u64 { if digits[i] != 0u8 { more = true; break } }
+        if next > 5u8 || next == 5u8 && (more || d[16] % 2u8 == 1u8) {
+            let i: u64 = 17
+            while i > 0u64 && d[i - 1u64] == 9u8 { i -= 1u64; d[i] = 0u8 }
+            if i > 0u64 { d[i - 1u64] += 1u8 } else { d[0] = 1u8; exp += 1i64 }
+        }
+    }
+    while d.len() > 1u64 && d[d.len() - 1u64] == 0u8 { d.truncate(d.len() - 1u64) }
+    if exp < -4i64 || exp >= 17i64 {
+        push_ascii(mut out, 48u8 + d[0])
+        if d.len() > 1u64 { out.push(".") }
+        for i in 1..d.len() { push_ascii(mut out, 48u8 + d[i]) }
+        out.push(if exp < 0i64 { "e-" } else { "e+" })
+        let e = if exp < 0i64 { 0i64 - exp } else { exp }
+        if e < 10i64 { out.push("0") }
+        out.push_i64(e)
+        return
+    }
+    if exp < 0i64 {
+        out.push("0.")
+        for _ in 1i64..0i64 - exp { out.push("0") }
+        for x in d { push_ascii(mut out, 48u8 + x) }
+        return
+    }
+    let whole = exp.to_u64() + 1u64
+    for i in 0..whole { push_ascii(mut out, 48u8 + (if i < d.len() { d[i] } else { 0u8 })) }
+    if d.len() > whole { out.push(".") }
+    for i in whole..d.len() { push_ascii(mut out, 48u8 + d[i]) }
+}
+
+/// Whether `a` is below `b`. Neither is one that is not a number.
+pub fn Ext.below(a: Ext, b: Ext) -> bool {
+    if a.kind == 0u8 && b.kind == 0u8 { return false }
+    let (na, nb) = (a.neg && a.kind != 0u8, b.neg && b.kind != 0u8)
+    if na != nb { return na }
+    // Which one is further from zero.
+    let order = if a.kind != b.kind { if a.kind < b.kind { -1i32 } else { 1i32 } } else if a.kind != 1u8 { 0i32 } else if a.exp != b.exp {
+        if a.exp < b.exp { -1i32 } else { 1i32 }
+    } else if a.sig < b.sig { -1i32 } else if a.sig > b.sig { 1i32 } else { 0i32 }
+    if na { order > 0i32 } else { order < 0i32 }
+}
+
+/// The whole part of `x`, if it fits.
+pub fn Ext.whole(x: Ext) -> Option<i64> {
+    if x.kind == 0u8 { return .Some(0i64) }
+    if x.kind != 1u8 || x.exp > 63i32 { return .None }
+    if x.exp < 0i32 { return .Some(0i64) }
+    let v = x.sig >> (63i32 - x.exp).to_u64()
+    if x.exp == 63i32 { return if x.neg && v == 1u64 << 63u64 { .Some(-9_223_372_036_854_775_807i64 - 1i64) } else { .None } }
+    .Some(if x.neg { 0i64 - v.to_i64() } else { v.to_i64() })
+}
+
 /// Divides a Big by a small divisor, returning the remainder and mutating in place.
 @overflow(wrap)
 priv fn big_div_small(mut a: Big, d: u32) -> u32 {
