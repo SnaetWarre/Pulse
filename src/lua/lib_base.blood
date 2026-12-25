@@ -1,0 +1,617 @@
+/// Lua 5.1 base library (without print, dofile, loadfile).
+namespace pulse.lua
+
+pub fn bad_arg(idx: u64, fname: str, detail: str) -> LuaError {
+    LuaError.Fail { msg: "bad argument #$idx to '$fname' ($detail)" }
+}
+
+pub fn bad_type(idx: u64, fname: str, expected: str, v: Value) -> LuaError {
+    let tn = value_type_name(v)
+    bad_arg(idx, fname, "$expected expected, got $tn")
+}
+
+pub fn arg_at(args: [Value], i: u64) -> Value {
+    if i < args.len() { args[i] } else { Value.Nil }
+}
+
+pub fn check_table(idx: u64, fname: str, v: Value) -> u32 fails { LuaError } {
+    match v {
+        .Table(t) => t,
+        _ => fail bad_type(idx, fname, "table", v),
+    }
+}
+
+pub fn check_number<H>(vm: Lua<H>, idx: u64, fname: str, v: Value) -> f64 fails { LuaError } {
+    match to_number(vm.heap, v) {
+        .Some(x) => x,
+        .None => fail bad_type(idx, fname, "number", v),
+    }
+}
+
+pub fn check_int<H>(vm: Lua<H>, idx: u64, fname: str, v: Value) -> i64 fails { LuaError } {
+    let x = check_number(vm, idx, fname, v)?
+    x.to_i64()
+}
+
+pub fn check_string_value<H>(mut vm: Lua<H>, idx: u64, fname: str, v: Value) -> Value fails { LuaError } {
+    match v {
+        .Str(_) => v,
+        .Num(x) => Value.Str(Heap.alloc_str_vec(mut vm.heap, fmt_number(x))?),
+        _ => fail bad_type(idx, fname, "string", v),
+    }
+}
+
+fn frame_location<H>(vm: Lua<H>, tid: u32, level: u32, fallback_line: u32) -> (str, u32) {
+    let nf = vm.heap.exec_frames.len()
+    if level == 0u32 { return ("", 0u32) }
+    let lv = level.to_u64()
+    if lv > nf { return ("", fallback_line) }
+    let fi = nf - lv
+    let frame = vm.heap.exec_frames[fi]
+    let pid = vm.heap.funcs[frame.func.to_u64()].proto
+    let src = vm.heap.protos[pid.to_u64()].source.clone()
+    let lines = vm.heap.protos[pid.to_u64()].lines
+    let ln = fallback_line
+    if lines.len() > 0u64 {
+        let pc = frame.pc.to_u64()
+        let at = if pc > 0u64 { pc - 1u64 } else { 0u64 }
+        ln = if at < lines.len() { lines[at] } else { lines[lines.len() - 1u64] }
+    }
+    (src, ln)
+}
+
+pub fn raise_error<H>(mut vm: Lua<H>, tid: u32, level: u32, msg: Value, fallback_line: u32) -> LuaError {
+    match msg {
+        .Str(sid) => {
+            if level == 0u32 { return LuaError.Throw(msg) }
+            let (src, ln) = frame_location(vm, tid, level, fallback_line)
+            if src.len() == 0u64 { return LuaError.Throw(msg) }
+            let body = vm.heap.strs[sid.to_u64()].bytes.view_of()
+            let b = std.bytes.Bytes.with_capacity(src.len + 16u64 + body.len)
+            b.push_str(src)
+            b.push_byte(58u8)
+            b.push_u64(ln.to_u64())
+            b.push_str(": ")
+            b.push_bytes(body)
+            let bytes = b.into_vec()
+            match try { Result<u32, LuaError>.Ok(Heap.alloc_str_vec(mut vm.heap, move bytes)?) } catch { e => Result<u32, LuaError>.Err(e) } {
+                .Ok(id) => LuaError.Throw(Value.Str(id)),
+                .Err(e) => e,
+            }
+        },
+        _ => LuaError.Throw(msg),
+    }
+}
+
+pub fn native_func<H>(mut vm: Lua<H>, nid: u32) -> Value fails { LuaError } {
+    let fid = Heap.alloc_native(mut vm.heap, nid)?
+    Value.Func(fid)
+}
+
+fn caller_line<H>(vm: Lua<H>, tid: u32, fallback: u32) -> u32 {
+    let (_, ln) = frame_location(vm, tid, 1u32, fallback)
+    ln
+}
+
+fn base_assert<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let v = arg_at(args, 0u64)
+    if value_truthy(v) {
+        let out: Vec<Value> = Vec.with_capacity(args.len())
+        let i: u64 = 0u64
+        while i < args.len() { out.push(args[i]); i += 1u64 }
+        return out
+    }
+    let msg = coerce_error_value(mut vm, if args.len() > 1u64 && !(args[1] is .Nil) {
+        args[1]
+    } else {
+        Value.Str(Heap.alloc_str(mut vm.heap, b"assertion failed!")?)
+    })?
+    let level: u32 = if args.len() > 1u64 && !(args[1] is .Nil) { 2u32 } else { 1u32 }
+    fail raise_error(mut vm, tid, level, msg, line)
+}
+
+fn base_error<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let msg = coerce_error_value(mut vm, arg_at(args, 0u64))?
+    let level: u32 = 1u32
+    if args.len() > 1u64 && !(args[1] is .Nil) {
+        let lv = check_int(vm, 2u64, "error", args[1])?
+        level = if lv < 0i64 { 0u32 } else { lv.to_u32() }
+    }
+    fail raise_error(mut vm, tid, level, msg, line)
+    []
+}
+
+fn coerce_error_value<H>(mut vm: Lua<H>, v: Value) -> Value fails { LuaError } {
+    match v {
+        .Num(x) => {
+            let b = fmt_number(x)
+            Value.Str(Heap.alloc_str_vec(mut vm.heap, b)?)
+        },
+        _ => v,
+    }
+}
+
+fn fix_direct_c_error<H>(mut vm: Lua<H>, ev: Value) -> Value {
+    match ev {
+        .Str(id) => {
+            let bs = vm.heap.strs[id.to_u64()].bytes.clone()
+            let start_bad = bs.len() >= 14u64 && bs[0] == 98u8 && bs[1] == 97u8 && bs[2] == 100u8 && bs[3] == 32u8 && bs[4] == 97u8 && bs[5] == 114u8 && bs[6] == 103u8 && bs[7] == 117u8 && bs[8] == 109u8 && bs[9] == 101u8 && bs[10] == 110u8 && bs[11] == 116u8 && bs[12] == 32u8 && bs[13] == 35u8
+            if !start_bad { return ev }
+            // find " to '" then replace up to closing quote
+            let out: Vec<u8> = Vec.with_capacity(bs.len())
+            let i: u64 = 0u64
+            while i < bs.len() {
+                if i + 5u64 <= bs.len() && bs[i] == 32u8 && bs[i + 1u64] == 116u8 && bs[i + 2u64] == 111u8 && bs[i + 3u64] == 32u8 && bs[i + 4u64] == 39u8 {
+                    out.push_bytes(bs[0..i])
+                    out.push_bytes(b" to '?'")
+                    let j = i + 5u64
+                    while j < bs.len() && bs[j] != 39u8 { j += 1u64 }
+                    if j < bs.len() { j += 1u64 }
+                    while j < bs.len() { out.push_byte(bs[j]); j += 1u64 }
+                    let r: Result<u32, LuaError> = try { .Ok(Heap.alloc_str_vec(mut vm.heap, out)?) } catch { e => .Err(e) }
+                    match r { .Ok(nid) => return Value.Str(nid), .Err(_) => return ev }
+                }
+                i += 1u64
+            }
+            ev
+        },
+        _ => ev,
+    }
+}
+
+fn base_pcall<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    if args.len() == 0u64 { fail bad_arg(1u64, "pcall", "value expected") }
+    let f = args[0]
+    let callargs: Vec<Value> = Vec.with_capacity(args.len() - 1u64)
+    let i: u64 = 1u64
+    while i < args.len() { callargs.push(args[i]); i += 1u64 }
+    let rr: Result<Vec<Value>, LuaError> = try {
+        .Ok(call_sync(mut vm, tid, f, callargs.view_of(), 0u64, 0u32)?)
+    } catch { e => .Err(e) }
+    let out: Vec<Value> = []
+    match rr {
+        .Ok(vals) => {
+            out.push(Value.Bool(true))
+            let k: u64 = 0u64
+            while k < vals.len() { out.push(vals[k]); k += 1u64 }
+        },
+        .Err(e) => {
+            match e {
+                .Throw(ev) => { out.push(Value.Bool(false)); out.push(fix_direct_c_error(mut vm, ev)) },
+                .Yield => fail LuaError.Yield,
+                other => { out.push(Value.Bool(false)); out.push(Value.Str(Heap.alloc_str(mut vm.heap, b"error")?)) ; let _ = other },
+            }
+        },
+    }
+    out
+}
+
+fn base_xpcall<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    if args.len() < 2u64 { fail bad_arg(2u64, "xpcall", "value expected") }
+    let f = args[0]
+    let handler = args[1]
+    let rr: Result<Vec<Value>, LuaError> = try {
+        .Ok(call_sync(mut vm, tid, f, [], 0u64, 0u32)?)
+    } catch { e => .Err(e) }
+    let out: Vec<Value> = []
+    match rr {
+        .Ok(vals) => {
+            out.push(Value.Bool(true))
+            let k: u64 = 0u64
+            while k < vals.len() { out.push(vals[k]); k += 1u64 }
+        },
+        .Err(e) => {
+            match e {
+                .Throw(ev) => {
+                    let fev = fix_direct_c_error(mut vm, ev)
+                    let hargs: [Value; 1] = [fev]
+                    let hv: [Value] = hargs
+                    let hr = call_sync(mut vm, tid, handler, hv, 1u64, 0u32)?
+                    out.push(Value.Bool(false))
+                    if hr.len() > 0u64 { out.push(hr[0]) } else { out.push(Value.Nil) }
+                },
+                .Yield => fail LuaError.Yield,
+                other => { let _ = other; fail LuaError.Memory },
+            }
+        },
+    }
+    out
+}
+
+fn base_loadstring<H>(mut vm: Lua<H>, tid: u32, args: [Value], call_line: u32, is_load: bool) -> Vec<Value> fails { LuaError } {
+    let _ = tid
+    let fname = if is_load { "load" } else { "loadstring" }
+    if args.len() == 0u64 { fail bad_arg(1u64, fname, "string expected, got no value") }
+    let src_opt: Option<Vec<u8>> = .None
+    match args[0] {
+        .Str(id) => {
+            let bytes = vm.heap.strs[id.to_u64()].bytes.clone()
+            src_opt = .Some(bytes)
+        },
+        .Num(_) => {
+            let sv = check_string_value(mut vm, 1u64, fname, args[0])?
+            let id = match sv { .Str(x) => x, _ => 0u32 }
+            let bytes = vm.heap.strs[id.to_u64()].bytes.clone()
+            src_opt = .Some(bytes)
+        },
+        .Func(_) => {
+            if !is_load { fail bad_type(1u64, fname, "string", args[0]) }
+            let reader = args[0]
+            let acc: Vec<u8> = []
+            loop {
+                let r: Result<Vec<Value>, LuaError> = try {
+                    .Ok(call_sync(mut vm, tid, reader, [], 1u64, call_line)?)
+                } catch { e => .Err(e) }
+                match r {
+                    .Err(e) => {
+                        match e {
+                            .Throw(ev) => {
+                                let out: Vec<Value> = []
+                                out.push(Value.Nil)
+                                out.push(ev)
+                                return out
+                            },
+                            .Yield => fail LuaError.Yield,
+                            other => fail other,
+                        }
+                    },
+                    .Ok(vals) => {
+                        let rv = if vals.len() > 0u64 { vals[0] } else { Value.Nil }
+                        match rv {
+                            .Nil => break,
+                            .Str(id) => {
+                                let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+                                if bs.len() == 0u64 { break }
+                                acc.push_bytes(bs)
+                            },
+                            _ => break,
+                        }
+                    },
+                }
+            }
+            src_opt = .Some(acc.clone())
+        },
+        _ => fail bad_type(1u64, fname, "string", args[0]),
+    }
+    let src_bytes = match src_opt { .Some(v) => v, .None => [] }
+    // chunk name handling
+    let chunk_name: str = ""
+    let custom = false
+    if args.len() > 1u64 && !(args[1] is .Nil) {
+        let nv = check_string_value(mut vm, 2u64, fname, args[1])?
+        let nid = match nv { .Str(x) => x, _ => 0u32 }
+        let raw = vm.heap.strs[nid.to_u64()].bytes.view_of()
+        if raw.len() > 0u64 && raw[0] == 61u8 { // '='
+            let tail = raw[1..raw.len()].to_vec()
+            let sres: Result<str, std.Malformed> = try { .Ok(std.text.from_utf8(tail)?) } catch { e => .Err(e) }
+            match sres {
+                .Ok(s) => { chunk_name = s },
+                .Err(_m) => { chunk_name = "" },
+            }
+            custom = true
+        } else if raw.len() > 0u64 && raw[0] == 64u8 { // '@'
+            let tail = raw[1..raw.len()].to_vec()
+            let sres: Result<str, std.Malformed> = try { .Ok(std.text.from_utf8(tail)?) } catch { e => .Err(e) }
+            match sres {
+                .Ok(s) => { chunk_name = s },
+                .Err(_m) => { chunk_name = "" },
+            }
+            custom = true
+        } else {
+            let show = display_bytes(raw, 45u64)
+            chunk_name = "[string \"$show\"]"
+            custom = true
+        }
+    }
+    if !custom {
+        let show = display_bytes(src_bytes.view_of(), 45u64)
+        chunk_name = "[string \"$show\"]"
+    }
+    let ar: Result<Ast, SyntaxError> = try { .Ok(parse_chunk(src_bytes.view_of(), chunk_name)?) } catch { e => .Err(e) }
+    let ast = match ar {
+        .Err(se) => {
+            let msg = format_syntax_error(se, chunk_name)
+            let out: Vec<Value> = []
+            out.push(Value.Nil)
+            out.push(Value.Str({ let bs: [u8] = msg; Heap.alloc_str(mut vm.heap, bs)? }))
+            return out
+        },
+        .Ok(a) => a,
+    }
+    let cr: Result<u32, SyntaxError> = try {
+        .Ok(compile_chunk(mut vm.heap, move ast, chunk_name, "main")?)
+    } catch {
+        SyntaxError.Message { line, msg } => .Err(SyntaxError.Message { line, msg }),
+        e => fail e,
+    }
+    let pid = match cr {
+        .Ok(p) => p,
+        .Err(se) => {
+            let msg = format_syntax_error(se, chunk_name)
+            let out: Vec<Value> = []
+            out.push(Value.Nil)
+            out.push(Value.Str({ let bs: [u8] = msg; Heap.alloc_str(mut vm.heap, bs)? }))
+            return out
+        },
+    }
+    let fid = Heap.alloc_func_lua(mut vm.heap, pid, [])?
+    let out: Vec<Value> = []
+    out.push(Value.Func(fid))
+    out
+}
+
+pub fn format_syntax_error(e: SyntaxError, chunk: str) -> str {
+    match e {
+        .Message { line, msg } => "$chunk:$line: $msg",
+    }
+}
+
+fn base_tonumber<H>(mut vm: Lua<H>, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let _ = line
+    let out: Vec<Value> = []
+    if args.len() == 0u64 { fail bad_arg(1u64, "tonumber", "value expected") }
+    let v = args[0]
+    if args.len() > 1u64 && !(args[1] is .Nil) {
+        let basef = check_number(vm, 2u64, "tonumber", args[1])?
+        let base = basef.to_i64()
+        if base < 2i64 || base > 36i64 {
+            fail bad_arg(2u64, "tonumber", "base out of range")
+        }
+        let sv = check_string_value(mut vm, 1u64, "tonumber", v)?
+        let sid = match sv { .Str(x) => x, _ => 0u32 }
+        let bytes = vm.heap.strs[sid.to_u64()].bytes.view_of()
+        match parse_int_base(bytes, base.to_u32()) {
+            .Some(x) => out.push(Value.Num(x)),
+            .None => out.push(Value.Nil),
+        }
+        return out
+    }
+    match v {
+        .Num(_) => out.push(v),
+        .Str(id) => {
+            let bytes = vm.heap.strs[id.to_u64()].bytes.view_of()
+            match str_to_num(bytes) {
+                .Some(x) => out.push(Value.Num(x)),
+                .None => out.push(Value.Nil),
+            }
+        },
+        _ => out.push(Value.Nil),
+    }
+    out
+}
+
+fn parse_int_base(bytes: [u8], base: u32) -> Option<f64> {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let j: u64 = n
+    while i < j && is_ws(bytes[i]) { i += 1u64 }
+    while j > i && is_ws(bytes[j - 1u64]) { j -= 1u64 }
+    if i >= j { return .None }
+    let neg = false
+    if bytes[i] == 45u8 || bytes[i] == 43u8 {
+        neg = bytes[i] == 45u8
+        i += 1u64
+    }
+    if i >= j { return .None }
+    let acc: f64 = 0.0
+    let any = false
+    while i < j {
+        let c = lower_ascii(bytes[i])
+        let d: i32 = 0i32
+        if c >= 48u8 && c <= 57u8 { d = (c - 48u8).to_i32() }
+        else if c >= 97u8 && c <= 122u8 { d = (c - 97u8).to_i32() + 10i32 }
+        else { return .None }
+        if d < 0 || d >= base.to_i32() { return .None }
+        any = true
+        acc = acc * base.to_f64() + d.to_f64()
+        i += 1u64
+    }
+    if !any { return .None }
+    .Some(if neg { -acc } else { acc })
+}
+
+pub fn base_call<H>(mut vm: Lua<H>, tid: u32, nid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let out: Vec<Value> = []
+    if nid == NID_ASSERT { return base_assert(mut vm, tid, args, line)? }
+    if nid == NID_ERROR { return base_error(mut vm, tid, args, line)? }
+    if nid == NID_PCALL { return base_pcall(mut vm, tid, args, line)? }
+    if nid == NID_XPCALL { return base_xpcall(mut vm, tid, args, line)? }
+    if nid == NID_LOADSTRING { return base_loadstring(mut vm, tid, args, line, false)? }
+    if nid == NID_LOAD { return base_loadstring(mut vm, tid, args, line, true)? }
+    if nid == NID_TONUMBER { return base_tonumber(mut vm, args, line)? }
+    if nid == NID_TOSTRING {
+        if args.len() == 0u64 { fail bad_arg(1u64, "tostring", "value expected") }
+        let s = tostring_value(mut vm, tid, args[0], line)?
+        out.push(s)
+        return out
+    }
+    if nid == NID_TYPE {
+        if args.len() == 0u64 { fail bad_arg(1u64, "type", "value expected") }
+        let nm = value_type_name(args[0])
+        out.push(Value.Str({ let bs: [u8] = nm; Heap.alloc_str(mut vm.heap, bs)? }))
+        return out
+    }
+    if nid == NID_RAWGET {
+        let t = check_table(1u64, "rawget", arg_at(args, 0u64))?
+        let k = arg_at(args, 1u64)
+        out.push(table_get(vm.heap, t, k))
+        return out
+    }
+    if nid == NID_RAWSET {
+        let t = check_table(1u64, "rawset", arg_at(args, 0u64))?
+        let k = arg_at(args, 1u64)
+        let v = arg_at(args, 2u64)
+        table_set_raw(mut vm.heap, t, k, v)?
+        out.push(Value.Table(t))
+        return out
+    }
+    if nid == NID_RAWEQUAL {
+        let a = arg_at(args, 0u64)
+        let b = arg_at(args, 1u64)
+        out.push(Value.Bool(value_raw_equal(vm.heap, a, b)))
+        return out
+    }
+    if nid == NID_NEXT {
+        let t = check_table(1u64, "next", arg_at(args, 0u64))?
+        let k = arg_at(args, 1u64)
+        let nxt: Option<(Value, Value)> = try { table_next(vm.heap, t, k)? } catch {
+            LuaError.Fail { msg } => {
+                let _ = msg
+                let eid = Heap.alloc_str(mut vm.heap, b"invalid key to 'next'")?
+                fail LuaError.Throw(Value.Str(eid))
+            },
+            e => fail e,
+        }
+        match nxt {
+            .Some((nk, nv)) => { out.push(nk); out.push(nv) },
+            .None => {},
+        }
+        return out
+    }
+    if nid == NID_PAIRS {
+        let t = check_table(1u64, "pairs", arg_at(args, 0u64))?
+        let f = native_func(mut vm, NID_NEXT)?
+        out.push(f)
+        out.push(Value.Table(t))
+        out.push(Value.Nil)
+        return out
+    }
+    if nid == NID_IPAIRS {
+        let t = arg_at(args, 0u64)
+        let _ = check_table(1u64, "ipairs", t)?
+        let f = native_func(mut vm, NID_IPAIRS_AUX)?
+        out.push(f)
+        out.push(t)
+        out.push(Value.Num(0.0))
+        return out
+    }
+    if nid == NID_IPAIRS_AUX {
+        let t = check_table(1u64, "ipairs", arg_at(args, 0u64))?
+        let iv = arg_at(args, 1u64)
+        let i = match to_number(vm.heap, iv) { .Some(x) => x.to_i64(), .None => 0i64 } + 1i64
+        let v = table_get_raw(vm.heap, t, Value.Num(i.to_f64()))
+        match v {
+            .Some(x) => { out.push(Value.Num(i.to_f64())); out.push(x) },
+            .None => {},
+        }
+        return out
+    }
+    if nid == NID_SELECT {
+        if args.len() == 0u64 { fail bad_arg(1u64, "select", "number expected, got no value") }
+        match args[0] {
+            .Str(id) => {
+                let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+                if bs.len() == 1u64 && bs[0] == 35u8 {
+                    out.push(Value.Num((args.len() - 1u64).to_f64()))
+                    return out
+                }
+                fail bad_arg(1u64, "select", "invalid option")
+            },
+            _ => {
+                let nf = check_number(vm, 1u64, "select", args[0])?
+                let n = nf.to_i64()
+                let total = (args.len() - 1u64).to_i64()
+                if n < 0i64 { n = total + n + 1i64 }
+                if n < 1i64 { fail bad_arg(1u64, "select", "index out of range") }
+                let k = n.to_u64()
+                while k <= args.len() - 1u64 {
+                    out.push(args[k])
+                    k += 1u64
+                }
+                return out
+            },
+        }
+    }
+    if nid == NID_GETMETATABLE {
+        let v = arg_at(args, 0u64)
+        match get_metatable_of(vm, v) {
+            .None => out.push(Value.Nil),
+            .Some(meta) => {
+                let protected = table_get_raw(vm.heap, meta, Value.Str(vm.mm.metatable))
+                match protected {
+                    .Some(pv) => out.push(pv),
+                    .None => out.push(Value.Table(meta)),
+                }
+            },
+        }
+        return out
+    }
+    if nid == NID_SETMETATABLE {
+        let t = check_table(1u64, "setmetatable", arg_at(args, 0u64))?
+        let mv = arg_at(args, 1u64)
+        match table_get_meta(vm.heap, t) {
+            .Some(meta) => {
+                if !(table_get_raw(vm.heap, meta, Value.Str(vm.mm.metatable)) is .None) {
+                    fail LuaError.Fail { msg: "cannot change a protected metatable" }
+                }
+            },
+            .None => {},
+        }
+        match mv {
+            .Nil => table_set_meta(mut vm.heap, t, .None),
+            .Table(mt) => table_set_meta(mut vm.heap, t, .Some(mt)),
+            _ => fail bad_arg(2u64, "setmetatable", "nil or table expected"),
+        }
+        out.push(Value.Table(t))
+        return out
+    }
+    if nid == NID_UNPACK {
+        let t = check_table(1u64, "unpack", arg_at(args, 0u64))?
+        let i0: i64 = if args.len() > 1u64 && !(args[1] is .Nil) {
+            check_int(vm, 2u64, "unpack", args[1])?
+        } else { 1i64 }
+        let j0: i64 = if args.len() > 2u64 && !(args[2] is .Nil) {
+            check_int(vm, 3u64, "unpack", args[2])?
+        } else { table_length(vm.heap, t).to_i64() }
+        if i0 <= j0 {
+            if i0 < -1_000_000i64 || j0 > 1_000_000i64 { fail LuaError.Fail { msg: "too many results to unpack" } }
+            let count = (j0 - i0 + 1i64).to_u64()
+            if count > 8000u64 { fail LuaError.Fail { msg: "too many results to unpack" } }
+            let i = i0
+            while i <= j0 {
+                out.push(table_get(vm.heap, t, Value.Num(i.to_f64())))
+                i += 1i64
+            }
+        }
+        return out
+    }
+    if nid == NID_COLLECTGARBAGE {
+        let opt: str = if args.len() > 0u64 {
+            match args[0] {
+                .Str(id) => {
+                    let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+                    try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => "collect" }
+                },
+                _ => "collect",
+            }
+        } else { "collect" }
+        if opt == "count" {
+            out.push(Value.Num(vm.heap.total_bytes.to_f64() / 1024.0))
+        } else if opt == "step" {
+            Lua.collect_now(mut vm)
+            out.push(Value.Bool(true))
+        } else if opt == "collect" {
+            Lua.collect_now(mut vm)
+            out.push(Value.Num(0.0))
+        } else {
+            out.push(Value.Num(0.0))
+        }
+        return out
+    }
+    if nid == NID_GCINFO {
+        out.push(Value.Num(vm.heap.total_bytes.to_f64() / 1024.0))
+        return out
+    }
+    if nid == NID_GLOBAL_INDEX {
+        let k = arg_at(args, 1u64)
+        let name = match k {
+            .Str(id) => {
+                let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+                display_bytes(bs, 100u64)
+            },
+            _ => "?",
+        }
+        fail LuaError.Fail { msg: "Script attempted to access nonexistent global variable '$name'" }
+    }
+    out
+}

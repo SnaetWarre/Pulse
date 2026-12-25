@@ -1,0 +1,15 @@
+/// Lua os library reduced to os.clock as Redis exposes it.
+namespace pulse.lua
+
+pub fn os_call<H>(mut vm: Lua<H>, nid: u32, args: [Value], line: u32) -> Vec<Value> {
+    let _ = args
+    let _ = line
+    let out: Vec<Value> = []
+    if nid == NID_OS_CLOCK {
+        let f = vm.clock_hook
+        let t = f()
+        out.push(Value.Num(t))
+        return out
+    }
+    out
+}

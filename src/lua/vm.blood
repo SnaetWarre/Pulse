@@ -1,0 +1,2100 @@
+/// Lua 5.1 virtual machine: frames, calls, operators, metamethods and errors.
+namespace pulse.lua
+
+pub struct MetaNames {
+    pub index: u32
+    pub newindex: u32
+    pub call: u32
+    pub tostring: u32
+    pub add: u32
+    pub sub: u32
+    pub mul: u32
+    pub div: u32
+    pub mod: u32
+    pub pow: u32
+    pub unm: u32
+    pub concat: u32
+    pub len: u32
+    pub eq: u32
+    pub lt: u32
+    pub le: u32
+    pub metatable: u32
+}
+
+pub struct Lua<H> {
+    pub heap: Heap
+    pub stack: Vec<Value>
+    pub host: H
+    pub host_hook: fn(mut H, mut Heap, u32, move Vec<Value>) -> Vec<Value>
+    pub step_hook: fn(mut H, u64) -> bool
+    pub clock_hook: fn() -> f64
+    pub mm: MetaNames
+    pub rng: u64
+    pub cjson_encode_max_depth: u64
+    pub cjson_decode_max_depth: u64
+    pub cjson_encode_sparse: bool
+    pub cjson_sparse_ratio: u64
+    pub cjson_sparse_safe: u64
+    pub cjson_number_precision: u64
+    pub cjson_keep_buffer: bool
+    pub cjson_encode_invalid: bool
+    pub cjson_decode_invalid: bool
+    pub cjson_decode_array_mt: bool
+    pub steps: u64
+    pub step_interval: u64
+    pub step_limit: u64
+    pub native_depth: u32
+    pub max_frames: u64
+    pub last_line: u32
+    pub step_countdown: u64
+    pub ret_count: u32
+}
+
+pub const NID_YIELD: u32 = 900u32
+pub const MAX_NATIVE_DEPTH: u32 = 200u32
+pub const MAX_STACK_VALUES: u64 = 1_000_000u64
+pub const STACK_SLACK: u64 = 260u64
+
+fn pin_str(mut heap: Heap, bytes: [u8]) -> u32 fails { LuaError } {
+    let id = Heap.alloc_str(mut heap, bytes)?
+    let idx = Heap.root(mut heap, Value.Str(id))
+    let _ = idx
+    id
+}
+
+pub fn Lua.new<H>(
+    move host: H,
+    host_hook: fn(mut H, mut Heap, u32, move Vec<Value>) -> Vec<Value>,
+    step_hook: fn(mut H, u64) -> bool,
+    clock_hook: fn() -> f64,
+) -> Lua<H> fails { LuaError } {
+    let heap0 = Heap.new()
+    let heap = heap0
+    let mm = MetaNames {
+        index: pin_str(mut heap, b"__index")?,
+        newindex: pin_str(mut heap, b"__newindex")?,
+        call: pin_str(mut heap, b"__call")?,
+        tostring: pin_str(mut heap, b"__tostring")?,
+        add: pin_str(mut heap, b"__add")?,
+        sub: pin_str(mut heap, b"__sub")?,
+        mul: pin_str(mut heap, b"__mul")?,
+        div: pin_str(mut heap, b"__div")?,
+        mod: pin_str(mut heap, b"__mod")?,
+        pow: pin_str(mut heap, b"__pow")?,
+        unm: pin_str(mut heap, b"__unm")?,
+        concat: pin_str(mut heap, b"__concat")?,
+        len: pin_str(mut heap, b"__len")?,
+        eq: pin_str(mut heap, b"__eq")?,
+        lt: pin_str(mut heap, b"__lt")?,
+        le: pin_str(mut heap, b"__le")?,
+        metatable: pin_str(mut heap, b"__metatable")?,
+    }
+    Lua {
+        heap,
+        stack: [],
+        host,
+        host_hook,
+        step_hook,
+        clock_hook,
+        mm,
+        rng: 0x9e3779b97f4a7c15u64,
+        cjson_encode_max_depth: 1000u64,
+        cjson_decode_max_depth: 1000u64,
+        cjson_encode_sparse: false,
+        cjson_sparse_ratio: 2u64,
+        cjson_sparse_safe: 10u64,
+        cjson_number_precision: 14u64,
+        cjson_keep_buffer: true,
+        cjson_encode_invalid: false,
+        cjson_decode_invalid: true,
+        cjson_decode_array_mt: false,
+        steps: 0u64,
+        step_interval: 1000u64,
+        step_limit: 0u64,
+        native_depth: 0u32,
+        max_frames: 20000u64,
+        last_line: 1u32,
+        step_countdown: 1000u64,
+        ret_count: 0u32,
+    }
+}
+
+@inline
+pub fn Lua.collect_now<H>(mut vm: Lua<H>) {
+    let n = vm.stack.len()
+    let ex: Vec<Value> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        ex.push(vm.stack[i])
+        i += 1u64
+    }
+    let old = std.mem.replace<Vec<Value>>(mut vm.heap.gc_extra, ex)
+    let _ = old
+    Heap.collect(mut vm.heap)
+    let old2 = std.mem.replace<Vec<Value>>(mut vm.heap.gc_extra, [])
+    let _ = old2
+}
+
+fn ensure_stack<H>(mut vm: Lua<H>, tid: u32, n: u64) fails { LuaError } {
+    if n > MAX_STACK_VALUES { fail LuaError.Fail { msg: "stack overflow" } }
+    let target = n + STACK_SLACK
+    let spare = if target > vm.stack.len() { target - vm.stack.len() } else { 0u64 }
+    vm.stack.reserve(spare)
+    while vm.stack.len() < target {
+        vm.stack.push(Value.Nil)
+    }
+}
+
+fn truncate_stack<H>(mut vm: Lua<H>, tid: u32, n: u64) {
+    if vm.stack.len() > n {
+        vm.stack.truncate(n)
+    }
+}
+
+fn current_source<H>(vm: Lua<H>, tid: u32) -> str {
+    let nf = vm.heap.exec_frames.len()
+    if nf == 0u64 { return "user_script" }
+    let fid = vm.heap.exec_frames[nf - 1u64].func
+    let pid = vm.heap.funcs[fid.to_u64()].proto
+    vm.heap.protos[pid.to_u64()].source.clone()
+}
+
+fn format_error<H>(mut vm: Lua<H>, tid: u32, use_line: u32, msg: str) -> LuaError {
+    let b = std.bytes.Bytes.with_capacity(64u64 + msg.len)
+    if use_line > 0u32 {
+        let src = current_source(vm, tid)
+        b.push_str(src)
+        b.push_byte(58u8)
+        b.push_u64(use_line.to_u64())
+        b.push_str(": ")
+    }
+    b.push_str(msg)
+    let bytes = b.into_vec()
+    let r: Result<u32, LuaError> = try { .Ok(Heap.alloc_str_vec(mut vm.heap, move bytes)?) } catch { e => .Err(e) }
+    match r {
+        .Ok(id) => LuaError.Throw(Value.Str(id)),
+        .Err(e) => e,
+    }
+}
+
+fn normalize_error<H>(mut vm: Lua<H>, tid: u32, line: u32, move e: LuaError) -> LuaError {
+    match e {
+        .Fail { msg } => format_error(mut vm, tid, line, msg),
+        .Memory => format_error(mut vm, tid, line, "not enough memory"),
+        .TableNil => format_error(mut vm, tid, line, "table index is nil"),
+        .TableNaN => format_error(mut vm, tid, line, "table index is NaN"),
+        .Readonly => format_error(mut vm, tid, line, "Attempt to modify a readonly table"),
+        other => other,
+    }
+}
+
+fn hint_label<H>(vm: Lua<H>, tid: u32) -> str {
+    let nf = vm.heap.exec_frames.len()
+    if nf == 0u64 { return "" }
+    let fi = nf - 1u64
+    let frame = vm.heap.exec_frames[fi]
+    let pc = frame.pc
+    if pc == 0u32 { return "" }
+    let target_pc = pc - 1u32
+    let pid = vm.heap.funcs[frame.func.to_u64()].proto
+    let hints_len = vm.heap.protos[pid.to_u64()].hints.len()
+    if hints_len == 0u64 { return "" }
+    let lo: u64 = 0u64
+    let hi = hints_len
+    let found = false
+    let kind: u8 = 0u8
+    let cidx: i32 = -1i32
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let he = vm.heap.protos[pid.to_u64()].hints[mid]
+        if he.pc < target_pc {
+            lo = mid + 1u64
+        } else if he.pc > target_pc {
+            hi = mid
+        } else {
+            found = true
+            kind = he.kind
+            cidx = he.const_idx
+            break
+        }
+    }
+    if !found || kind == 0u8 { return "" }
+    let name: str = if cidx < 0i32 {
+        "?"
+    } else {
+        let cs = vm.heap.protos[pid.to_u64()].consts
+        let ci = cidx.to_u64()
+        if ci < cs.len() {
+            match cs[ci] {
+                .Str(sid) => {
+                    let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
+                    try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => display_bytes(bs, 32u64) }
+                },
+                _ => "?",
+            }
+        } else { "?" }
+    }
+    let word = if kind == 1u8 { "local" }
+        else if kind == 2u8 { "global" }
+        else if kind == 3u8 { "upvalue" }
+        else { "field" }
+    "$word '$name'"
+}
+
+pub fn value_is_function<H>(vm: Lua<H>, v: Value) -> bool {
+    match v {
+        .Func(id) => vm.heap.funcs[id.to_u64()].alive,
+        _ => false,
+    }
+}
+
+pub fn get_metatable_of<H>(vm: Lua<H>, v: Value) -> Option<u32> {
+    match v {
+        .Table(t) => table_get_meta(vm.heap, t),
+        .Str(_) => vm.heap.string_meta,
+        _ => .None,
+    }
+}
+
+fn meta_field<H>(vm: Lua<H>, meta: u32, name_id: u32) -> Value {
+    table_get(vm.heap, meta, Value.Str(name_id))
+}
+
+fn metafield_for<H>(vm: Lua<H>, v: Value, name_id: u32) -> Value {
+    match get_metatable_of(vm, v) {
+        .Some(m) => meta_field(vm, m, name_id),
+        .None => Value.Nil,
+    }
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8
+}
+
+fn lower_ascii(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+/// Lua tonumber on a byte string without a base.
+pub fn str_to_num(bytes: [u8]) -> Option<f64> {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let j: u64 = n
+    while i < j && is_ws(bytes[i]) { i += 1u64 }
+    while j > i && is_ws(bytes[j - 1u64]) { j -= 1u64 }
+    if i >= j { return .None }
+    let neg = false
+    if bytes[i] == 45u8 || bytes[i] == 43u8 {
+        neg = bytes[i] == 45u8
+        i += 1u64
+    }
+    if i >= j { return .None }
+    let body_len = j - i
+    if body_len == 3u64 {
+        let c0 = lower_ascii(bytes[i])
+        let c1 = lower_ascii(bytes[i + 1u64])
+        let c2 = lower_ascii(bytes[i + 2u64])
+        if c0 == 105u8 && c1 == 110u8 && c2 == 102u8 {
+            return .Some(if neg { -1.0 / 0.0 } else { 1.0 / 0.0 })
+        }
+        if c0 == 110u8 && c1 == 97u8 && c2 == 110u8 {
+            let z = 0.0f64 / 0.0f64
+            return .Some(if neg { -z } else { z })
+        }
+    }
+    if body_len == 8u64 {
+        // infinity
+        let s0 = lower_ascii(bytes[i])
+        let s1 = lower_ascii(bytes[i + 1u64])
+        let s2 = lower_ascii(bytes[i + 2u64])
+        let s3 = lower_ascii(bytes[i + 3u64])
+        let s4 = lower_ascii(bytes[i + 4u64])
+        let s5 = lower_ascii(bytes[i + 5u64])
+        let s6 = lower_ascii(bytes[i + 6u64])
+        let s7 = lower_ascii(bytes[i + 7u64])
+        if s0 == 105u8 && s1 == 110u8 && s2 == 102u8 && s3 == 105u8 && s4 == 110u8 && s5 == 105u8 && s6 == 116u8 && s7 == 121u8 {
+            return .Some(if neg { -1.0 / 0.0 } else { 1.0 / 0.0 })
+        }
+    }
+    match parse_numeral(bytes[i..j]) {
+        .Some(v) => .Some(if neg { -v } else { v }),
+        .None => .None,
+    }
+}
+
+pub fn to_number(h: Heap, v: Value) -> Option<f64> {
+    match v {
+        .Num(x) => .Some(x),
+        .Str(id) => str_to_num(h.strs[id.to_u64()].bytes.view_of()),
+        _ => .None,
+    }
+}
+
+// ---------------- metamethod operations ----------------
+
+pub fn adjust_results(move vals: Vec<Value>, nres: u64) -> Vec<Value> {
+    if nres == 0u64 { return vals }
+    let out: Vec<Value> = Vec.with_capacity(nres)
+    let i: u64 = 0u64
+    while i < nres {
+        if i < vals.len() { out.push(vals[i]) } else { out.push(Value.Nil) }
+        i += 1u64
+    }
+    out
+}
+
+fn invoke_nonlua<H>(mut vm: Lua<H>, tid: u32, fid: u32, move args: Vec<Value>, line: u32) -> Vec<Value> fails { LuaError } {
+    let fi = fid.to_u64()
+    let is_builtin = vm.heap.funcs[fi].proto == 0u32
+    if is_builtin {
+        return call_builtin(mut vm, tid, fid, args.view_of(), line)?
+    }
+    let hid = vm.heap.funcs[fi].host_id
+    let hook = vm.host_hook
+    let hr = hook(mut vm.host, mut vm.heap, hid, move args).clone()
+    let has_err = false
+    let errv = Value.Nil
+    match vm.heap.host_error {
+        .Some(ev) => { has_err = true; errv = ev },
+        .None => {},
+    }
+    vm.heap.host_error = .None
+    if has_err {
+        fail LuaError.Throw(errv)
+    }
+    hr
+}
+
+@overflow(wrap)
+pub fn call_sync<H>(mut vm: Lua<H>, tid: u32, func: Value, args: [Value], nres: u64, line: u32) -> Vec<Value> fails { LuaError } {
+    vm.native_depth += 1u32
+    defer vm.native_depth -= 1u32
+    if vm.native_depth > MAX_NATIVE_DEPTH {
+        fail LuaError.Fail { msg: "stack overflow" }
+    }
+    let fnv = func
+    let argv: Vec<Value> = Vec.with_capacity(args.len() + 1u64)
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        argv.push(args[ai])
+        ai += 1u64
+    }
+    let chain: u32 = 0u32
+    loop {
+        let isf = false
+        match fnv {
+            .Func(fid) => { if vm.heap.funcs[fid.to_u64()].alive { isf = true } },
+            _ => {},
+        }
+        if isf { break }
+        chain += 1u32
+        if chain > 100u32 { fail LuaError.Fail { msg: "'__call' chain too long; possible loop" } }
+        let mmv = metafield_for(vm, fnv, vm.mm.call)
+        if mmv is .Nil {
+            let tn = value_type_name(fnv)
+            fail LuaError.Fail { msg: "attempt to call a $tn value" }
+        }
+        let newargs: Vec<Value> = Vec.with_capacity(argv.len() + 1u64)
+        newargs.push(fnv)
+        let k: u64 = 0u64
+        while k < argv.len() {
+            newargs.push(argv[k])
+            k += 1u64
+        }
+        argv = newargs
+        fnv = mmv
+    }
+    let fid = match fnv { .Func(id) => id, _ => 0u32 }
+    let is_lua = vm.heap.funcs[fid.to_u64()].lua
+    if !is_lua {
+        let r: Result<Vec<Value>, LuaError> = try {
+            .Ok(invoke_nonlua(mut vm, tid, fid, move argv, line)?)
+        } catch { e => .Err(normalize_error(mut vm, tid, line, move e)) }
+        match r {
+            .Ok(vals) => return adjust_results(vals, nres),
+            .Err(e) => fail e,
+        }
+    }
+    let saved_frames = vm.heap.exec_frames.len()
+    let saved_stack = vm.stack.len()
+    let saved_varargs = vm.heap.exec_varargs.len()
+    let scratch = saved_stack
+    ensure_stack(mut vm, tid, scratch + 1u64)?
+    vm.stack[scratch] = Value.Nil
+    let base = scratch + 1u64
+    let nargs = argv.len()
+    ensure_stack(mut vm, tid, base + nargs)?
+    let k: u64 = 0u64
+    while k < nargs {
+        vm.stack[base + k] = argv[k]
+        k += 1u64
+    }
+    let proto_id = vm.heap.funcs[fid.to_u64()].proto
+    let pr = vm.heap.protos[proto_id.to_u64()]
+    let np = pr.num_params.to_u64()
+    let maxs = pr.max_stack.to_u64()
+    let vstart = vm.heap.exec_varargs.len()
+    if nargs > np {
+        if vm.heap.exec_varargs.len() + (nargs - np) > MAX_STACK_VALUES {
+            fail LuaError.Fail { msg: "stack overflow" }
+        }
+        let j = np
+        while j < nargs {
+            let v = vm.stack[base + j]
+            vm.heap.exec_varargs.push(v)
+            j += 1u64
+        }
+    }
+    let nvar = if nargs > np { nargs - np } else { 0u64 }
+    if vm.stack.len() < base + maxs {
+        ensure_stack(mut vm, tid, base + maxs)?
+    }
+    if nargs < np {
+        let cl = nargs
+        while cl < np {
+            vm.stack[base + cl] = Value.Nil
+            cl += 1u64
+        }
+    }
+    if vm.heap.exec_frames.len() >= vm.max_frames {
+        fail LuaError.Fail { msg: "stack overflow" }
+    }
+    vm.heap.exec_frames.push(Frame {
+        func: fid,
+        proto: proto_id,
+        base: base.to_u32(),
+        pc: 0u32,
+        top: (base + maxs).to_u32(),
+        vararg_start: vstart.to_u32(),
+        nvar: nvar.to_u32(),
+        nresults: nres.to_u32(),
+        ret_dest: scratch.to_u32(),
+        maxs: maxs.to_u32(),
+    })
+    let rr: Result<(), LuaError> = try {
+        run_loop(mut vm, tid, saved_frames)?;
+        .Ok(())
+    } catch { e => .Err(e) }
+    match rr {
+        .Err(e) => {
+            unwind_frames(mut vm, tid, saved_frames, saved_stack, saved_varargs);
+            fail e
+        },
+        .Ok(_) => {},
+    }
+    let rc = vm.ret_count.to_u64()
+    let out: Vec<Value> = Vec.with_capacity(rc)
+    let q: u64 = 0u64
+    while q < rc {
+        out.push(vm.stack[scratch + q])
+        q += 1u64
+    }
+    truncate_stack(mut vm, tid, saved_stack)
+    adjust_results(out, nres)
+}
+
+fn unwind_frames<H>(mut vm: Lua<H>, tid: u32, stop_depth: u64, saved_stack: u64, saved_varargs: u64) {
+    while vm.heap.exec_frames.len() > stop_depth {
+        let nf = vm.heap.exec_frames.len()
+        let frame = vm.heap.exec_frames[nf - 1u64]
+        close_upvals(mut vm, tid, frame.base.to_u64())
+        let vs = frame.vararg_start.to_u64()
+        if vm.heap.exec_varargs.len() > vs {
+            vm.heap.exec_varargs.truncate(vs)
+        }
+        let _ = vm.heap.exec_frames.pop() ?? Frame { func: 0u32, proto: 0u32, base: 0u32, pc: 0u32, top: 0u32, vararg_start: 0u32, nvar: 0u32, nresults: 0u32, ret_dest: 0u32, maxs: 0u32 }
+    }
+    truncate_stack(mut vm, tid, saved_stack)
+    if vm.heap.exec_varargs.len() > saved_varargs {
+        vm.heap.exec_varargs.truncate(saved_varargs)
+    }
+}
+
+fn close_upvals<H>(mut vm: Lua<H>, tid: u32, threshold: u64) {
+    let i: u64 = 0u64
+    loop {
+        if i >= vm.heap.exec_open.len() { break }
+        let uid = vm.heap.exec_open[i]
+        let ui = uid.to_u64()
+        let is_open = vm.heap.upvals[ui].open
+        let sidx = vm.heap.upvals[ui].stack_index.to_u64()
+        if is_open && sidx >= threshold {
+            let v = if sidx < vm.stack.len() {
+                vm.stack[sidx]
+            } else {
+                Value.Nil
+            }
+            vm.heap.upvals[ui].value = v
+            vm.heap.upvals[ui].open = false
+            let removed = vm.heap.exec_open.swap_remove(i) ?? 0u32
+            let _ = removed
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+fn find_open_upval<H>(mut vm: Lua<H>, tid: u32, slot: u64) -> u32 fails { LuaError } {
+    let i: u64 = 0u64
+    while i < vm.heap.exec_open.len() {
+        let uid = vm.heap.exec_open[i]
+        let ui = uid.to_u64()
+        if vm.heap.upvals[ui].open && vm.heap.upvals[ui].stack_index.to_u64() == slot {
+            return uid
+        }
+        i += 1u64
+    }
+    let v = vm.stack[slot]
+    let id = Heap.alloc_upval(mut vm.heap, slot.to_u32(), v)?
+    vm.heap.exec_open.push(id)
+    id
+}
+
+@overflow(wrap)
+fn push_lua_frame_from_stack<H>(
+    mut vm: Lua<H>, tid: u32, fid: u32, base: u64, dest: u64, nargs: u64, nres: u32,
+) fails { LuaError } {
+    if vm.heap.exec_frames.len() >= vm.max_frames {
+        fail LuaError.Fail { msg: "stack overflow" }
+    }
+    let proto_id = vm.heap.funcs[fid.to_u64()].proto
+    let pr = vm.heap.protos[proto_id.to_u64()]
+    let np = pr.num_params.to_u64()
+    let maxs = pr.max_stack.to_u64()
+    let vstart = vm.heap.exec_varargs.len()
+    if nargs > np {
+        if vm.heap.exec_varargs.len() + (nargs - np) > MAX_STACK_VALUES {
+            fail LuaError.Fail { msg: "stack overflow" }
+        }
+        let j = np
+        while j < nargs {
+            let v = vm.stack[base + j]
+            vm.heap.exec_varargs.push(v)
+            j += 1u64
+        }
+    }
+    let nvar = if nargs > np { nargs - np } else { 0u64 }
+    if vm.stack.len() < base + maxs {
+        ensure_stack(mut vm, tid, base + maxs)?
+    }
+    if nargs < np {
+        let cl = nargs
+        while cl < np {
+            vm.stack[base + cl] = Value.Nil
+            cl += 1u64
+        }
+    }
+    vm.heap.exec_frames.push(Frame {
+        func: fid,
+        proto: proto_id,
+        base: base.to_u32(),
+        pc: 0u32,
+        top: (base + maxs).to_u32(),
+        vararg_start: vstart.to_u32(),
+        nvar: nvar.to_u32(),
+        nresults: nres,
+        ret_dest: dest.to_u32(),
+        maxs: maxs.to_u32(),
+    })
+}
+
+@overflow(wrap)
+fn write_call_results<H>(
+    mut vm: Lua<H>, tid: u32, fi: u64, dest: u64, nres: u32, results: [Value],
+) fails { LuaError } {
+    let frame = vm.heap.exec_frames[fi]
+    let cbase = frame.base.to_u64()
+    let fid = frame.func
+    let pid = vm.heap.funcs[fid.to_u64()].proto
+    let cmax = vm.heap.protos[pid.to_u64()].max_stack.to_u64()
+    let clear_end = cbase + cmax
+    if nres == 0u32 {
+        let cnt = results.len()
+        let end = dest + cnt
+        ensure_stack(mut vm, tid, end)?
+        let i: u64 = 0u64
+        while i < cnt {
+            vm.stack[dest + i] = results[i]
+            i += 1u64
+        }
+        if end < clear_end {
+            ensure_stack(mut vm, tid, clear_end)?
+            let j = end
+            while j < clear_end {
+                vm.stack[j] = Value.Nil
+                j += 1u64
+            }
+        }
+        vm.heap.exec_frames[fi].top = end.to_u32()
+        let dl = if end > clear_end { end } else { clear_end }
+        let keep = dl + STACK_SLACK
+        if vm.stack.len() > keep { vm.stack.truncate(keep) }
+    } else {
+        let nr = nres.to_u64()
+        let end = dest + nr
+        ensure_stack(mut vm, tid, end)?
+        let i: u64 = 0u64
+        while i < nr {
+            let v = if i < results.len() { results[i] } else { Value.Nil }
+            vm.stack[dest + i] = v
+            i += 1u64
+        }
+        if end < clear_end {
+            ensure_stack(mut vm, tid, clear_end)?
+            let j = end
+            while j < clear_end {
+                vm.stack[j] = Value.Nil
+                j += 1u64
+            }
+        }
+        vm.heap.exec_frames[fi].top = end.to_u32()
+        let dl = if end > clear_end { end } else { clear_end }
+        let keep = dl + STACK_SLACK
+        if vm.stack.len() > keep { vm.stack.truncate(keep) }
+    }
+}
+
+@overflow(wrap)
+fn do_return<H>(mut vm: Lua<H>, tid: u32, a: i32, b: i32) fails { LuaError } {
+    let nf = vm.heap.exec_frames.len()
+    if nf == 0u64 { return }
+    let fi = nf - 1u64
+    let frame = vm.heap.exec_frames[fi]
+    let base = frame.base.to_u64()
+    let src = base + a.to_u64()
+    let count: u64 = if b == 0 {
+        let top = frame.top.to_u64()
+        if top > src { top - src } else { 0u64 }
+    } else {
+        (b - 1i32).to_u64()
+    };
+    let nres = frame.nresults.to_u64()
+    let final_count = if nres == 0u64 { count } else { nres }
+    let det = frame.ret_dest.to_u64()
+    // close upvalues before overwriting stack slots
+    if vm.heap.exec_open.len() > 0u64 {
+        close_upvals(mut vm, tid, base)
+    }
+    ensure_stack(mut vm, tid, det + final_count)?
+    if final_count == 1u64 {
+        let v = if count > 0u64 { vm.stack[src] } else { Value.Nil }
+        vm.stack[det] = v
+    } else {
+        let i: u64 = 0u64
+        while i < final_count {
+            let v = if i < count { vm.stack[src + i] } else { Value.Nil }
+            vm.stack[det + i] = v
+            i += 1u64
+        }
+    }
+    let vs = frame.vararg_start.to_u64()
+    if vm.heap.exec_varargs.len() > vs {
+        vm.heap.exec_varargs.truncate(vs)
+    }
+    vm.heap.exec_frames.truncate(nf - 1u64)
+    vm.ret_count = final_count.to_u32()
+    if nf >= 2u64 {
+        let ci = nf - 2u64
+        let caller = vm.heap.exec_frames[ci]
+        let cbase = caller.base.to_u64()
+        let cmax = caller.maxs.to_u64()
+        let cend = cbase + cmax
+        let rend = det + final_count
+        let ce = if cend > rend { cend } else { rend }
+        if vm.stack.len() < ce { ensure_stack(mut vm, tid, ce)? }
+        vm.heap.exec_frames[ci].top = rend.to_u32()
+        let keep = ce + STACK_SLACK
+        if vm.stack.len() > keep { vm.stack.truncate(keep) }
+    } else {
+        let keep = det + final_count + STACK_SLACK
+        if vm.stack.len() > keep { vm.stack.truncate(keep) }
+    }
+}
+
+@overflow(wrap)
+fn do_call<H>(mut vm: Lua<H>, tid: u32, fi: u64, frame: Frame, instr: Instr, line: u32) fails { LuaError } {
+    let ti = tid.to_u64()
+    let base = frame.base.to_u64()
+    let callreg = base + instr.a.to_u64()
+    let dest = base + instr.d.to_u64()
+    let argstart = callreg + 1u64
+    let nargs: u64 = if instr.b == 0 {
+        let top = frame.top.to_u64();
+        if top > argstart { top - argstart } else { 0u64 }
+    } else {
+        (instr.b - 1i32).to_u64()
+    };
+    let nres: u32 = if instr.c == 0 { 0u32 } else { (instr.c - 1i32).to_u32() };
+    let func = vm.stack[callreg]
+    let is_lua = false
+    let is_builtin = false
+    let fid: u32 = 0u32
+    match func {
+        .Func(id) => {
+            fid = id
+            let fi2 = id.to_u64()
+            if vm.heap.funcs[fi2].alive {
+                is_lua = vm.heap.funcs[fi2].lua
+                is_builtin = !is_lua && vm.heap.funcs[fi2].proto == 0u32
+            }
+        },
+        _ => {},
+    }
+    if is_lua {
+        push_lua_frame_from_stack(mut vm, tid, fid, argstart, dest, nargs, nres)?
+        return
+    }
+    if is_builtin && vm.heap.funcs[fid.to_u64()].native_id == NID_YIELD {
+        // coroutine.yield
+        if vm.native_depth > 0u32 {
+            let eid = Heap.alloc_str(mut vm.heap, b"attempt to yield across metamethod/C-call boundary")?
+            fail LuaError.Throw(Value.Str(eid))
+        }
+        if tid == 0u32 {
+            fail LuaError.Fail { msg: "attempt to yield from outside a coroutine" }
+        }
+        let yv: Vec<Value> = Vec.with_capacity(nargs)
+        let k: u64 = 0u64
+        while k < nargs {
+            yv.push(vm.stack[argstart + k])
+            k += 1u64
+        }
+        let old = std.mem.replace<Vec<Value>>(mut vm.heap.threads[ti].yield_values, yv)
+        let _ = old
+        vm.heap.threads[ti].yield_dest = dest.to_u32()
+        vm.heap.threads[ti].yield_nres = nres
+        vm.heap.threads[ti].status = ThreadStatus.Suspended
+        fail LuaError.Yield
+    }
+    // Native, host, or callable value
+    let args: Vec<Value> = Vec.with_capacity(nargs)
+    let k: u64 = 0u64
+    while k < nargs {
+        args.push(vm.stack[argstart + k])
+        k += 1u64
+    }
+    if is_builtin || (fid != 0u32 && !is_lua) {
+        let res = invoke_nonlua(mut vm, tid, fid, move args, line)?
+        write_call_results(mut vm, tid, fi, dest, nres, res.view_of())?
+        return
+    }
+    // Non-function value: __call metamethod chain
+    let mmc = metafield_for(vm, func, vm.mm.call)
+    if mmc is .Nil {
+        let tn = value_type_name(func)
+        let lab = hint_label(vm, tid)
+        if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to call $lab (a $tn value)" } }
+        fail LuaError.Fail { msg: "attempt to call a $tn value" }
+    }
+    let res = call_sync(mut vm, tid, func, args.view_of(), nres.to_u64(), line)?
+    write_call_results(mut vm, tid, fi, dest, nres, res.view_of())?
+}
+
+fn get_index<H>(mut vm: Lua<H>, tid: u32, obj: Value, key: Value, line: u32) -> Value fails { LuaError } {
+    let cur = obj
+    let depth: u32 = 0u32
+    loop {
+        depth += 1u32
+        if depth > 100u32 { fail LuaError.Fail { msg: "loop in gettable" } }
+        match cur {
+            .Table(t) => {
+                match table_get_raw(vm.heap, t, key) {
+                    .Some(v) => return v,
+                    .None => {},
+                }
+                match table_get_meta(vm.heap, t) {
+                    .None => return Value.Nil,
+                    .Some(meta) => {
+                        let idx = meta_field(vm, meta, vm.mm.index)
+                        if idx is .Nil { return Value.Nil }
+                        match idx {
+                            .Table(nt) => { cur = idx; let _ = nt; continue },
+                            _ => {
+                                let args: [Value; 2] = [cur, key]
+                                let av: [Value] = args
+                                let res = call_sync(mut vm, tid, idx, av, 1u64, line)?
+                                if res.len() > 0u64 { return res[0] }
+                                return Value.Nil
+                            },
+                        }
+                    },
+                }
+            },
+            _ => {
+                match get_metatable_of(vm, cur) {
+                    .None => {
+                        let tn = value_type_name(cur)
+                        let lab = hint_label(vm, tid)
+                        if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to index $lab (a $tn value)" } }
+                        fail LuaError.Fail { msg: "attempt to index a $tn value" }
+                    },
+                    .Some(meta) => {
+                        let idx = meta_field(vm, meta, vm.mm.index)
+                        if idx is .Nil {
+                            let tn = value_type_name(cur)
+                            let lab = hint_label(vm, tid)
+                            if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to index $lab (a $tn value)" } }
+                            fail LuaError.Fail { msg: "attempt to index a $tn value" }
+                        }
+                        match idx {
+                            .Table(_) => { cur = idx; continue },
+                            _ => {
+                                let args: [Value; 2] = [cur, key]
+                                let av: [Value] = args
+                                let res = call_sync(mut vm, tid, idx, av, 1u64, line)?
+                                if res.len() > 0u64 { return res[0] }
+                                return Value.Nil
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+fn set_index<H>(mut vm: Lua<H>, tid: u32, obj: Value, key: Value, val: Value, line: u32) fails { LuaError } {
+    if key is .Nil { fail LuaError.TableNil }
+    match key {
+        .Num(x) => { if std.f64.is_nan(x) { fail LuaError.TableNaN } },
+        _ => {},
+    }
+    let cur = obj
+    let depth: u32 = 0u32
+    loop {
+        depth += 1u32
+        if depth > 100u32 { fail LuaError.Fail { msg: "loop in settable" } }
+        match cur {
+            .Table(t) => {
+                if vm.heap.tables[t.to_u64()].readonly { fail LuaError.Readonly }
+                match table_get_raw(vm.heap, t, key) {
+                    .Some(_) => {
+                        table_set_raw(mut vm.heap, t, key, val)?
+                        return
+                    },
+                    .None => {
+                        match table_get_meta(vm.heap, t) {
+                            .None => {
+                                table_set_raw(mut vm.heap, t, key, val)?
+                                return
+                            },
+                            .Some(meta) => {
+                                let ni = meta_field(vm, meta, vm.mm.newindex)
+                                if ni is .Nil {
+                                    table_set_raw(mut vm.heap, t, key, val)?
+                                    return
+                                }
+                                match ni {
+                                    .Table(_) => { cur = ni; continue },
+                                    _ => {
+                                        let args: [Value; 3] = [cur, key, val]
+                                        let av: [Value] = args
+                                        let _ = call_sync(mut vm, tid, ni, av, 0u64, line)?
+                                        return
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            _ => {
+                let tn = value_type_name(cur)
+                let lab = hint_label(vm, tid)
+                if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to index $lab (a $tn value)" } }
+                fail LuaError.Fail { msg: "attempt to index a $tn value" }
+            },
+        }
+    }
+}
+
+fn arith_calc(op: Op, a: f64, b: f64) -> f64 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .Div => a / b,
+        .Mod => a - std.f64.floor(a / b) * b,
+        .Pow => std.f64.pow(a, b),
+        _ => 0.0,
+    }
+}
+
+fn arith_meta_id<H>(vm: Lua<H>, op: Op) -> u32 {
+    match op {
+        .Add => vm.mm.add,
+        .Sub => vm.mm.sub,
+        .Mul => vm.mm.mul,
+        .Div => vm.mm.div,
+        .Mod => vm.mm.mod,
+        .Pow => vm.mm.pow,
+        _ => vm.mm.add,
+    }
+}
+
+fn arith_bin<H>(mut vm: Lua<H>, tid: u32, op: Op, a: Value, b: Value, line: u32) -> Value fails { LuaError } {
+    let na = to_number(vm.heap, a)
+    let nb = to_number(vm.heap, b)
+    match na {
+        .Some(x) => match nb {
+            .Some(y) => return Value.Num(arith_calc(op, x, y)),
+            .None => {},
+        },
+        .None => {},
+    }
+    let mmid = arith_meta_id(vm, op)
+    let h = metafield_for(vm, a, mmid)
+    if h is .Nil { h = metafield_for(vm, b, mmid) }
+    if !(h is .Nil) {
+        let args: [Value; 2] = [a, b]
+        let av: [Value] = args
+        let res = call_sync(mut vm, tid, h, av, 1u64, line)?
+        if res.len() > 0u64 { return res[0] }
+        return Value.Nil
+    }
+    let bad = match na { .None => a, .Some(_) => b }
+    let tn = value_type_name(bad)
+    let lab = hint_label(vm, tid)
+    if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to perform arithmetic on $lab (a $tn value)" } }
+    fail LuaError.Fail { msg: "attempt to perform arithmetic on a $tn value" }
+}
+
+fn arith_unm<H>(mut vm: Lua<H>, tid: u32, a: Value, line: u32) -> Value fails { LuaError } {
+    match to_number(vm.heap, a) {
+        .Some(x) => return Value.Num(-x),
+        .None => {},
+    }
+    let h = metafield_for(vm, a, vm.mm.unm)
+    if !(h is .Nil) {
+        let args: [Value; 2] = [a, a]
+        let av: [Value] = args
+        let res = call_sync(mut vm, tid, h, av, 1u64, line)?
+        if res.len() > 0u64 { return res[0] }
+        return Value.Nil
+    }
+    let tn = value_type_name(a)
+    let lab = hint_label(vm, tid)
+    if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to perform arithmetic on $lab (a $tn value)" } }
+    fail LuaError.Fail { msg: "attempt to perform arithmetic on a $tn value" }
+}
+
+fn append_concat_piece<H>(vm: Lua<H>, mut out: Vec<u8>, v: Value, line: u32) fails { LuaError } {
+    match v {
+        .Str(id) => {
+            let bs = str_bytes(vm.heap, id)
+            out.push_bytes(bs)
+        },
+        .Num(x) => {
+            let nb = fmt_number(x)
+            out.push_bytes(nb.view_of())
+        },
+        _ => {
+            let tn = value_type_name(v)
+            let _ = line
+            fail LuaError.Fail { msg: "attempt to concatenate a $tn value" }
+        },
+    }
+}
+
+fn concat_values<H>(mut vm: Lua<H>, tid: u32, a: Value, b: Value, line: u32) -> Value fails { LuaError } {
+    let a_ok = match a { .Str(_) => true, .Num(_) => true, _ => false }
+    let b_ok = match b { .Str(_) => true, .Num(_) => true, _ => false }
+    if a_ok && b_ok {
+        let out: Vec<u8> = Vec.with_capacity(32u64)
+        append_concat_piece(vm, mut out, a, line)?
+        append_concat_piece(vm, mut out, b, line)?
+        let id = Heap.alloc_str_vec(mut vm.heap, out)?
+        return Value.Str(id)
+    }
+    let h = metafield_for(vm, a, vm.mm.concat)
+    if h is .Nil { h = metafield_for(vm, b, vm.mm.concat) }
+    if !(h is .Nil) {
+        let args: [Value; 2] = [a, b]
+        let av: [Value] = args
+        let res = call_sync(mut vm, tid, h, av, 1u64, line)?
+        if res.len() > 0u64 { return res[0] }
+        return Value.Nil
+    }
+    let bad = if a_ok { b } else { a }
+    let tn = value_type_name(bad)
+    let lab = hint_label(vm, tid)
+    if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to concatenate $lab (a $tn value)" } }
+    fail LuaError.Fail { msg: "attempt to concatenate a $tn value" }
+}
+
+fn len_value<H>(mut vm: Lua<H>, tid: u32, v: Value, line: u32) -> Value fails { LuaError } {
+    match v {
+        .Str(id) => return Value.Num(vm.heap.strs[id.to_u64()].bytes.len().to_f64()),
+        .Table(t) => {
+            return Value.Num(table_length(vm.heap, t).to_f64())
+        },
+        _ => {
+            let tn = value_type_name(v)
+            let _ = line
+            let lab = hint_label(vm, tid)
+            if lab.len() > 0u64 { fail LuaError.Fail { msg: "attempt to get length of $lab (a $tn value)" } }
+            fail LuaError.Fail { msg: "attempt to get length of a $tn value" }
+        },
+    }
+}
+
+pub fn tostring_value<H>(mut vm: Lua<H>, tid: u32, v: Value, line: u32) -> Value fails { LuaError } {
+    match v {
+        .Str(_) => v,
+        .Nil => Value.Str(Heap.alloc_str(mut vm.heap, b"nil")?),
+        .Bool(b) => {
+            if b { Value.Str(Heap.alloc_str(mut vm.heap, b"true")?) }
+            else { Value.Str(Heap.alloc_str(mut vm.heap, b"false")?) }
+        },
+        .Num(x) => Value.Str(Heap.alloc_str_vec(mut vm.heap, fmt_number(x))?),
+        .Table(_) => {
+            let h = metafield_for(vm, v, vm.mm.tostring)
+            if !(h is .Nil) {
+                let args: [Value; 1] = [v]
+                let av: [Value] = args
+                let res = call_sync(mut vm, tid, h, av, 1u64, line)?
+                let rv = if res.len() > 0u64 { res[0] } else { Value.Nil }
+                match rv {
+                    .Str(_) => return rv,
+                    _ => fail LuaError.Fail { msg: "'__tostring' must return a string" },
+                }
+            }
+            Value.Str(Heap.alloc_str(mut vm.heap, b"table: <opaque>")?)
+        },
+        .Func(_) => Value.Str(Heap.alloc_str(mut vm.heap, b"function: <opaque>")?),
+        .Thread(_) => Value.Str(Heap.alloc_str(mut vm.heap, b"thread: <opaque>")?),
+        .Userdata(_) => Value.Str(Heap.alloc_str(mut vm.heap, b"userdata: <opaque>")?),
+    }
+}
+
+fn eq_value<H>(mut vm: Lua<H>, tid: u32, a: Value, b: Value, line: u32) -> bool fails { LuaError } {
+    if value_raw_equal(vm.heap, a, b) { return true }
+    let both_tables = match a { .Table(_) => match b { .Table(_) => true, _ => false }, _ => false }
+    if !both_tables { return false }
+    let ha = metafield_for(vm, a, vm.mm.eq)
+    let hb = metafield_for(vm, b, vm.mm.eq)
+    if ha is .Nil || hb is .Nil { return false }
+    if !value_raw_equal(vm.heap, ha, hb) { return false }
+    let args: [Value; 2] = [a, b]
+    let av: [Value] = args
+    let res = call_sync(mut vm, tid, ha, av, 1u64, line)?
+    if res.len() > 0u64 { return value_truthy(res[0]) }
+    false
+}
+
+fn bytes_lt(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+fn bytes_le(a: [u8], b: [u8]) -> bool {
+    if bytes_lt(a, b) { return true }
+    a.len() == b.len()
+}
+
+fn lt_value<H>(mut vm: Lua<H>, tid: u32, a: Value, b: Value, line: u32) -> bool fails { LuaError } {
+    match a {
+        .Num(x) => match b { .Num(y) => return x < y, _ => {} },
+        .Str(x) => match b { .Str(y) => return bytes_lt(str_bytes(vm.heap, x), str_bytes(vm.heap, y)), _ => {} },
+        _ => {},
+    }
+    let h = metafield_for(vm, a, vm.mm.lt)
+    if h is .Nil { h = metafield_for(vm, b, vm.mm.lt) }
+    if !(h is .Nil) {
+        let args: [Value; 2] = [a, b]
+        let av: [Value] = args
+        let res = call_sync(mut vm, tid, h, av, 1u64, line)?
+        if res.len() > 0u64 { return value_truthy(res[0]) }
+        return false
+    }
+    let ta = value_type_name(a)
+    let tb = value_type_name(b)
+    if ta == tb { fail LuaError.Fail { msg: "attempt to compare two $ta values" } }
+    fail LuaError.Fail { msg: "attempt to compare $ta with $tb" }
+}
+
+fn le_value<H>(mut vm: Lua<H>, tid: u32, a: Value, b: Value, line: u32) -> bool fails { LuaError } {
+    match a {
+        .Num(x) => match b { .Num(y) => return x <= y, _ => {} },
+        .Str(x) => match b { .Str(y) => return bytes_le(str_bytes(vm.heap, x), str_bytes(vm.heap, y)), _ => {} },
+        _ => {},
+    }
+    let h = metafield_for(vm, a, vm.mm.le)
+    if h is .Nil { h = metafield_for(vm, b, vm.mm.le) }
+    if !(h is .Nil) {
+        let args: [Value; 2] = [a, b]
+        let av: [Value] = args
+        let res = call_sync(mut vm, tid, h, av, 1u64, line)?
+        if res.len() > 0u64 { return value_truthy(res[0]) }
+        return false
+    }
+    // fall back to not (b < a)
+    let hl = metafield_for(vm, a, vm.mm.lt)
+    if hl is .Nil { hl = metafield_for(vm, b, vm.mm.lt) }
+    if !(hl is .Nil) {
+        let args: [Value; 2] = [b, a]
+        let av: [Value] = args
+        let res = call_sync(mut vm, tid, hl, av, 1u64, line)?
+        if res.len() > 0u64 { return !value_truthy(res[0]) }
+        return false
+    }
+    let ta = value_type_name(a)
+    let tb = value_type_name(b)
+    if ta == tb { fail LuaError.Fail { msg: "attempt to compare two $ta values" } }
+    fail LuaError.Fail { msg: "attempt to compare $ta with $tb" }
+}
+
+@inline
+fn rk_get<H>(vm: Lua<H>, tid: u32, base: u64, pid: u32, k: i32) -> Value {
+    if k >= 0i32 {
+        let off = base + k.to_u64()
+        return vm.stack[off]
+    }
+    let idx = (-k - 1i32).to_u64()
+    vm.heap.protos[pid.to_u64()].consts[idx]
+}
+
+@inline
+fn const_get<H>(vm: Lua<H>, tid: u32, fi: u64, idx: i32) -> Value {
+    let fid = vm.heap.exec_frames[fi].func
+    let pid = vm.heap.funcs[fid.to_u64()].proto
+    vm.heap.protos[pid.to_u64()].consts[idx.to_u64()]
+}
+
+@inline
+fn reg_get<H>(vm: Lua<H>, tid: u32, base: u64, a: u8) -> Value {
+    vm.stack[base + a.to_u64()]
+}
+
+@inline
+fn reg_set<H>(mut vm: Lua<H>, tid: u32, base: u64, a: u8, v: Value) {
+    vm.stack[base + a.to_u64()] = v
+}
+
+@overflow(wrap)
+fn exec_instr<H>(mut vm: Lua<H>, tid: u32, fi: u64, frame: Frame, pid: u32, instr: Instr, line: u32) fails { LuaError } {
+    let base = frame.base.to_u64()
+    let fid = frame.func
+    let op = instr.op
+    let a = instr.a
+    let b = instr.b
+    let c = instr.c
+    match op {
+        .Move => {
+            let v = reg_get(vm, tid, base, b.to_u8())
+            reg_set(mut vm, tid, base, a, v)
+        },
+        .LoadK => {
+            let v = const_get(vm, tid, fi, b)
+            reg_set(mut vm, tid, base, a, v)
+        },
+        .LoadNil => {
+            let cnt = b.to_u64()
+            let i: u64 = 0u64
+            while i < cnt {
+                reg_set(mut vm, tid, base, (a.to_u64() + i).to_u8(), Value.Nil)
+                i += 1u64
+            }
+        },
+        .LoadBool => {
+            reg_set(mut vm, tid, base, a, Value.Bool(b != 0i32))
+            if c != 0i32 {
+                vm.heap.exec_frames[fi].pc += 1u32
+            }
+        },
+        .LoadUpval => {
+            let uvals = vm.heap.funcs[fid.to_u64()].upvals
+            let uid = uvals[b.to_u64()]
+            let ui = uid.to_u64()
+            let v = if vm.heap.upvals[ui].open {
+                let sidx = vm.heap.upvals[ui].stack_index.to_u64()
+                vm.stack[sidx]
+            } else {
+                vm.heap.upvals[ui].value
+            }
+            reg_set(mut vm, tid, base, a, v)
+        },
+        .StoreUpval => {
+            let uvals = vm.heap.funcs[fid.to_u64()].upvals
+            let uid = uvals[b.to_u64()]
+            let ui = uid.to_u64()
+            let v = reg_get(vm, tid, base, a)
+            if vm.heap.upvals[ui].open {
+                let sidx = vm.heap.upvals[ui].stack_index.to_u64()
+                vm.stack[sidx] = v
+            } else {
+                vm.heap.upvals[ui].value = v
+            }
+        },
+        .GetGlobal => {
+            let key = const_get(vm, tid, fi, b)
+            let g = vm.heap.globals
+            let v = get_index(mut vm, tid, Value.Table(g), key, line)?
+            reg_set(mut vm, tid, base, a, v)
+        },
+        .SetGlobal => {
+            let key = const_get(vm, tid, fi, b)
+            let v = reg_get(vm, tid, base, a)
+            let g = vm.heap.globals
+            set_index(mut vm, tid, Value.Table(g), key, v, line)?
+        },
+        .GetTable => {
+            let obj = rk_get(vm, tid, base, pid, b)
+            let key = rk_get(vm, tid, base, pid, c)
+            match obj {
+                .Table(t) => {
+                    match table_get_raw(vm.heap, t, key) {
+                        .Some(v) => reg_set(mut vm, tid, base, a, v),
+                        .None => {
+                            if table_get_meta(vm.heap, t) is .None {
+                                reg_set(mut vm, tid, base, a, Value.Nil)
+                            } else {
+                                let v = get_index(mut vm, tid, obj, key, line)?
+                                reg_set(mut vm, tid, base, a, v)
+                            }
+                        },
+                    }
+                },
+                _ => {
+                    let v = get_index(mut vm, tid, obj, key, line)?
+                    reg_set(mut vm, tid, base, a, v)
+                },
+            }
+        },
+        .SetTable => {
+            let obj = reg_get(vm, tid, base, a)
+            let key = rk_get(vm, tid, base, pid, b)
+            let v = rk_get(vm, tid, base, pid, c)
+            match obj {
+                .Table(t) => {
+                    if table_get_meta(vm.heap, t) is .None {
+                        table_set_raw(mut vm.heap, t, key, v)?
+                    } else {
+                        set_index(mut vm, tid, obj, key, v, line)?
+                    }
+                },
+                _ => set_index(mut vm, tid, obj, key, v, line)?,
+            }
+        },
+        .NewTable => {
+            let t = Heap.alloc_table(mut vm.heap)?
+            reg_set(mut vm, tid, base, a, Value.Table(t))
+        },
+        .SelfOp => {
+            let obj = rk_get(vm, tid, base, pid, b)
+            let key = rk_get(vm, tid, base, pid, c)
+            reg_set(mut vm, tid, base, a + 1u8, obj)
+            let v = get_index(mut vm, tid, obj, key, line)?
+            reg_set(mut vm, tid, base, a, v)
+        },
+        .Add => {
+            let y = rk_get(vm, tid, base, pid, b)
+            let z = rk_get(vm, tid, base, pid, c)
+            match y {
+                .Num(ny) => match z {
+                    .Num(nz) => reg_set(mut vm, tid, base, a, Value.Num(ny + nz)),
+                    _ => {
+                        let r = arith_bin(mut vm, tid, Op.Add, y, z, line)?
+                        reg_set(mut vm, tid, base, a, r)
+                    },
+                },
+                _ => {
+                    let r = arith_bin(mut vm, tid, Op.Add, y, z, line)?
+                    reg_set(mut vm, tid, base, a, r)
+                },
+            }
+        },
+        .Sub => {
+            let y = rk_get(vm, tid, base, pid, b)
+            let z = rk_get(vm, tid, base, pid, c)
+            match y {
+                .Num(ny) => match z {
+                    .Num(nz) => reg_set(mut vm, tid, base, a, Value.Num(ny - nz)),
+                    _ => {
+                        let r = arith_bin(mut vm, tid, Op.Sub, y, z, line)?
+                        reg_set(mut vm, tid, base, a, r)
+                    },
+                },
+                _ => {
+                    let r = arith_bin(mut vm, tid, Op.Sub, y, z, line)?
+                    reg_set(mut vm, tid, base, a, r)
+                },
+            }
+        },
+        .Mul => {
+            let y = rk_get(vm, tid, base, pid, b)
+            let z = rk_get(vm, tid, base, pid, c)
+            match y {
+                .Num(ny) => match z {
+                    .Num(nz) => reg_set(mut vm, tid, base, a, Value.Num(ny * nz)),
+                    _ => {
+                        let r = arith_bin(mut vm, tid, Op.Mul, y, z, line)?
+                        reg_set(mut vm, tid, base, a, r)
+                    },
+                },
+                _ => {
+                    let r = arith_bin(mut vm, tid, Op.Mul, y, z, line)?
+                    reg_set(mut vm, tid, base, a, r)
+                },
+            }
+        },
+        .Div => {
+            let y = rk_get(vm, tid, base, pid, b)
+            let z = rk_get(vm, tid, base, pid, c)
+            match y {
+                .Num(ny) => match z {
+                    .Num(nz) => reg_set(mut vm, tid, base, a, Value.Num(ny / nz)),
+                    _ => {
+                        let r = arith_bin(mut vm, tid, Op.Div, y, z, line)?
+                        reg_set(mut vm, tid, base, a, r)
+                    },
+                },
+                _ => {
+                    let r = arith_bin(mut vm, tid, Op.Div, y, z, line)?
+                    reg_set(mut vm, tid, base, a, r)
+                },
+            }
+        },
+        .Mod => {
+            let y = rk_get(vm, tid, base, pid, b)
+            let z = rk_get(vm, tid, base, pid, c)
+            match y {
+                .Num(ny) => match z {
+                    .Num(nz) => reg_set(mut vm, tid, base, a, Value.Num(ny - std.f64.floor(ny / nz) * nz)),
+                    _ => {
+                        let r = arith_bin(mut vm, tid, Op.Mod, y, z, line)?
+                        reg_set(mut vm, tid, base, a, r)
+                    },
+                },
+                _ => {
+                    let r = arith_bin(mut vm, tid, Op.Mod, y, z, line)?
+                    reg_set(mut vm, tid, base, a, r)
+                },
+            }
+        },
+        .Pow => {
+            let y = rk_get(vm, tid, base, pid, b)
+            let z = rk_get(vm, tid, base, pid, c)
+            match y {
+                .Num(ny) => match z {
+                    .Num(nz) => reg_set(mut vm, tid, base, a, Value.Num(std.f64.pow(ny, nz))),
+                    _ => {
+                        let r = arith_bin(mut vm, tid, Op.Pow, y, z, line)?
+                        reg_set(mut vm, tid, base, a, r)
+                    },
+                },
+                _ => {
+                    let r = arith_bin(mut vm, tid, Op.Pow, y, z, line)?
+                    reg_set(mut vm, tid, base, a, r)
+                },
+            }
+        },
+        .Unm => {
+            let x = rk_get(vm, tid, base, pid, b)
+            match x {
+                .Num(nx) => reg_set(mut vm, tid, base, a, Value.Num(-nx)),
+                _ => {
+                    let r = arith_unm(mut vm, tid, x, line)?
+                    reg_set(mut vm, tid, base, a, r)
+                },
+            }
+        },
+        .Not => {
+            let x = rk_get(vm, tid, base, pid, b)
+            reg_set(mut vm, tid, base, a, Value.Bool(!value_truthy(x)))
+        },
+        .Len => {
+            let x = rk_get(vm, tid, base, pid, b)
+            let r = len_value(mut vm, tid, x, line)?
+            reg_set(mut vm, tid, base, a, r)
+        },
+        .Concat => {
+            let first = b.to_u64()
+            let last = c.to_u64()
+            let acc = reg_get(vm, tid, base, c.to_u8())
+            let idx: i32 = c - 1i32
+            while idx >= b {
+                let left = reg_get(vm, tid, base, idx.to_u8())
+                reg_set(mut vm, tid, base, a, acc)
+                acc = concat_values(mut vm, tid, left, acc, line)?
+                idx -= 1i32
+            }
+            let _ = first
+            let _ = last
+            reg_set(mut vm, tid, base, a, acc)
+        },
+        .Eq => {
+            let x = rk_get(vm, tid, base, pid, b)
+            let y = rk_get(vm, tid, base, pid, c)
+            let r = eq_value(mut vm, tid, x, y, line)?
+            reg_set(mut vm, tid, base, a, Value.Bool(r))
+        },
+        .Lt => {
+            let x = rk_get(vm, tid, base, pid, b)
+            let y = rk_get(vm, tid, base, pid, c)
+            let r = lt_value(mut vm, tid, x, y, line)?
+            reg_set(mut vm, tid, base, a, Value.Bool(r))
+        },
+        .Le => {
+            let x = rk_get(vm, tid, base, pid, b)
+            let y = rk_get(vm, tid, base, pid, c)
+            let r = le_value(mut vm, tid, x, y, line)?
+            reg_set(mut vm, tid, base, a, Value.Bool(r))
+        },
+        .Jmp => {
+            vm.heap.exec_frames[fi].pc = b.to_u32()
+        },
+        .JmpIf => {
+            let v = reg_get(vm, tid, base, a)
+            if value_truthy(v) { vm.heap.exec_frames[fi].pc = b.to_u32() }
+        },
+        .JmpIfNot => {
+            let v = reg_get(vm, tid, base, a)
+            if !value_truthy(v) { vm.heap.exec_frames[fi].pc = b.to_u32() }
+        },
+        .Call => {
+            do_call(mut vm, tid, fi, frame, instr, line)?
+        },
+        .Return => {
+            do_return(mut vm, tid, a.to_i32(), b)?
+        },
+        .ForPrep => {
+            let iv = reg_get(vm, tid, base, a)
+            let lv = reg_get(vm, tid, base, a + 1u8)
+            let sv = reg_get(vm, tid, base, a + 2u8)
+            let ninit = match to_number(vm.heap, iv) { .Some(x) => x, .None => fail LuaError.Fail { msg: "'for' initial value must be a number" } }
+            let nlimit = match to_number(vm.heap, lv) { .Some(x) => x, .None => fail LuaError.Fail { msg: "'for' limit must be a number" } }
+            let nstep = match to_number(vm.heap, sv) { .Some(x) => x, .None => fail LuaError.Fail { msg: "'for' step must be a number" } }
+            if nstep == 0.0 { fail LuaError.Fail { msg: "'for' step is zero" } }
+            reg_set(mut vm, tid, base, a, Value.Num(ninit))
+            reg_set(mut vm, tid, base, a + 1u8, Value.Num(nlimit))
+            reg_set(mut vm, tid, base, a + 2u8, Value.Num(nstep))
+            let skip = (nstep > 0.0 && ninit > nlimit) || (nstep < 0.0 && ninit < nlimit)
+            if skip {
+                vm.heap.exec_frames[fi].pc = b.to_u32()
+            } else {
+                reg_set(mut vm, tid, base, a + 3u8, Value.Num(ninit))
+            }
+        },
+        .ForLoop => {
+            let ivv = reg_get(vm, tid, base, a)
+            match ivv {
+                .Num(iv) => {
+                    let lvv = reg_get(vm, tid, base, a + 1u8)
+                    let svv = reg_get(vm, tid, base, a + 2u8)
+                    match lvv {
+                        .Num(lv) => match svv {
+                            .Num(sv) => {
+                                let next = iv + sv
+                                let go = (sv > 0.0 && next <= lv) || (sv < 0.0 && next >= lv)
+                                if go {
+                                    reg_set(mut vm, tid, base, a, Value.Num(next))
+                                    reg_set(mut vm, tid, base, a + 3u8, Value.Num(next))
+                                    vm.heap.exec_frames[fi].pc = b.to_u32()
+                                }
+                            },
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        .TForCall => {
+            let func = reg_get(vm, tid, base, a)
+            let state = reg_get(vm, tid, base, a + 1u8)
+            let ctl = reg_get(vm, tid, base, a + 2u8)
+            let args: [Value; 2] = [state, ctl]
+            let av: [Value] = args
+            let nv = b.to_u64()
+            let res = call_sync(mut vm, tid, func, av, nv, line)?
+            let dst = base + a.to_u64() + 3u64
+            ensure_stack(mut vm, tid, dst + nv)?
+            let i: u64 = 0u64
+            while i < nv {
+                let v = if i < res.len() { res[i] } else { Value.Nil }
+                vm.stack[dst + i] = v
+                i += 1u64
+            }
+        },
+        .TForLoop => {
+            let first = reg_get(vm, tid, base, a + 3u8)
+            if first is .Nil {
+                vm.heap.exec_frames[fi].pc = b.to_u32()
+            } else {
+                reg_set(mut vm, tid, base, a + 2u8, first)
+            }
+        },
+        .SetList => {
+            let tv = reg_get(vm, tid, base, a)
+            match tv {
+                .Table(t) => {
+                    let count: u64 = if b == 0i32 {
+                        let start = base + a.to_u64() + 1u64
+                        let top = frame.top.to_u64()
+                        if top > start { top - start } else { 0u64 }
+                    } else {
+                        b.to_u64()
+                    }
+                    let start_idx = c.to_u64()
+                    let vstart = base + a.to_u64() + 1u64
+                    let i: u64 = 0u64
+                    while i < count {
+                        let v = vm.stack[vstart + i]
+                        let key = Value.Num((start_idx + i).to_f64())
+                        table_set_raw(mut vm.heap, t, key, v)?
+                        i += 1u64
+                    }
+                },
+                _ => fail LuaError.Fail { msg: "attempt to index a non-table value" },
+            }
+        },
+        .Closure => {
+            let child_pid = b.to_u32()
+            let nup = vm.heap.protos[child_pid.to_u64()].upvals.len()
+            let uvs: Vec<u32> = Vec.with_capacity(nup)
+            let k: u64 = 0u64
+            while k < nup {
+                let desc = vm.heap.protos[child_pid.to_u64()].upvals[k]
+                if desc.in_stack {
+                    let slot = base + desc.index.to_u64()
+                    let uid = find_open_upval(mut vm, tid, slot)?
+                    uvs.push(uid)
+                } else {
+                    let parent_uv = vm.heap.funcs[fid.to_u64()].upvals[desc.index.to_u64()]
+                    uvs.push(parent_uv)
+                }
+                k += 1u64
+            }
+            let nf = Heap.alloc_func_lua(mut vm.heap, child_pid, uvs)?
+            reg_set(mut vm, tid, base, a, Value.Func(nf))
+        },
+        .Close => {
+            let threshold = base + a.to_u64()
+            close_upvals(mut vm, tid, threshold)
+        },
+        .Vararg => {
+            let vstart = frame.vararg_start.to_u64()
+            let nvar = frame.nvar.to_u64()
+            if b == 0i32 {
+                ensure_stack(mut vm, tid, base + a.to_u64() + nvar)?
+                let i: u64 = 0u64
+                while i < nvar {
+                    let v = vm.heap.exec_varargs[vstart + i]
+                    vm.stack[base + a.to_u64() + i] = v
+                    i += 1u64
+                }
+                vm.heap.exec_frames[fi].top = (base + a.to_u64() + nvar).to_u32()
+            } else {
+                let count = (b - 1i32).to_u64()
+                ensure_stack(mut vm, tid, base + a.to_u64() + count)?
+                let i: u64 = 0u64
+                while i < count {
+                    let v = if i < nvar { vm.heap.exec_varargs[vstart + i] } else { Value.Nil }
+                    vm.stack[base + a.to_u64() + i] = v
+                    i += 1u64
+                }
+            }
+        },
+    }
+}
+
+@inline
+fn truthy_val(v: Value) -> bool {
+    match v {
+        .Nil => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+fn frame_line_from_pc<H>(vm: Lua<H>) -> u32 {
+    let nf = vm.heap.exec_frames.len()
+    if nf == 0u64 { return 1u32 }
+    let fr = vm.heap.exec_frames[nf - 1u64]
+    let pid = vm.heap.funcs[fr.func.to_u64()].proto
+    let lines = vm.heap.protos[pid.to_u64()].lines
+    if lines.len() == 0u64 { return 1u32 }
+    let pc = fr.pc.to_u64()
+    let at = if pc > 0u64 { pc - 1u64 } else { 0u64 }
+    if at < lines.len() { lines[at] } else { lines[lines.len() - 1u64] }
+}
+
+fn run_loop_inner<H>(mut vm: Lua<H>, tid: u32, stop_depth: u64) fails { LuaError } {
+    loop {
+        let nf = vm.heap.exec_frames.len()
+        if nf <= stop_depth { return }
+        let fi = nf - 1u64
+        let frame = vm.heap.exec_frames[fi]
+        let pid = frame.proto
+        let base = frame.base.to_u64()
+        let pc = frame.pc.to_u64()
+        let cd = vm.step_countdown
+        if vm.stack.len() < base + 260u64 {
+            ensure_stack(mut vm, tid, base + 260u64)?
+        }
+        let stack = vm.stack
+        // Fast loop over a borrowed code slice.
+        let slow = false
+        let fast_ret = false
+        let fast_ret_a: u8 = 0u8
+        let fast_ret_b: i32 = 0i32
+        let step_err: u8 = 0u8
+        let slow_instr: Instr = Instr { op: Op.Move, a: 0u8, d: 0u8, b: 0i32, c: 0i32 }
+        let slow_pc: u64 = 0u64
+        let slow_next: u64 = 0u64
+        let slow_line: u32 = 1u32
+        {
+            let code = vm.heap.protos[pid.to_u64()].code.view_of()
+            let fst: [Value] = stack.slice_mut(base, base + 260u64)
+            loop {
+                if pc >= code.len() {
+                    slow = true
+                    slow_pc = pc
+                    slow_next = pc + 1u64
+                    break
+                }
+                let instr = code[pc]
+                let pcu = pc
+                let next_pc = pc + 1u64
+                // step accounting at control-flow and slow paths
+                let op = instr.op
+                let a = instr.a
+                let dd = instr.d
+                let b = instr.b
+                let c = instr.c
+                let handled = true
+                let new_pc = next_pc
+                let restarted = false
+                match op {
+                    .Move => {
+                        if b >= 0i32 && b < 260i32 {
+                            let v = fst[b.to_u64()]
+                            fst[a.to_u64()] = v
+                        } else {
+                            handled = false
+                        }
+                    },
+                    .LoadK => {
+                        let v = vm.heap.protos[pid.to_u64()].consts[b.to_u64()]
+                        fst[a.to_u64()] = v
+                    },
+                    .Add => {
+                        let y = if b >= 0i32 && b < 260i32 { fst[b.to_u64()] } else { vm.heap.protos[pid.to_u64()].consts[(-b - 1i32).to_u64()] }
+                        let z = if c >= 0i32 && c < 260i32 { fst[c.to_u64()] } else { vm.heap.protos[pid.to_u64()].consts[(-c - 1i32).to_u64()] }
+                        match y {
+                            .Num(ny) => match z {
+                                .Num(nz) => { fst[a.to_u64()] = Value.Num(ny + nz) },
+                                _ => { handled = false },
+                            },
+                            _ => { handled = false },
+                        }
+                    },
+                    .ForLoop => {
+                        cd -= 1u64
+                        if cd == 0u64 {
+                            let interval = if vm.step_interval == 0u64 { 1u64 } else { vm.step_interval }
+                            vm.steps += interval
+                            if vm.step_limit > 0u64 && vm.steps > vm.step_limit {
+                                cd = 0u64
+                                step_err = 1u8
+                                break
+                            }
+                            if vm.step_interval > 0u64 {
+                                let sf = vm.step_hook
+                                if !sf(mut vm.host, vm.steps) {
+                                    cd = 0u64
+                                    step_err = 2u8
+                                    break
+                                }
+                            }
+                            cd = interval
+                        }
+                        let ivv = fst[a.to_u64()]
+                        match ivv {
+                            .Num(iv) => {
+                                let lvv = fst[a.to_u64() + 1u64]
+                                let svv = fst[a.to_u64() + 2u64]
+                                match lvv {
+                                    .Num(lv) => match svv {
+                                        .Num(sv) => {
+                                            let nextv = iv + sv
+                                            let go = (sv > 0.0 && nextv <= lv) || (sv < 0.0 && nextv >= lv)
+                                            if go {
+                                                fst[a.to_u64()] = Value.Num(nextv)
+                                                fst[a.to_u64() + 3u64] = Value.Num(nextv)
+                                                new_pc = b.to_u64()
+                                            }
+                                        },
+                                        _ => { handled = false },
+                                    },
+                                    _ => { handled = false },
+                                }
+                            },
+                            _ => { handled = false },
+                        }
+                    },
+                    .GetGlobal => {
+                        let key = vm.heap.protos[pid.to_u64()].consts[b.to_u64()]
+                        let g = vm.heap.globals
+                        match table_get_raw(vm.heap, g, key) {
+                            .Some(gv) => { fst[a.to_u64()] = gv },
+                            .None => { handled = false },
+                        }
+                    },
+                    .GetTable => {
+                        let obj = if b >= 0i32 && b < 260i32 { fst[b.to_u64()] } else { vm.heap.protos[pid.to_u64()].consts[(-b - 1i32).to_u64()] }
+                        let key = if c >= 0i32 && c < 260i32 { fst[c.to_u64()] } else { vm.heap.protos[pid.to_u64()].consts[(-c - 1i32).to_u64()] }
+                        match obj {
+                            .Table(t) => {
+                                let tu = t.to_u64()
+                                let fast_done = false
+                                match key {
+                                    .Num(kf) => {
+                                        if kf >= 1.0 && kf <= 4_294_967_295.0 {
+                                            let ki = kf.to_u64()
+                                            let fl = std.f64.floor(kf)
+                                            if fl == kf {
+                                                let ar: [Value] = vm.heap.tables[tu].array.view_of()
+                                                if ki <= ar.len() {
+                                                    let arrv = ar[ki - 1u64]
+                                                    if !(arrv is .Nil) {
+                                                        fst[a.to_u64()] = arrv
+                                                        fast_done = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                                if !fast_done {
+                                    match table_get_raw(vm.heap, t, key) {
+                                        .Some(rawv) => { fst[a.to_u64()] = rawv },
+                                        .None => {
+                                            if vm.heap.tables[tu].meta is .None {
+                                                fst[a.to_u64()] = Value.Nil
+                                            } else {
+                                                handled = false
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                            _ => { handled = false },
+                        }
+                    },
+                    .SetTable => {
+                        let obj = fst[a.to_u64()]
+                        let key = if b >= 0i32 && b < 260i32 { fst[b.to_u64()] } else { vm.heap.protos[pid.to_u64()].consts[(-b - 1i32).to_u64()] }
+                        let val = if c == b { key } else if c >= 0i32 && c < 260i32 { fst[c.to_u64()] } else { vm.heap.protos[pid.to_u64()].consts[(-c - 1i32).to_u64()] }
+                        match obj {
+                            .Table(t) => {
+                                let tu = t.to_u64()
+                                let tb = vm.heap.tables[tu]
+                                let writable = !tb.readonly && tb.meta is .None
+                                if writable {
+                                    match key {
+                                        .Num(kf) => {
+                                            let done = false
+                                            if kf >= 1.0 && kf <= 4_294_967_295.0 && !(val is .Nil) {
+                                                let ki = kf.to_u64()
+                                                let fl = std.f64.floor(kf)
+                                                if fl == kf {
+                                                    let arlen = tb.array.len()
+                                                    let entries_empty = tb.entries.len() == 0u64
+                                                    let has_cap = arlen < tb.array.cap()
+                                                    if ki <= arlen {
+                                                        vm.heap.tables[tu].array[ki - 1u64] = val
+                                                        done = true
+                                                    } else if ki == arlen + 1u64 && entries_empty && has_cap {
+                                                        vm.heap.tables[tu].array.push(val)
+                                                        done = true
+                                                    }
+                                                }
+                                            }
+                                            if !done { handled = false }
+                                        },
+                                        _ => { handled = false },
+                                    }
+                                } else {
+                                    handled = false
+                                }
+                            },
+                            _ => { handled = false },
+                        }
+                    },
+                    .Len => {
+                        let x = if b >= 0i32 && b < 260i32 { fst[b.to_u64()] } else { vm.heap.protos[pid.to_u64()].consts[(-b - 1i32).to_u64()] }
+                        match x {
+                            .Str(id) => {
+                                let n = vm.heap.strs[id.to_u64()].bytes.len().to_f64()
+                                fst[a.to_u64()] = Value.Num(n)
+                            },
+                            .Table(t) => {
+                                let n = table_length(vm.heap, t).to_f64()
+                                fst[a.to_u64()] = Value.Num(n)
+                            },
+                            _ => { handled = false },
+                        }
+                    },
+                    .Call => {
+                        let done = false
+                        if b > 0i32 && c > 0i32 {
+                            let fidx_m = match fst[a.to_u64()] {
+                                .Func(id) => id.to_u64(),
+                                _ => 0xffff_ffff_ffff_ffffu64,
+                            }
+                            if fidx_m < vm.heap.funcs.len() {
+                                if vm.heap.funcs[fidx_m].alive && vm.heap.funcs[fidx_m].lua {
+                                    let pid2 = vm.heap.funcs[fidx_m].proto
+                                    let np2 = vm.heap.protos[pid2.to_u64()].num_params.to_u64()
+                                    let maxs2 = vm.heap.protos[pid2.to_u64()].max_stack.to_u64()
+                                    let nargs2 = (b - 1i32).to_u64()
+                                    let relarg = a.to_u64() + 1u64
+                                    let argstart = base + relarg
+                                    let dest2 = base + dd.to_u64()
+                                    if nargs2 <= np2 && vm.heap.exec_frames.len() < vm.max_frames && relarg + np2 <= 260u64 {
+if nargs2 < np2 {
+                                            let cl = nargs2
+                                            while cl < np2 {
+                                                fst[relarg + cl] = Value.Nil
+                                                cl += 1u64
+                                            }
+                                        }
+                                        let vst = vm.heap.exec_varargs.len()
+                                        let nres2 = (c - 1i32).to_u32()
+                                        vm.heap.exec_frames[fi].pc = next_pc.to_u32()
+                                        vm.heap.exec_frames.push(Frame {
+                                            func: fidx_m.to_u32(),
+                                            proto: pid2,
+                                            base: argstart.to_u32(),
+                                            pc: 0u32,
+                                            top: (argstart + maxs2).to_u32(),
+                                            vararg_start: vst.to_u32(),
+                                            nvar: 0u32,
+                                            nresults: nres2,
+                                            ret_dest: dest2.to_u32(),
+                                            maxs: maxs2.to_u32(),
+                                        })
+                                        restarted = true
+                                        done = true
+                                    }
+                                }
+                            }
+                        }
+                        if !done { handled = false }
+                    },
+                    .Return => {
+                        let done = false
+                        if b > 0i32 && frame.nvar == 0u32 && vm.heap.exec_open.len() == 0u64 && nf >= 2u64 && a.to_u64() + (b - 1i32).to_u64() <= 260u64 {
+                            fast_ret = true
+                            fast_ret_a = a
+                            fast_ret_b = b
+                            restarted = true
+                            done = true
+                        }
+                        if !done { handled = false }
+                    },
+                    _ => { handled = false },
+                }
+                if restarted {
+                    vm.step_countdown = cd
+                    break
+                }
+                if handled {
+                    pc = new_pc
+                    continue
+                }
+                slow_instr = instr
+                slow_pc = pcu
+                slow_next = next_pc
+                slow_line = vm.heap.protos[pid.to_u64()].lines[pcu]
+                slow = true
+                break
+            }
+        }
+        vm.stack = stack
+        if step_err != 0u8 {
+            vm.step_countdown = cd
+            if step_err == 1u8 { fail LuaError.Fail { msg: "script exceeded step limit" } }
+            fail LuaError.Fail { msg: "script killed by step hook" }
+        }
+        if fast_ret {
+            vm.step_countdown = cd
+            let count = (fast_ret_b - 1i32).to_u64()
+            let nres2 = frame.nresults.to_u64()
+            let final_count = if nres2 == 0u64 { count } else { nres2 }
+            let det = frame.ret_dest.to_u64()
+            let src = base + fast_ret_a.to_u64()
+            let ms: [Value] = vm.stack.view_of_mut()
+            let i: u64 = 0u64
+            while i < final_count {
+                let v = if i < count { ms[src + i] } else { Value.Nil }
+                ms[det + i] = v
+                i += 1u64
+            }
+            vm.heap.exec_frames.truncate(nf - 1u64)
+            vm.ret_count = final_count.to_u32()
+            let ci = nf - 2u64
+            let cbase = vm.heap.exec_frames[ci].base.to_u64()
+            let cmax = vm.heap.exec_frames[ci].maxs.to_u64()
+            let cend = cbase + cmax
+            let rend = det + final_count
+            let ce = if cend > rend { cend } else { rend }
+            let keep = ce + STACK_SLACK
+            if vm.stack.len() > keep { vm.stack.truncate(keep) }
+            vm.heap.exec_frames[ci].top = rend.to_u32()
+            continue
+        }
+        if slow {
+            cd -= 1u64
+            if cd == 0u64 {
+                let interval = if vm.step_interval == 0u64 { 1u64 } else { vm.step_interval }
+                vm.steps += interval
+                if vm.step_limit > 0u64 && vm.steps > vm.step_limit {
+                    fail LuaError.Fail { msg: "script exceeded step limit" }
+                }
+                if vm.step_interval > 0u64 {
+                    let sf = vm.step_hook
+                    if !sf(mut vm.host, vm.steps) {
+                        fail LuaError.Fail { msg: "script killed by step hook" }
+                    }
+                }
+                cd = interval
+            }
+            vm.step_countdown = cd
+            vm.heap.exec_frames[fi].pc = slow_pc.to_u32()
+            if vm.heap.gc_needed {
+                Lua.collect_now(mut vm)
+                continue
+            }
+            let code_len = vm.heap.protos[pid.to_u64()].code.len()
+            if slow_pc >= code_len {
+                do_return(mut vm, tid, 0i32, 1i32)?
+                continue
+            }
+            vm.heap.exec_frames[fi].pc = slow_next.to_u32()
+            if slow_instr.op is .Return {
+                do_return(mut vm, tid, slow_instr.a.to_i32(), slow_instr.b)?
+                continue
+            }
+            if slow_instr.op is .Call {
+                let frame_now = vm.heap.exec_frames[fi]
+                do_call(mut vm, tid, fi, frame_now, slow_instr, slow_line)?
+                continue
+            }
+            let frame_now = vm.heap.exec_frames[fi]
+            exec_instr(mut vm, tid, fi, frame_now, pid, slow_instr, slow_line)?
+            continue
+        }
+    }
+}
+
+pub fn run_loop<H>(mut vm: Lua<H>, tid: u32, stop_depth: u64) fails { LuaError } {
+    let r: Result<(), LuaError> = try {
+        run_loop_inner(mut vm, tid, stop_depth)?;
+        .Ok(())
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(_) => {},
+        .Err(e) => {
+            let ln = frame_line_from_pc(vm)
+            let ne = normalize_error(mut vm, tid, ln, move e)
+            fail ne
+        },
+    }
+}
+
+pub fn Lua.compile<H>(mut vm: Lua<H>, source: [u8], chunk_name: str) -> u32 fails { LuaError, SyntaxError } {
+    let ast = parse_chunk(source, chunk_name)?
+    compile_chunk(mut vm.heap, move ast, chunk_name, "main")?
+}
+
+pub fn Lua.eval_compiled<H>(mut vm: Lua<H>, pid: u32, args: [Value]) -> Vec<Value> fails { LuaError } {
+    vm.steps = 0u64
+    vm.step_countdown = if vm.step_interval > 0u64 { vm.step_interval } else if vm.step_limit > 0u64 { 1u64 } else { 0xffff_ffff_ffff_ffffu64 }
+    let ti = vm.heap.main_thread.to_u64()
+    let saved_stack = vm.stack.len()
+    let saved_varargs = vm.heap.exec_varargs.len()
+    let saved_frames = vm.heap.exec_frames.len()
+    let scratch = saved_stack
+    ensure_stack(mut vm, vm.heap.main_thread, scratch + 1u64)?
+    vm.stack[scratch] = Value.Nil
+    let base = scratch + 1u64
+    let nargs = args.len()
+    ensure_stack(mut vm, vm.heap.main_thread, base + nargs)?
+    let k: u64 = 0u64
+    while k < nargs {
+        vm.stack[base + k] = args[k]
+        k += 1u64
+    }
+    let fid = Heap.alloc_func_lua(mut vm.heap, pid, [])?
+    let np = vm.heap.protos[pid.to_u64()].num_params.to_u64()
+    let maxs = vm.heap.protos[pid.to_u64()].max_stack.to_u64()
+    let vstart = vm.heap.exec_varargs.len()
+    if nargs > np {
+        if vm.heap.exec_varargs.len() + (nargs - np) > MAX_STACK_VALUES {
+            fail LuaError.Fail { msg: "stack overflow" }
+        }
+        let j = np
+        while j < nargs {
+            let v = vm.stack[base + j]
+            vm.heap.exec_varargs.push(v)
+            j += 1u64
+        }
+    }
+    let nvar = if nargs > np { nargs - np } else { 0u64 }
+    ensure_stack(mut vm, vm.heap.main_thread, base + maxs)?
+    if nargs < np {
+        let cl = nargs
+        while cl < np {
+            vm.stack[base + cl] = Value.Nil
+            cl += 1u64
+        }
+    }
+    vm.heap.threads[ti].status = ThreadStatus.Running
+    vm.heap.exec_frames.push(Frame {
+        func: fid,
+        proto: pid,
+        base: base.to_u32(),
+        pc: 0u32,
+        top: (base + maxs).to_u32(),
+        vararg_start: vstart.to_u32(),
+        nvar: nvar.to_u32(),
+        nresults: 0u32,
+        ret_dest: scratch.to_u32(),
+        maxs: maxs.to_u32(),
+    })
+    let rr: Result<(), LuaError> = try {
+        run_loop(mut vm, vm.heap.main_thread, saved_frames)?;
+        .Ok(())
+    } catch { e => .Err(e) }
+    match rr {
+        .Err(e) => {
+            unwind_frames(mut vm, vm.heap.main_thread, saved_frames, saved_stack, saved_varargs)
+            fail e
+        },
+        .Ok(_) => {},
+    }
+    let rc = vm.ret_count.to_u64()
+    let out: Vec<Value> = Vec.with_capacity(rc)
+    let q: u64 = 0u64
+    while q < rc {
+        out.push(vm.stack[scratch + q])
+        q += 1u64
+    }
+    truncate_stack(mut vm, vm.heap.main_thread, saved_stack)
+    out
+}
+
+pub fn Lua.eval<H>(mut vm: Lua<H>, source: [u8], chunk_name: str, args: [Value]) -> Vec<Value> fails { LuaError, SyntaxError } {
+    let pid = Lua.compile(mut vm, source, chunk_name)?
+    Lua.eval_compiled(mut vm, pid, args)?
+}

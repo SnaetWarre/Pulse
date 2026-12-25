@@ -1,0 +1,79 @@
+namespace luacli
+
+@derive(Copy)
+struct Host {}
+
+fn host_hook(mut h: Host, mut heap: pulse.lua.Heap, id: u32, move args: Vec<pulse.lua.Value>) -> Vec<pulse.lua.Value> {
+    let _ = h
+    let _ = heap
+    let _ = id
+    let _ = args
+    let out: Vec<pulse.lua.Value> = []
+    out
+}
+
+fn step_hook(mut h: Host, n: u64) -> bool {
+    let _ = h
+    let _ = n
+    true
+}
+
+fn clock_hook() -> f64 { 0.0 }
+
+fn write_bytes(b: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(b)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    let src = buf.into_vec()
+    let vm0: Result<pulse.lua.Lua<Host>, pulse.lua.LuaError> = try {
+        .Ok(pulse.lua.Lua.new(move Host {}, host_hook, step_hook, clock_hook)?)
+    } catch { e => .Err(e) }
+    let vm = match vm0 { .Ok(v) => v, .Err(_) => return 1 }
+    let ol: Result<(), pulse.lua.LuaError> = try { pulse.lua.open_libs(mut vm)?; .Ok(()) } catch { e => .Err(e) }
+    match ol { .Ok(_) => {}, .Err(_) => return 1 }
+    let er: Result<Vec<pulse.lua.Value>, pulse.lua.LuaError> = try {
+        .Ok(pulse.lua.Lua.eval(mut vm, src.view_of(), "user_script", [])?)
+    } catch {
+        pulse.lua.SyntaxError.Message { line, msg } => {
+            let text = "user_script:$line: $msg"
+            return write_bytes(text)
+        },
+        e => .Err(e),
+    }
+    match er {
+        .Err(e) => {
+            match pulse.lua.Lua.error_bytes(vm, e) {
+                .Some(bs) => write_bytes(bs.view_of()),
+                .None => write_bytes(b"RUNTIME_ERROR"),
+            }
+        },
+        .Ok(res) => {
+            if res.len() == 0u64 { return 0u8 }
+            match res[0] {
+                .Str(id) => {
+                    let bs = pulse.lua.str_bytes(vm.heap, id)
+                    write_bytes(bs)
+                },
+                .Num(x) => {
+                    let nb = pulse.lua.fmt_number(x)
+                    write_bytes(nb.view_of())
+                },
+                .Bool(b) => { if b { write_bytes(b"true") } else { write_bytes(b"false") } },
+                .Nil => write_bytes(b"nil"),
+                _ => write_bytes(b"<value>"),
+            }
+        },
+    }
+}

@@ -1,0 +1,88 @@
+/// Lua 5.1 AST: arena nodes shared by the parser and compiler.
+namespace pulse.lua
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Concat
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+@derive(Copy, Eq)
+pub enum UnOp {
+    Neg
+    Not
+    Len
+}
+
+pub enum FieldKey {
+    Array
+    Named(Vec<u8>)
+    Keyed(u32)
+}
+
+pub struct TableField {
+    pub key: FieldKey
+    pub value: u32
+}
+
+pub enum NodeKind {
+    Nil
+    True
+    False
+    Number(f64)
+    Str(Vec<u8>)
+    Vararg
+    Name(Vec<u8>)
+    Index { obj: u32, key: u32 }
+    Call { func: u32, args: Vec<u32>, method: Option<Vec<u8>> }
+    Function { params: Vec<Vec<u8>>, vararg: bool, body: Vec<u32> }
+    Table { fields: Vec<TableField> }
+    Bin { op: BinOp, left: u32, right: u32 }
+    Un { op: UnOp, expr: u32 }
+    Paren(u32)
+    Local { names: Vec<Vec<u8>>, exprs: Vec<u32> }
+    Assign { targets: Vec<u32>, exprs: Vec<u32> }
+    CallStmt(u32)
+    Do(Vec<u32>)
+    While { cond: u32, body: Vec<u32> }
+    Repeat { body: Vec<u32>, cond: u32 }
+    If { cond: u32, then_body: Vec<u32>, else_body: Vec<u32> }
+    ForNum { name: Vec<u8>, start: u32, limit: u32, step: Option<u32>, body: Vec<u32> }
+    ForIn { names: Vec<Vec<u8>>, exprs: Vec<u32>, body: Vec<u32> }
+    Return(Vec<u32>)
+    Break
+    LocalFunction { name: Vec<u8>, func: u32 }
+}
+
+pub struct AstNode {
+    pub kind: NodeKind
+    pub line: u32
+}
+
+pub struct Ast {
+    pub nodes: Vec<AstNode>
+    pub root: Vec<u32>
+}
+
+pub fn Ast.new() -> Ast {
+    Ast { nodes: [], root: [] }
+}
+
+pub fn Ast.add(mut a: Ast, line: u32, move kind: NodeKind) -> u32 {
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(AstNode { kind, line })
+    id
+}

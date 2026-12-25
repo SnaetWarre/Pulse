@@ -1,0 +1,164 @@
+/// Lua BitOp library (32-bit bitwise operations on Lua numbers).
+namespace pulse.lua
+
+@overflow(wrap)
+pub fn bit_to_u32(x: f64) -> u32 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) { return 0u32 }
+    let t = if x >= 0.0 { std.f64.floor(x + 0.5) } else { std.f64.ceil(x - 0.5) }
+    let m = t - std.f64.floor(t / 4294967296.0) * 4294967296.0
+    if m < 0.0 { m += 4294967296.0 }
+    if m >= 4294967296.0 { m -= 4294967296.0 }
+    if m < 0.0 { m = 0.0 }
+    m.to_u32()
+}
+
+pub fn bit_signed(u: u32) -> f64 {
+    let s = u.to_i32()
+    s.to_f64()
+}
+
+fn bit_arg<H>(vm: Lua<H>, args: [Value], i: u64, fname: str) -> u32 fails { LuaError } {
+    let v = arg_at(args, i)
+    let x = check_number(vm, i + 1u64, fname, v)?
+    bit_to_u32(x)
+}
+
+fn bit_name(nid: u32) -> str {
+    if nid == NID_BIT_ARSHIFT { return "arshift" }
+    if nid == NID_BIT_BAND { return "band" }
+    if nid == NID_BIT_BNOT { return "bnot" }
+    if nid == NID_BIT_BOR { return "bor" }
+    if nid == NID_BIT_BSWAP { return "bswap" }
+    if nid == NID_BIT_BXOR { return "bxor" }
+    if nid == NID_BIT_LSHIFT { return "lshift" }
+    if nid == NID_BIT_ROL { return "rol" }
+    if nid == NID_BIT_ROR { return "ror" }
+    if nid == NID_BIT_RSHIFT { return "rshift" }
+    if nid == NID_BIT_TOBIT { return "tobit" }
+    if nid == NID_BIT_TOHEX { return "tohex" }
+    "bit"
+}
+
+@overflow(wrap)
+fn shl(a: u32, n: i64) -> u32 {
+    let k = n & 31i64
+    a << k.to_u32()
+}
+
+@overflow(wrap)
+fn shr(a: u32, n: i64) -> u32 {
+    let k = n & 31i64
+    a >> k.to_u32()
+}
+
+@overflow(wrap)
+fn sar(a: u32, n: i64) -> u32 {
+    let k = n & 31i64
+    let s = a.to_i32()
+    (s >> k.to_i32()).to_u32()
+}
+
+@overflow(wrap)
+fn rotl(a: u32, n: i64) -> u32 {
+    let k = n & 31i64
+    if k == 0i64 { return a }
+    (a << k.to_u32()) | (a >> (32u32 - k.to_u32()))
+}
+
+@overflow(wrap)
+fn rotr(a: u32, n: i64) -> u32 {
+    let k = n & 31i64
+    if k == 0i64 { return a }
+    (a >> k.to_u32()) | (a << (32u32 - k.to_u32()))
+}
+
+@overflow(wrap)
+fn bswap_u32(u: u32) -> u32 {
+    ((u & 0xffu32) << 24u32) | ((u & 0xff00u32) << 8u32) | ((u >> 8u32) & 0xff00u32) | ((u >> 24u32) & 0xffu32)
+}
+
+pub fn bit_call<H>(mut vm: Lua<H>, nid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let _ = line
+    let fname = bit_name(nid)
+    let out: Vec<Value> = []
+    if nid == NID_BIT_TOBIT {
+        if args.len() == 0u64 { fail bad_arg(1u64, fname, "number expected, got no value") }
+        let u = bit_arg(vm, args, 0u64, fname)?
+        out.push(Value.Num(bit_signed(u)))
+        return out
+    }
+    if nid == NID_BIT_BNOT {
+        if args.len() == 0u64 { fail bad_arg(1u64, fname, "number expected, got no value") }
+        let u = bit_arg(vm, args, 0u64, fname)?
+        out.push(Value.Num(bit_signed(~u)))
+        return out
+    }
+    if nid == NID_BIT_BSWAP {
+        if args.len() == 0u64 { fail bad_arg(1u64, fname, "number expected, got no value") }
+        let u = bit_arg(vm, args, 0u64, fname)?
+        let b = bswap_u32(u)
+        out.push(Value.Num(bit_signed(b)))
+        return out
+    }
+    if nid == NID_BIT_BAND || nid == NID_BIT_BOR || nid == NID_BIT_BXOR {
+        if args.len() == 0u64 {
+            if nid == NID_BIT_BAND { out.push(Value.Num(-1.0)) } else { out.push(Value.Num(0.0)) }
+            return out
+        }
+        let acc: u32 = if nid == NID_BIT_BAND { 0xffff_ffffu32 } else { 0u32 }
+        let i: u64 = 0u64
+        while i < args.len() {
+            let u = bit_arg(vm, args, i, fname)?
+            if nid == NID_BIT_BAND { acc = acc & u }
+            else if nid == NID_BIT_BOR { acc = acc | u }
+            else { acc = acc ^ u }
+            i += 1u64
+        }
+        out.push(Value.Num(bit_signed(acc)))
+        return out
+    }
+    if nid == NID_BIT_LSHIFT || nid == NID_BIT_RSHIFT || nid == NID_BIT_ARSHIFT || nid == NID_BIT_ROL || nid == NID_BIT_ROR {
+        let a = bit_arg(vm, args, 0u64, fname)?
+        if args.len() < 2u64 { fail bad_arg(2u64, fname, "number expected, got no value") }
+        let nf = check_number(vm, 2u64, fname, args[1])?
+        let n = nf.to_i64()
+        let r: u32 = 0u32
+        if nid == NID_BIT_LSHIFT {
+            if n >= 0i64 { r = shl(a, n) } else { r = shr(a, -n) }
+        } else if nid == NID_BIT_RSHIFT {
+            if n >= 0i64 { r = shr(a, n) } else { r = shl(a, -n) }
+        } else if nid == NID_BIT_ARSHIFT {
+            if n >= 0i64 { r = sar(a, n) } else { r = sar(a, 0i64) }
+        } else if nid == NID_BIT_ROL {
+            r = rotl(a, n)
+        } else {
+            r = rotr(a, n)
+        }
+        out.push(Value.Num(bit_signed(r)))
+        return out
+    }
+    if nid == NID_BIT_TOHEX {
+        if args.len() == 0u64 { fail bad_arg(1u64, fname, "number expected, got no value") }
+        let u = bit_arg(vm, args, 0u64, fname)?
+        let n: i64 = 8i64
+        let upper = false
+        if args.len() > 1u64 && !(args[1] is .Nil) {
+            let nf = check_number(vm, 2u64, fname, args[1])?
+            let ni = nf.to_i64()
+            if ni >= 0i64 { n = ni } else { n = -ni; upper = true }
+        }
+        if n > 8i64 { n = 8i64 }
+        let digits = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" }
+        let chars: Vec<u8> = Vec.with_capacity(n.to_u64())
+        let sh: i64 = (n - 1i64) * 4i64
+        while sh >= 0i64 {
+            let nib = ((u >> sh.to_u32()) & 15u32).to_u64()
+            chars.push(digits[nib])
+            sh -= 4i64
+        }
+        let sid = Heap.alloc_str_vec(mut vm.heap, chars)?
+        out.push(Value.Str(sid))
+        return out
+    }
+    out
+}

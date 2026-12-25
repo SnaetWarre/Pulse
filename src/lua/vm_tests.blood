@@ -1,0 +1,172 @@
+namespace pulse.lua
+
+@derive(Copy)
+pub struct TestHost { pub n: u64 }
+
+fn test_host(mut h: TestHost, mut heap: Heap, id: u32, move args: Vec<Value>) -> Vec<Value> {
+    let _ = h
+    let _ = heap
+    let _ = id
+    let _ = args
+    let out: Vec<Value> = []
+    out
+}
+
+fn test_step(mut h: TestHost, n: u64) -> bool {
+    let _ = h
+    let _ = n
+    true
+}
+
+fn test_clock() -> f64 { 0.0 }
+
+fn new_vm() -> Lua<TestHost> fails { LuaError } {
+    Lua.new(move TestHost { n: 0u64 }, test_host, test_step, test_clock)?
+}
+
+fn new_ready_vm() -> Lua<TestHost> fails { LuaError } {
+    let vm = Lua.new(move TestHost { n: 0u64 }, test_host, test_step, test_clock)?
+    open_libs(mut vm)?
+    vm
+}
+
+fn eval_first_str(mut vm: Lua<TestHost>, src: str) -> str fails { LuaError, SyntaxError } {
+    let res = Lua.eval(mut vm, src, "user_script", [])?
+    if res.len() == 0u64 { return "<none>" }
+    match res[0] {
+        .Str(id) => {
+            let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+            try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => "<binary>" }
+        },
+        _ => "<notstr>",
+    }
+}
+
+fn eval_num(mut vm: Lua<TestHost>, src: str) -> f64 fails { LuaError, SyntaxError } {
+    let res = Lua.eval(mut vm, src, "user_script", [])?
+    if res.len() == 0u64 { return -999.0 }
+    match res[0] { .Num(x) => x, _ => -888.0 }
+}
+
+test "vm arithmetic and locals" {
+    let vm = new_vm()?
+    assert eval_num(mut vm, "return 1+2*3")? == 7.0
+    assert eval_num(mut vm, "local a,b = 5, 7; a, b = b, a; return a * 10 + b")? == 75.0
+    assert eval_num(mut vm, "return 2^3^2")? == 512.0
+    assert eval_num(mut vm, "return -2^2")? == -4.0
+}
+
+test "vm loops and functions" {
+    let vm = new_vm()?
+    assert eval_num(mut vm, "local s=0 for i=1,10 do s=s+i end return s")? == 55.0
+    assert eval_num(mut vm, "local s=0 local i=0 while i<5 do i=i+1 s=s+i end return s")? == 15.0
+    assert eval_num(mut vm, "local n=0 repeat n=n+1 until n>=4 return n")? == 4.0
+    assert eval_num(mut vm, "local function f(n) if n<=1 then return 1 end return n*f(n-1) end return f(5)")? == 120.0
+}
+
+test "vm tables" {
+    let vm = new_vm()?
+    assert eval_num(mut vm, "local t={} t[1]=10 t[2]=20 t.x=5 return t[1]+t[2]+t.x")? == 35.0
+    assert eval_num(mut vm, "local t={1,2,3,4} local s=0 for i=1,#t do s=s+t[i] end return s")? == 10.0
+}
+
+test "vm closures" {
+    let vm = new_vm()?
+    assert eval_num(mut vm, "local function mk(x) return function(y) x=x+y return x end end local f=mk(10) return f(5)+f(2)")? == 32.0
+    assert eval_num(mut vm, "local fs={} for i=1,3 do fs[i]=function() return i end end return fs[1]()+fs[2]()*10+fs[3]()*100")? == 321.0
+}
+
+test "base functions" {
+    let vm = new_ready_vm()?
+    assert eval_num(mut vm, "return tonumber('42')+1")? == 43.0
+    assert eval_num(mut vm, "return select('#', 1,2,3)")? == 3.0
+    assert eval_num(mut vm, "local t={1,2,3} local s=0 for i,v in ipairs(t) do s=s+i*v end return s")? == 14.0
+    assert eval_num(mut vm, "local t={a=1,b=2} local s=0 for k,v in pairs(t) do s=s+v end return s")? == 3.0
+    assert eval_num(mut vm, "return type({}) == 'table' and 1 or 0")? == 1.0
+    assert eval_num(mut vm, "local t=setmetatable({},{__index=function(t,k) return k..'!' end}) return #t.abc")? == 4.0
+    assert eval_num(mut vm, "local ok,e=pcall(function() return error('boom') end) return ok and 0 or #e")? == 19.0
+    let s = eval_first_str(mut vm, "local ok,e=pcall(function() return nope end) return e")?
+    assert s == "user_script:1: Script attempted to access nonexistent global variable 'nope'"
+    let t = eval_first_str(mut vm, "local ok,e=pcall(function() nope=1 end) return e")?
+    assert t == "user_script:1: Attempt to modify a readonly table"
+    let v = eval_first_str(mut vm, "return _VERSION")?
+    assert v == "Lua 5.1"
+}
+
+test "string library basics" {
+    let vm = new_ready_vm()?
+    assert eval_first_str(mut vm, "return string.upper('abc')")? == "ABC"
+    assert eval_first_str(mut vm, "return string.sub('abcdef', 2, -2)")? == "bcde"
+    assert eval_first_str(mut vm, "return string.rep('ab', 3)")? == "ababab"
+    assert eval_first_str(mut vm, "return string.format('%d %s %.2f', 42, 'x', 3.14159)")? == "42 x 3.14"
+    assert eval_first_str(mut vm, "return string.format('%05d', -7)")? == "-0007"
+    assert eval_num(mut vm, "return string.byte('A')")? == 65.0
+    assert eval_first_str(mut vm, "return string.char(72, 105)")? == "Hi"
+    assert eval_first_str(mut vm, "return string.reverse('abc')")? == "cba"
+    assert eval_first_str(mut vm, "return ('x'):rep(3)")? == "xxx"
+
+}
+
+test "string patterns" {
+    let vm = new_ready_vm()?
+    assert eval_num(mut vm, "return select(1, string.find('hello world', 'o w'))")? == 5.0
+    assert eval_num(mut vm, "return select(2, string.find('hello world', 'o w'))")? == 7.0
+    assert eval_first_str(mut vm, "return string.match('abc123def', '%d+')")? == "123"
+    assert eval_first_str(mut vm, "return string.gsub('hello world', 'o', '0')")? == "hell0 w0rld"
+    assert eval_first_str(mut vm, "local t={} for w in string.gmatch('a,b,c', '[^,]+') do t[#t+1]=w end return table.concat(t,'-')")? == "a-b-c"
+    assert eval_first_str(mut vm, "return string.gsub('abc', '(%a)', '%1%1')")? == "aabbcc"
+    assert eval_num(mut vm, "return select(2, string.gsub('aaa', 'a', 'b'))")? == 3.0
+    assert eval_first_str(mut vm, "return string.match('  x ', '^%s*(.-)%s*$')")? == "x"
+}
+
+test "table library" {
+    let vm = new_ready_vm()?
+    assert eval_first_str(mut vm, "local t={1,2,3} table.insert(t, 2, 9) return table.concat(t, ',')")? == "1,9,2,3"
+    assert eval_num(mut vm, "local t={1,2,3} local r=table.remove(t,2) return #t*10+r")? == 22.0
+    assert eval_first_str(mut vm, "local t={3,1,2} table.sort(t) return table.concat(t, ',')")? == "1,2,3"
+    assert eval_first_str(mut vm, "local t={3,1,2} table.sort(t, function(a,b) return a>b end) return table.concat(t, ',')")? == "3,2,1"
+    assert eval_num(mut vm, "return table.getn({1,2,3,4})")? == 4.0
+}
+
+test "math and bit" {
+    let vm = new_ready_vm()?
+    assert eval_num(mut vm, "return math.floor(3.7) + math.ceil(1.2)")? == 5.0
+    assert eval_num(mut vm, "return math.max(3, 9, 2)")? == 9.0
+    assert eval_num(mut vm, "local a,b=math.modf(2.75) return a*10+b*100")? == 95.0
+    assert eval_num(mut vm, "return bit.band(0xff, 0x0f)")? == 15.0
+    assert eval_num(mut vm, "return bit.lshift(1, 4)")? == 16.0
+    assert eval_first_str(mut vm, "return bit.tohex(255, 4)")? == "00ff"
+}
+
+test "coroutines" {
+    let vm = new_ready_vm()?
+    assert eval_first_str(mut vm, "local co=coroutine.create(function(a,b) local c=coroutine.yield(a+b) return c*2 end) local ok,x=coroutine.resume(co,2,3) local ok2,y=coroutine.resume(co,10) return tostring(ok)..':'..tostring(x)..':'..tostring(ok2)..':'..tostring(y)..':'..coroutine.status(co)")? == "true:5:true:20:dead"
+    assert eval_first_str(mut vm, "local f=coroutine.wrap(function() coroutine.yield('a'); coroutine.yield('b'); return 'c' end) return f()..f()..f()")? == "abc"
+    assert eval_first_str(mut vm, "local co=coroutine.create(function() local ok,e=pcall(function() coroutine.yield(1) end) return tostring(ok) end) local ok,v=coroutine.resume(co) return tostring(ok)..v..coroutine.status(co)")? == "truefalsedead"
+    assert eval_first_str(mut vm, "local co=coroutine.create(function() error('oops') end) local ok,e=coroutine.resume(co) return tostring(ok)..':'..tostring(e)")? == "false:user_script:1: oops"
+    assert eval_num(mut vm, "local co=coroutine.create(function() return 7 end) local ok,v=coroutine.resume(co) return v")? == 7.0
+}
+
+test "cjson" {
+    let vm = new_ready_vm()?
+    assert eval_first_str(mut vm, "return cjson.encode({1,2,3})")? == "[1,2,3]"
+    assert eval_first_str(mut vm, "return cjson.encode({a=1})")? == "{\"a\":1}"
+    assert eval_first_str(mut vm, "return cjson.encode(nil)")? == "null"
+    assert eval_first_str(mut vm, "return cjson.encode({})")? == "{}"
+    assert eval_first_str(mut vm, "return cjson.encode('a\\nb')")? == "\"a\\nb\""
+    assert eval_first_str(mut vm, "local t=cjson.decode('{\"a\":[1,true,false,null,\"x\"]}') return tostring(t.a[1])..tostring(t.a[2])..tostring(t.a[3])..tostring(t.a[4]==cjson.null)..t.a[5]")? == "1truefalsetruex"
+    assert eval_num(mut vm, "return cjson.decode('1e3')")? == 1000.0
+    assert eval_first_str(mut vm, "local ok,e=pcall(cjson.decode,'[') return e")? == "Expected value but found T_END at character 2"
+}
+
+test "cmsgpack and struct" {
+    let vm = new_ready_vm()?
+    assert eval_num(mut vm, "local t={} for i=1,5 do t[i]=i end local u=cmsgpack.unpack(cmsgpack.pack(t)) return u[1]+u[5]")? == 6.0
+    assert eval_first_str(mut vm, "local s=cmsgpack.pack('hello') return string.format('%02x', string.byte(s,1))")? == "a5"
+    assert eval_num(mut vm, "return struct.size('<bhi')")? == 7.0
+    assert eval_num(mut vm, "return struct.size('!bhi')")? == 8.0
+    assert eval_first_str(mut vm, "local s=struct.pack('<i4', 258) return string.format('%02x%02x%02x%02x', string.byte(s,1,4))")? == "02010000"
+    assert eval_num(mut vm, "local s=struct.pack('>i4', -2) local a=struct.unpack('>i4', s) return a")? == -2.0
+    assert eval_first_str(mut vm, "local s=struct.pack('<s','abc') return struct.unpack('<s', s)")? == "abc"
+    assert eval_num(mut vm, "local s=struct.pack('<f', 1.5) local v=struct.unpack('<f', s) return v")? == 1.5
+}

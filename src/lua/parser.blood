@@ -1,0 +1,654 @@
+/// Lua 5.1 recursive-descent parser: tokens to AST. Recursion is bounded.
+namespace pulse.lua
+
+priv const MAX_SYNTAX_DEPTH: u32 = 200u32
+
+pub struct Parser {
+    lex: Lexer
+    tok: Token
+    ast: Ast
+    depth: u32
+    loop_depth: u32
+    vararg: Vec<bool>
+    chunk: str
+}
+
+pub fn parse_chunk(src: [u8], chunk: str) -> Ast fails { SyntaxError } {
+    let lex = Lexer.new(src, chunk)
+    let lex2 = lex
+    let tok = Lexer.next(mut lex2)?
+    let p = Parser {
+        lex: lex2,
+        tok,
+        ast: Ast.new(),
+        depth: 0u32,
+        loop_depth: 0u32,
+        vararg: [true],
+        chunk: chunk.clone(),
+    }
+    let q = p
+    parse_program(mut q)?
+}
+
+priv fn tag_of(k: TokenKind) -> u32 {
+    match k {
+        .TEof => 0u32,
+        .Name(_) => 1u32,
+        .String(_) => 2u32,
+        .Number(_) => 3u32,
+        .KwAnd => 4u32,
+        .KwBreak => 5u32,
+        .KwDo => 6u32,
+        .KwElse => 7u32,
+        .KwElseif => 8u32,
+        .KwEnd => 9u32,
+        .KwFalse => 10u32,
+        .KwFor => 11u32,
+        .KwFunction => 12u32,
+        .KwIf => 13u32,
+        .KwIn => 14u32,
+        .KwLocal => 15u32,
+        .KwNil => 16u32,
+        .KwNot => 17u32,
+        .KwOr => 18u32,
+        .KwRepeat => 19u32,
+        .KwReturn => 20u32,
+        .KwThen => 21u32,
+        .KwTrue => 22u32,
+        .KwUntil => 23u32,
+        .KwWhile => 24u32,
+        .Plus => 25u32,
+        .Minus => 26u32,
+        .Star => 27u32,
+        .Slash => 28u32,
+        .Percent => 29u32,
+        .Caret => 30u32,
+        .Hash => 31u32,
+        .EqEq => 32u32,
+        .TildeEq => 33u32,
+        .LtEq => 34u32,
+        .GtEq => 35u32,
+        .Lt => 36u32,
+        .Gt => 37u32,
+        .Eq => 38u32,
+        .LParen => 39u32,
+        .RParen => 40u32,
+        .LBrace => 41u32,
+        .RBrace => 42u32,
+        .LBracket => 43u32,
+        .RBracket => 44u32,
+        .Semi => 45u32,
+        .Colon => 46u32,
+        .Comma => 47u32,
+        .Dot => 48u32,
+        .DotDot => 49u32,
+        .DotDotDot => 50u32,
+    }
+}
+
+priv fn is_tag(p: Parser, t: u32) -> bool {
+    tag_of(p.tok.kind) == t
+}
+
+priv fn near_of(p: Parser) -> str {
+    display_bytes(p.tok.text.view_of(), 40u64)
+}
+
+priv fn err_near(p: Parser, msg: str) -> SyntaxError {
+    let near = near_of(p)
+    SyntaxError.Message { line: p.tok.line, msg: "$msg near '$near'" }
+}
+
+priv fn advance(mut p: Parser) fails { SyntaxError } {
+    let t = Lexer.next(mut p.lex)?
+    let old = std.mem.replace<Token>(mut p.tok, move t)
+    let _ = old
+}
+
+priv fn expect_tag(mut p: Parser, want: u32, label: str) fails { SyntaxError } {
+    if !is_tag(p, want) {
+        fail err_near(p, "'$label' expected")
+    }
+    advance(mut p)?
+}
+
+priv fn expect_name(mut p: Parser) -> Vec<u8> fails { SyntaxError } {
+    if !is_tag(p, 1u32) {
+        fail err_near(p, "'<name>' expected")
+    }
+    let name: Vec<u8> = match p.tok.kind {
+        .Name(n) => n.clone(),
+        _ => return fail err_near(p, "'<name>' expected"),
+    }
+    advance(mut p)?
+    name
+}
+
+priv fn binop_info(k: TokenKind) -> Option<(BinOp, u8, u8)> {
+    match k {
+        .KwOr => .Some((BinOp.Or, 1u8, 1u8)),
+        .KwAnd => .Some((BinOp.And, 2u8, 2u8)),
+        .Lt => .Some((BinOp.Lt, 3u8, 3u8)),
+        .Gt => .Some((BinOp.Gt, 3u8, 3u8)),
+        .LtEq => .Some((BinOp.Le, 3u8, 3u8)),
+        .GtEq => .Some((BinOp.Ge, 3u8, 3u8)),
+        .TildeEq => .Some((BinOp.Ne, 3u8, 3u8)),
+        .EqEq => .Some((BinOp.Eq, 3u8, 3u8)),
+        .DotDot => .Some((BinOp.Concat, 5u8, 4u8)),
+        .Plus => .Some((BinOp.Add, 6u8, 6u8)),
+        .Minus => .Some((BinOp.Sub, 6u8, 6u8)),
+        .Star => .Some((BinOp.Mul, 7u8, 7u8)),
+        .Slash => .Some((BinOp.Div, 7u8, 7u8)),
+        .Percent => .Some((BinOp.Mod, 7u8, 7u8)),
+        .Caret => .Some((BinOp.Pow, 10u8, 9u8)),
+        _ => .None,
+    }
+}
+
+priv fn is_terminator(k: TokenKind) -> bool {
+    let t = tag_of(k)
+    t == 0u32 || t == 7u32 || t == 8u32 || t == 9u32 || t == 23u32
+}
+
+priv fn parse_program(mut p: Parser) -> Ast fails { SyntaxError } {
+    let body = parse_block(mut p)?
+    expect_tag(mut p, 0u32, "<eof>")?
+    let old = std.mem.replace<Vec<u32>>(mut p.ast.root, body)
+    let _ = old
+    std.mem.replace<Ast>(mut p.ast, Ast.new())
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
+    p.depth += 1u32
+    if p.depth > MAX_SYNTAX_DEPTH {
+        p.depth -= 1u32
+        fail SyntaxError.Message { line: p.tok.line, msg: "chunk has too many syntax levels" }
+    }
+    let list: Vec<u32> = []
+    loop {
+        if is_terminator(p.tok.kind) {
+            break
+        }
+        if is_tag(p, 45u32) { // ;
+            advance(mut p)?
+            continue
+        }
+        if is_tag(p, 20u32) { // return
+            let n = parse_return(mut p)?
+            list.push(n)
+            break
+        }
+        let n = parse_statement(mut p)?
+        list.push(n)
+    }
+    p.depth -= 1u32
+    list
+}
+
+priv fn parse_return(mut p: Parser) -> u32 fails { SyntaxError } {
+    let line = p.tok.line
+    advance(mut p)?
+    let exprs: Vec<u32> = []
+    if !is_terminator(p.tok.kind) && !is_tag(p, 45u32) {
+        let es = parse_exprlist(mut p)?
+        let old = std.mem.replace<Vec<u32>>(mut exprs, move es)
+        let _ = old
+    }
+    if is_tag(p, 45u32) {
+        advance(mut p)?
+    }
+    Ast.add(mut p.ast, line, NodeKind.Return(exprs))
+}
+
+priv fn parse_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let line = p.tok.line
+    let t = tag_of(p.tok.kind)
+    if t == 15u32 { // local
+        advance(mut p)?
+        if is_tag(p, 12u32) { // function
+            advance(mut p)?
+            let name = expect_name(mut p)?
+            let func = parse_funcbody(mut p, false)?
+            return Ast.add(mut p.ast, line, NodeKind.LocalFunction { name, func })
+        }
+        let names: Vec<Vec<u8>> = []
+        let first = expect_name(mut p)?
+        names.push(first)
+        while is_tag(p, 47u32) {
+            advance(mut p)?
+            names.push(expect_name(mut p)?)
+        }
+        let exprs: Vec<u32> = []
+        if is_tag(p, 38u32) {
+            advance(mut p)?
+            let es = parse_exprlist(mut p)?
+            let old = std.mem.replace<Vec<u32>>(mut exprs, move es)
+            let _ = old
+        }
+        return Ast.add(mut p.ast, line, NodeKind.Local { names, exprs })
+    }
+    if t == 12u32 { // function
+        advance(mut p)?
+        let nline = p.tok.line
+        let name = expect_name(mut p)?
+        let target: u32 = Ast.add(mut p.ast, nline, NodeKind.Name(name))
+        let cur = target
+        let is_method = false
+        let mname: Vec<u8> = []
+        loop {
+            if is_tag(p, 48u32) { // .
+                let dotline = p.tok.line
+                advance(mut p)?
+                let field = expect_name(mut p)?
+                let key = Ast.add(mut p.ast, dotline, NodeKind.Str(field))
+                cur = Ast.add(mut p.ast, dotline, NodeKind.Index { obj: cur, key })
+            } else if is_tag(p, 46u32) { // :
+                let colline = p.tok.line
+                advance(mut p)?
+                let method = expect_name(mut p)?
+                let key = Ast.add(mut p.ast, colline, NodeKind.Str(method.clone()))
+                cur = Ast.add(mut p.ast, colline, NodeKind.Index { obj: cur, key })
+                let _ = mname
+                mname = method
+                is_method = true
+                break
+            } else {
+                break
+            }
+        }
+        let func = parse_funcbody(mut p, is_method)?
+        let targets: Vec<u32> = []
+        targets.push(cur)
+        let exprs: Vec<u32> = []
+        exprs.push(func)
+        return Ast.add(mut p.ast, line, NodeKind.Assign { targets, exprs })
+    }
+    if t == 11u32 { // for
+        advance(mut p)?
+        let first = expect_name(mut p)?
+        if is_tag(p, 38u32) { // =
+            advance(mut p)?
+            let start = parse_expr(mut p)?
+            expect_tag(mut p, 47u32, ",")?
+            let limit = parse_expr(mut p)?
+            let step: Option<u32> = if is_tag(p, 47u32) {
+                advance(mut p)?
+                .Some(parse_expr(mut p)?)
+            } else {
+                .None
+            }
+            expect_tag(mut p, 6u32, "do")?
+            p.loop_depth += 1u32
+            let body = parse_block(mut p)?
+            p.loop_depth -= 1u32
+            expect_tag(mut p, 9u32, "end")?
+            return Ast.add(mut p.ast, line, NodeKind.ForNum { name: first, start, limit, step, body })
+        }
+        let names: Vec<Vec<u8>> = []
+        names.push(first)
+        while is_tag(p, 47u32) {
+            advance(mut p)?
+            names.push(expect_name(mut p)?)
+        }
+        expect_tag(mut p, 14u32, "in")?
+        let exprs = parse_exprlist(mut p)?
+        expect_tag(mut p, 6u32, "do")?
+        p.loop_depth += 1u32
+        let body = parse_block(mut p)?
+        p.loop_depth -= 1u32
+        expect_tag(mut p, 9u32, "end")?
+        return Ast.add(mut p.ast, line, NodeKind.ForIn { names, exprs, body })
+    }
+    if t == 24u32 { // while
+        advance(mut p)?
+        let cond = parse_expr(mut p)?
+        expect_tag(mut p, 6u32, "do")?
+        p.loop_depth += 1u32
+        let body = parse_block(mut p)?
+        p.loop_depth -= 1u32
+        expect_tag(mut p, 9u32, "end")?
+        return Ast.add(mut p.ast, line, NodeKind.While { cond, body })
+    }
+    if t == 19u32 { // repeat
+        advance(mut p)?
+        p.loop_depth += 1u32
+        let body = parse_block(mut p)?
+        p.loop_depth -= 1u32
+        expect_tag(mut p, 23u32, "until")?
+        let cond = parse_expr(mut p)?
+        return Ast.add(mut p.ast, line, NodeKind.Repeat { body, cond })
+    }
+    if t == 13u32 { // if
+        advance(mut p)?
+        let cond = parse_expr(mut p)?
+        expect_tag(mut p, 21u32, "then")?
+        let then_body = parse_block(mut p)?
+        let else_body = parse_if_tail(mut p)?
+        expect_tag(mut p, 9u32, "end")?
+        return Ast.add(mut p.ast, line, NodeKind.If { cond, then_body, else_body })
+    }
+    if t == 6u32 { // do
+        advance(mut p)?
+        let body = parse_block(mut p)?
+        expect_tag(mut p, 9u32, "end")?
+        return Ast.add(mut p.ast, line, NodeKind.Do(body))
+    }
+    if t == 5u32 { // break
+        advance(mut p)?
+        if p.loop_depth == 0u32 {
+            fail err_near(p, "no loop to break")
+        }
+        return Ast.add(mut p.ast, line, NodeKind.Break)
+    }
+    // expression statement or assignment
+    let first = parse_suffixed_expr(mut p)?
+    let first_kind = tag_of(p.tok.kind)
+    let first_is_call = false
+    match p.ast.nodes[first].kind {
+        .Call { .. } => first_is_call = true,
+        _ => {},
+    }
+    if first_is_call {
+        // A call is a statement only; if followed by '=' or ',' it's an error.
+        if is_tag(p, 38u32) || is_tag(p, 47u32) {
+            fail err_near(p, "syntax error")
+        }
+        return Ast.add(mut p.ast, line, NodeKind.CallStmt(first))
+    }
+    let _ = first_kind
+    let targets: Vec<u32> = []
+    targets.push(first)
+    while is_tag(p, 47u32) {
+        advance(mut p)?
+        let tline = p.tok.line
+        let tgt = parse_suffixed_expr(mut p)?
+        let ok = match p.ast.nodes[tgt].kind {
+            .Name(_) => true,
+            .Index { .. } => true,
+            _ => false,
+        }
+        if !ok {
+            fail err_near(p, "syntax error")
+        }
+        let _ = tline
+        targets.push(tgt)
+    }
+    let t0 = targets[0]
+    let ok0 = match p.ast.nodes[t0].kind {
+        .Name(_) => true,
+        .Index { .. } => true,
+        _ => false,
+    }
+    if !ok0 {
+        fail err_near(p, "syntax error")
+    }
+    expect_tag(mut p, 38u32, "=")?
+    let exprs = parse_exprlist(mut p)?
+    Ast.add(mut p.ast, line, NodeKind.Assign { targets, exprs })
+}
+
+priv fn parse_if_tail(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
+    if is_tag(p, 8u32) { // elseif
+        let line = p.tok.line
+        advance(mut p)?
+        let cond = parse_expr(mut p)?
+        expect_tag(mut p, 21u32, "then")?
+        let then_body = parse_block(mut p)?
+        let else_body = parse_if_tail(mut p)?
+        let n = Ast.add(mut p.ast, line, NodeKind.If { cond, then_body, else_body })
+        let out: Vec<u32> = []
+        out.push(n)
+        return out
+    }
+    if is_tag(p, 7u32) { // else
+        advance(mut p)?
+        return parse_block(mut p)?
+    }
+    []
+}
+
+priv fn parse_exprlist(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
+    let list: Vec<u32> = []
+    let first = parse_expr(mut p)?
+    list.push(first)
+    while is_tag(p, 47u32) {
+        advance(mut p)?
+        list.push(parse_expr(mut p)?)
+    }
+    list
+}
+
+priv fn parse_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    parse_subexpr(mut p, 0u8)?
+}
+
+priv fn parse_subexpr(mut p: Parser, limit: u8) -> u32 fails { SyntaxError } {
+    p.depth += 1u32
+    if p.depth > MAX_SYNTAX_DEPTH {
+        p.depth -= 1u32
+        fail SyntaxError.Message { line: p.tok.line, msg: "chunk has too many syntax levels" }
+    }
+    let left: u32 = 0u32
+    let t = tag_of(p.tok.kind)
+    if t == 17u32 || t == 26u32 || t == 31u32 { // not, -, #
+        let line = p.tok.line
+        let op = if t == 17u32 { UnOp.Not } else if t == 26u32 { UnOp.Neg } else { UnOp.Len }
+        advance(mut p)?
+        let e = parse_subexpr(mut p, 8u8)?
+        left = Ast.add(mut p.ast, line, NodeKind.Un { op, expr: e })
+    } else {
+        left = parse_simple_expr(mut p)?
+    }
+    loop {
+        let info = binop_info(p.tok.kind)
+        if info is .None {
+            break
+        }
+        let (op, lp, rp) = match info {
+            .Some(v) => v,
+            .None => break,
+        }
+        if lp <= limit {
+            break
+        }
+        let line = p.tok.line
+        advance(mut p)?
+        let right = parse_subexpr(mut p, rp)?
+        left = Ast.add(mut p.ast, line, NodeKind.Bin { op, left, right })
+    }
+    p.depth -= 1u32
+    left
+}
+
+priv fn parse_simple_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    let line = p.tok.line
+    let t = tag_of(p.tok.kind)
+    if t == 16u32 { advance(mut p)?; return Ast.add(mut p.ast, line, NodeKind.Nil) }
+    if t == 22u32 { advance(mut p)?; return Ast.add(mut p.ast, line, NodeKind.True) }
+    if t == 10u32 { advance(mut p)?; return Ast.add(mut p.ast, line, NodeKind.False) }
+    if t == 3u32 {
+        let v = match p.tok.kind { .Number(n) => n, _ => 0.0 }
+        advance(mut p)?
+        return Ast.add(mut p.ast, line, NodeKind.Number(v))
+    }
+    if t == 2u32 {
+        let b = match p.tok.kind { .String(s) => s.clone(), _ => [] }
+        advance(mut p)?
+        return Ast.add(mut p.ast, line, NodeKind.Str(b))
+    }
+    if t == 50u32 { // ...
+        let va = p.vararg[p.vararg.len() - 1u64]
+        if !va {
+            fail err_near(p, "cannot use '...' outside a vararg function")
+        }
+        advance(mut p)?
+        return Ast.add(mut p.ast, line, NodeKind.Vararg)
+    }
+    if t == 12u32 { // function
+        advance(mut p)?
+        return parse_funcbody(mut p, false)?
+    }
+    if t == 41u32 { // {
+        return parse_table(mut p)?
+    }
+    parse_suffixed_expr(mut p)?
+}
+
+priv fn parse_primary_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    let line = p.tok.line
+    if is_tag(p, 39u32) { // (
+        advance(mut p)?
+        let e = parse_expr(mut p)?
+        expect_tag(mut p, 40u32, ")")?
+        return Ast.add(mut p.ast, line, NodeKind.Paren(e))
+    }
+    if is_tag(p, 1u32) {
+        let name = expect_name(mut p)?
+        return Ast.add(mut p.ast, line, NodeKind.Name(name))
+    }
+    fail err_near(p, "unexpected symbol")
+}
+
+priv fn parse_suffixed_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    let e = parse_primary_expr(mut p)?
+    loop {
+        let line = p.tok.line
+        let t = tag_of(p.tok.kind)
+        if t == 48u32 { // .
+            advance(mut p)?
+            let name = expect_name(mut p)?
+            let key = Ast.add(mut p.ast, line, NodeKind.Str(name))
+            e = Ast.add(mut p.ast, line, NodeKind.Index { obj: e, key })
+            continue
+        }
+        if t == 43u32 { // [
+            advance(mut p)?
+            let key = parse_expr(mut p)?
+            expect_tag(mut p, 44u32, "]")?
+            e = Ast.add(mut p.ast, line, NodeKind.Index { obj: e, key })
+            continue
+        }
+        if t == 46u32 { // :
+            advance(mut p)?
+            let name = expect_name(mut p)?
+            let args = parse_args(mut p)?
+            e = Ast.add(mut p.ast, line, NodeKind.Call { func: e, args, method: .Some(name) })
+            continue
+        }
+        if t == 39u32 || t == 2u32 || t == 41u32 { // call args
+            let args = parse_args(mut p)?
+            e = Ast.add(mut p.ast, line, NodeKind.Call { func: e, args, method: .None })
+            continue
+        }
+        break
+    }
+    e
+}
+
+priv fn parse_args(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
+    let line = p.tok.line
+    let t = tag_of(p.tok.kind)
+    if t == 39u32 { // (
+        advance(mut p)?
+        if is_tag(p, 40u32) {
+            advance(mut p)?
+            return []
+        }
+        let args = parse_exprlist(mut p)?
+        expect_tag(mut p, 40u32, ")")?
+        return args
+    }
+    if t == 2u32 { // string literal
+        let b = match p.tok.kind { .String(s) => s.clone(), _ => [] }
+        advance(mut p)?
+        let n = Ast.add(mut p.ast, line, NodeKind.Str(b))
+        let args: Vec<u32> = []
+        args.push(n)
+        return args
+    }
+    if t == 41u32 { // table constructor
+        let n = parse_table(mut p)?
+        let args: Vec<u32> = []
+        args.push(n)
+        return args
+    }
+    fail err_near(p, "function arguments expected")
+}
+
+priv fn parse_table(mut p: Parser) -> u32 fails { SyntaxError } {
+    let line = p.tok.line
+    advance(mut p)? // {
+    let fields: Vec<TableField> = []
+    loop {
+        if is_tag(p, 42u32) { // }
+            break
+        }
+        if is_tag(p, 43u32) { // [
+            advance(mut p)?
+            let key = parse_expr(mut p)?
+            expect_tag(mut p, 44u32, "]")?
+            expect_tag(mut p, 38u32, "=")?
+            let val = parse_expr(mut p)?
+            fields.push(TableField { key: FieldKey.Keyed(key), value: val })
+        } else if is_tag(p, 1u32) {
+            let nt = Lexer.peek_tok(mut p.lex)?
+            if tag_of(nt.kind) == 38u32 { // Name =
+                let name = expect_name(mut p)?
+                advance(mut p)? // =
+                let val = parse_expr(mut p)?
+                fields.push(TableField { key: FieldKey.Named(name), value: val })
+            } else {
+                let val = parse_expr(mut p)?
+                fields.push(TableField { key: FieldKey.Array, value: val })
+            }
+        } else {
+            let val = parse_expr(mut p)?
+            fields.push(TableField { key: FieldKey.Array, value: val })
+        }
+        if is_tag(p, 47u32) || is_tag(p, 45u32) {
+            advance(mut p)?
+            continue
+        }
+        break
+    }
+    expect_tag(mut p, 42u32, "}")?
+    Ast.add(mut p.ast, line, NodeKind.Table { fields })
+}
+
+priv fn parse_funcbody(mut p: Parser, add_self: bool) -> u32 fails { SyntaxError } {
+    let line = p.tok.line
+    expect_tag(mut p, 39u32, "(")?
+    let params: Vec<Vec<u8>> = []
+    if add_self {
+        params.push(b"self".to_vec())
+    }
+    let vararg = false
+    if !is_tag(p, 40u32) {
+        loop {
+            if is_tag(p, 50u32) { // ...
+                vararg = true
+                advance(mut p)?
+                break
+            }
+            if !is_tag(p, 1u32) {
+                fail err_near(p, "<name> or '...' expected")
+            }
+            let name = expect_name(mut p)?
+            params.push(name)
+            if is_tag(p, 47u32) {
+                advance(mut p)?
+                continue
+            }
+            break
+        }
+    }
+    expect_tag(mut p, 40u32, ")")?
+    p.vararg.push(vararg)
+    let saved_loop = p.loop_depth
+    p.loop_depth = 0u32
+    let body = parse_block(mut p)?
+    p.loop_depth = saved_loop
+    let _ = p.vararg.pop() ?? false
+    expect_tag(mut p, 9u32, "end")?
+    Ast.add(mut p.ast, line, NodeKind.Function { params, vararg, body })
+}

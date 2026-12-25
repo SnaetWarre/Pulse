@@ -1,0 +1,137 @@
+/// Builtin native function ids.
+namespace pulse.lua
+
+// base
+pub const NID_ASSERT: u32 = 1u32
+pub const NID_COLLECTGARBAGE: u32 = 2u32
+pub const NID_ERROR: u32 = 3u32
+pub const NID_GCINFO: u32 = 4u32
+pub const NID_GETMETATABLE: u32 = 5u32
+pub const NID_IPAIRS: u32 = 6u32
+pub const NID_IPAIRS_AUX: u32 = 7u32
+pub const NID_LOAD: u32 = 8u32
+pub const NID_LOADSTRING: u32 = 9u32
+pub const NID_NEXT: u32 = 10u32
+pub const NID_PAIRS: u32 = 11u32
+pub const NID_PCALL: u32 = 12u32
+pub const NID_RAWEQUAL: u32 = 13u32
+pub const NID_RAWGET: u32 = 14u32
+pub const NID_RAWSET: u32 = 15u32
+pub const NID_SELECT: u32 = 16u32
+pub const NID_SETMETATABLE: u32 = 17u32
+pub const NID_TONUMBER: u32 = 18u32
+pub const NID_TOSTRING: u32 = 19u32
+pub const NID_TYPE: u32 = 20u32
+pub const NID_UNPACK: u32 = 21u32
+pub const NID_XPCALL: u32 = 22u32
+pub const NID_GLOBAL_INDEX: u32 = 23u32
+
+// string
+pub const NID_STR_BYTE: u32 = 100u32
+pub const NID_STR_CHAR: u32 = 101u32
+pub const NID_STR_DUMP: u32 = 102u32
+pub const NID_STR_FIND: u32 = 103u32
+pub const NID_STR_FORMAT: u32 = 104u32
+pub const NID_STR_GFIND: u32 = 105u32
+pub const NID_STR_GMATCH: u32 = 106u32
+pub const NID_STR_GSUB: u32 = 107u32
+pub const NID_STR_LEN: u32 = 108u32
+pub const NID_STR_LOWER: u32 = 109u32
+pub const NID_STR_MATCH: u32 = 110u32
+pub const NID_STR_REP: u32 = 111u32
+pub const NID_STR_REVERSE: u32 = 112u32
+pub const NID_STR_SUB: u32 = 113u32
+pub const NID_STR_UPPER: u32 = 114u32
+pub const NID_STR_GMATCH_ITER: u32 = 115u32
+
+// table
+pub const NID_TBL_CONCAT: u32 = 200u32
+pub const NID_TBL_FOREACH: u32 = 201u32
+pub const NID_TBL_FOREACHI: u32 = 202u32
+pub const NID_TBL_GETN: u32 = 203u32
+pub const NID_TBL_INSERT: u32 = 204u32
+pub const NID_TBL_MAXN: u32 = 205u32
+pub const NID_TBL_REMOVE: u32 = 206u32
+pub const NID_TBL_SETN: u32 = 207u32
+pub const NID_TBL_SORT: u32 = 208u32
+
+// math
+pub const NID_MATH_ABS: u32 = 300u32
+pub const NID_MATH_ACOS: u32 = 301u32
+pub const NID_MATH_ASIN: u32 = 302u32
+pub const NID_MATH_ATAN: u32 = 303u32
+pub const NID_MATH_ATAN2: u32 = 304u32
+pub const NID_MATH_CEIL: u32 = 305u32
+pub const NID_MATH_COS: u32 = 306u32
+pub const NID_MATH_COSH: u32 = 307u32
+pub const NID_MATH_DEG: u32 = 308u32
+pub const NID_MATH_EXP: u32 = 309u32
+pub const NID_MATH_FLOOR: u32 = 310u32
+pub const NID_MATH_FMOD: u32 = 311u32
+pub const NID_MATH_FREXP: u32 = 312u32
+pub const NID_MATH_LDEXP: u32 = 313u32
+pub const NID_MATH_LOG: u32 = 314u32
+pub const NID_MATH_LOG10: u32 = 315u32
+pub const NID_MATH_MAX: u32 = 316u32
+pub const NID_MATH_MIN: u32 = 317u32
+pub const NID_MATH_MOD: u32 = 318u32
+pub const NID_MATH_MODF: u32 = 319u32
+pub const NID_MATH_POW: u32 = 320u32
+pub const NID_MATH_RAD: u32 = 321u32
+pub const NID_MATH_RANDOM: u32 = 322u32
+pub const NID_MATH_RANDOMSEED: u32 = 323u32
+pub const NID_MATH_SIN: u32 = 324u32
+pub const NID_MATH_SINH: u32 = 325u32
+pub const NID_MATH_SQRT: u32 = 326u32
+pub const NID_MATH_TAN: u32 = 327u32
+pub const NID_MATH_TANH: u32 = 328u32
+
+// os
+pub const NID_OS_CLOCK: u32 = 350u32
+
+// bit
+pub const NID_BIT_ARSHIFT: u32 = 400u32
+pub const NID_BIT_BAND: u32 = 401u32
+pub const NID_BIT_BNOT: u32 = 402u32
+pub const NID_BIT_BOR: u32 = 403u32
+pub const NID_BIT_BSWAP: u32 = 404u32
+pub const NID_BIT_BXOR: u32 = 405u32
+pub const NID_BIT_LSHIFT: u32 = 406u32
+pub const NID_BIT_ROL: u32 = 407u32
+pub const NID_BIT_ROR: u32 = 408u32
+pub const NID_BIT_RSHIFT: u32 = 409u32
+pub const NID_BIT_TOBIT: u32 = 410u32
+pub const NID_BIT_TOHEX: u32 = 411u32
+
+// cjson
+pub const NID_CJSON_ENCODE: u32 = 500u32
+pub const NID_CJSON_DECODE: u32 = 501u32
+pub const NID_CJSON_NEW: u32 = 502u32
+pub const NID_CJSON_ENC_MAX_DEPTH: u32 = 503u32
+pub const NID_CJSON_DEC_MAX_DEPTH: u32 = 504u32
+pub const NID_CJSON_ENC_SPARSE: u32 = 505u32
+pub const NID_CJSON_ENC_PREC: u32 = 506u32
+pub const NID_CJSON_ENC_KEEP: u32 = 507u32
+pub const NID_CJSON_ENC_INVALID: u32 = 508u32
+pub const NID_CJSON_DEC_INVALID: u32 = 509u32
+pub const NID_CJSON_DEC_ARRAY_MT: u32 = 510u32
+
+// cmsgpack
+pub const NID_CMSGPACK_PACK: u32 = 550u32
+pub const NID_CMSGPACK_UNPACK: u32 = 551u32
+pub const NID_CMSGPACK_UNPACK_ONE: u32 = 552u32
+pub const NID_CMSGPACK_UNPACK_LIMIT: u32 = 553u32
+
+// struct
+pub const NID_STRUCT_PACK: u32 = 600u32
+pub const NID_STRUCT_UNPACK: u32 = 601u32
+pub const NID_STRUCT_SIZE: u32 = 602u32
+
+// coroutine
+pub const NID_CORO_YIELD: u32 = 900u32
+pub const NID_CORO_CREATE: u32 = 901u32
+pub const NID_CORO_RESUME: u32 = 902u32
+pub const NID_CORO_RUNNING: u32 = 903u32
+pub const NID_CORO_STATUS: u32 = 904u32
+pub const NID_CORO_WRAP: u32 = 905u32
+pub const NID_CORO_WRAP_CALL: u32 = 906u32

@@ -1,0 +1,468 @@
+/// MessagePack library (cmsgpack compatible).
+namespace pulse.lua
+
+const MP_MAX_DEPTH: u32 = 256u32
+
+fn mp_put_u16(mut out: Vec<u8>, x: u16) { out.push_u16_be(x) }
+fn mp_put_u32(mut out: Vec<u8>, x: u32) { out.push_u32_be(x) }
+fn mp_put_u64(mut out: Vec<u8>, x: u64) { out.push_u64_be(x) }
+
+fn mp_put_int(mut out: Vec<u8>, x: f64) {
+    let t = std.f64.trunc(x)
+    if t == x {
+        if x >= 0.0 && x < 18446744073709551616.0 {
+            let u = x.to_u64()
+            if u <= 127u64 {
+                out.push_byte(u.to_u8())
+            } else if u <= 255u64 {
+                out.push_byte(0xccu8); out.push_byte(u.to_u8())
+            } else if u <= 65535u64 {
+                out.push_byte(0xcdu8); mp_put_u16(mut out, u.to_u16())
+            } else if u <= 4294967295u64 {
+                out.push_byte(0xceu8); mp_put_u32(mut out, u.to_u32())
+            } else {
+                out.push_byte(0xcfu8); mp_put_u64(mut out, u)
+            }
+            return
+        }
+        if x < 0.0 && x >= -9223372036854775808.0 {
+            let v = x.to_i64()
+            if v >= -32i64 {
+                out.push_byte((v + 256i64).to_u8())
+                return
+            }
+            if v >= -128i64 {
+                out.push_byte(0xd0u8); out.push_byte(v.to_i8().to_u8())
+                return
+            }
+            if v >= -32768i64 {
+                out.push_byte(0xd1u8); out.push_u16_be(v.to_i16().to_u16())
+                return
+            }
+            if v >= -2147483648i64 {
+                out.push_byte(0xd2u8); out.push_u32_be(v.to_i32().to_u32())
+                return
+            }
+            out.push_byte(0xd3u8); out.push_u64_be(v.to_u64())
+            return
+        }
+    }
+    // float
+    let f = x.to_f32()
+    if f.to_f64() == x && !std.f64.is_nan(x) && !std.f64.is_infinite(x) {
+        out.push_byte(0xcau8)
+        out.push_u32_be(std.f32.to_bits(f))
+    } else {
+        out.push_byte(0xcbu8)
+        out.push_u64_be(std.f64.to_bits(x))
+    }
+}
+
+fn mp_put_str(mut out: Vec<u8>, bytes: [u8]) {
+    let n = bytes.len()
+    if n < 32u64 {
+        out.push_byte((0xa0u64 + n).to_u8())
+    } else if n <= 255u64 {
+        out.push_byte(0xd9u8); out.push_byte(n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0xdau8); mp_put_u16(mut out, n.to_u16())
+    } else {
+        out.push_byte(0xdbu8); mp_put_u32(mut out, n.to_u32())
+    }
+    out.push_bytes(bytes)
+}
+
+fn mp_put_array_header(mut out: Vec<u8>, n: u64) {
+    if n < 16u64 { out.push_byte((0x90u64 + n).to_u8()) }
+    else if n <= 65535u64 { out.push_byte(0xdcu8); mp_put_u16(mut out, n.to_u16()) }
+    else { out.push_byte(0xddu8); mp_put_u32(mut out, n.to_u32()) }
+}
+
+fn mp_put_map_header(mut out: Vec<u8>, n: u64) {
+    if n < 16u64 { out.push_byte((0x80u64 + n).to_u8()) }
+    else if n <= 65535u64 { out.push_byte(0xdeu8); mp_put_u16(mut out, n.to_u16()) }
+    else { out.push_byte(0xdfu8); mp_put_u32(mut out, n.to_u32()) }
+}
+
+fn mp_encode_value<H>(mut vm: Lua<H>, v: Value, mut out: Vec<u8>, depth: u32) fails { LuaError } {
+    if vm.heap.memory_limit != 0u64 && out.len() > vm.heap.memory_limit { fail LuaError.Memory }
+    if depth > MP_MAX_DEPTH { fail LuaError.Fail { msg: "Cannot serialise, excessive nesting" } }
+    match v {
+        .Nil => out.push_byte(0xc0u8),
+        .Bool(b) => out.push_byte(if b { 0xc3u8 } else { 0xc2u8 }),
+        .Num(x) => mp_put_int(mut out, x),
+        .Str(id) => {
+            let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+            mp_put_str(mut out, bs)
+        },
+        .Table(t) => {
+            // Collect entries
+            let n_entries: u64 = 0u64
+            let maxk: i64 = 0i64
+            let all_int = true
+            let min_key: i64 = 0i64
+            let key = Value.Nil
+            loop {
+                match table_next(vm.heap, t, key)? {
+                    .None => break,
+                    .Some((k, _v)) => {
+                        n_entries += 1u64
+                        match k {
+                            .Num(x) => {
+                                let ti = std.f64.trunc(x)
+                                if ti != x || ti < 1.0 || ti > 4294967296.0 {
+                                    all_int = false
+                                } else {
+                                    let ki = ti.to_i64()
+                                    if ki > maxk { maxk = ki }
+                                    if min_key == 0i64 || ki < min_key { min_key = ki }
+                                }
+                            },
+                            _ => { all_int = false },
+                        }
+                        key = k
+                    },
+                }
+            }
+            let is_array = all_int && (n_entries == 0u64 || (min_key == 1i64 && maxk == n_entries.to_i64()))
+            if is_array {
+                let n = n_entries
+                mp_put_array_header(mut out, n)
+                let idx: u64 = 1u64
+                while idx <= n {
+                    let item = table_get(vm.heap, t, Value.Num(idx.to_f64()))
+                    mp_encode_value(mut vm, item, mut out, depth + 1u32)?
+                    idx += 1u64
+                }
+            } else {
+                mp_put_map_header(mut out, n_entries)
+                let kk = Value.Nil
+                loop {
+                    match table_next(vm.heap, t, kk)? {
+                        .None => break,
+                        .Some((k, val)) => {
+                            mp_encode_value(mut vm, k, mut out, depth + 1u32)?
+                            mp_encode_value(mut vm, val, mut out, depth + 1u32)?
+                            kk = k
+                        },
+                    }
+                }
+            }
+        },
+        _ => out.push_byte(0xc0u8),
+    }
+}
+
+struct MpReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+fn mp_need(r: MpReader, n: u64) fails { LuaError } {
+    if r.pos + n > r.data.len() { fail LuaError.Fail { msg: "Missing bytes in input." } }
+}
+
+fn mp_get_bytes(r: MpReader, n: u64) fails { LuaError } {
+    mp_need(r, n)?
+}
+
+fn mp_u8(r: MpReader) -> u8 { r.data[r.pos] }
+fn mp_read_u16_at(d: [u8], at: u64) -> u64 {
+    let a = d[at].to_u64()
+    let b = d[at + 1u64].to_u64()
+    a * 256u64 + b
+}
+fn mp_read_u32_at(d: [u8], at: u64) -> u64 {
+    let a = d[at].to_u64()
+    let b = d[at + 1u64].to_u64()
+    let c = d[at + 2u64].to_u64()
+    let e = d[at + 3u64].to_u64()
+    ((a * 256u64 + b) * 256u64 + c) * 256u64 + e
+}
+fn mp_read_u64_at(d: [u8], at: u64) -> u64 {
+    let a = mp_read_u32_at(d, at)
+    let b = mp_read_u32_at(d, at + 4u64)
+    a * 4294967296u64 + b
+}
+
+fn mp_decode_value<H>(mut vm: Lua<H>, mut r: MpReader, depth: u32) -> Value fails { LuaError } {
+    if depth > MP_MAX_DEPTH { fail LuaError.Fail { msg: "Bad data format in input." } }
+    mp_need(r, 1u64)?
+    let c = mp_u8(r)
+    if c <= 0x7fu8 {
+        r.pos += 1u64
+        return Value.Num(c.to_f64())
+    }
+    if c >= 0xe0u8 {
+        r.pos += 1u64
+        return Value.Num((c.to_i32() - 256i32).to_f64())
+    }
+    if c >= 0x80u8 && c <= 0x8fu8 {
+        r.pos += 1u64
+        return mp_decode_map(mut vm, mut r, (c & 0x0fu8).to_u64(), depth)?
+    }
+    if c >= 0x90u8 && c <= 0x9fu8 {
+        r.pos += 1u64
+        return mp_decode_array(mut vm, mut r, (c & 0x0fu8).to_u64(), depth)?
+    }
+    if c >= 0xa0u8 && c <= 0xbfu8 {
+        let n = (c & 0x1fu8).to_u64()
+        r.pos += 1u64
+        mp_need(r, n)?
+        let bs = r.data[r.pos..r.pos + n].to_vec()
+        r.pos += n
+        return Value.Str(Heap.alloc_str_vec(mut vm.heap, bs)?)
+    }
+    if c == 0xc0u8 { r.pos += 1u64; return Value.Nil }
+    if c == 0xc2u8 { r.pos += 1u64; return Value.Bool(false) }
+    if c == 0xc3u8 { r.pos += 1u64; return Value.Bool(true) }
+    if c == 0xc4u8 {
+        mp_need(r, 2u64)?
+        let n = r.data[r.pos + 1u64].to_u64()
+        r.pos += 2u64
+        mp_need(r, n)?
+        let bs = r.data[r.pos..r.pos + n].to_vec()
+        r.pos += n
+        return Value.Str(Heap.alloc_str_vec(mut vm.heap, bs)?)
+    }
+    if c == 0xc5u8 {
+        mp_need(r, 3u64)?
+        let n = mp_read_u16_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 3u64
+        mp_need(r, n)?
+        let bs = r.data[r.pos..r.pos + n].to_vec()
+        r.pos += n
+        return Value.Str(Heap.alloc_str_vec(mut vm.heap, bs)?)
+    }
+    if c == 0xc6u8 {
+        mp_need(r, 5u64)?
+        let n = mp_read_u32_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 5u64
+        mp_need(r, n)?
+        let bs = r.data[r.pos..r.pos + n].to_vec()
+        r.pos += n
+        return Value.Str(Heap.alloc_str_vec(mut vm.heap, bs)?)
+    }
+    if c == 0xcau8 {
+        mp_need(r, 5u64)?
+        let bits = mp_read_u32_at(r.data.view_of(), r.pos + 1u64).to_u32()
+        r.pos += 5u64
+        let f = std.f32.from_bits(bits)
+        return Value.Num(f.to_f64())
+    }
+    if c == 0xcbu8 {
+        mp_need(r, 9u64)?
+        let bits = mp_read_u64_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 9u64
+        return Value.Num(std.f64.from_bits(bits))
+    }
+    if c == 0xccu8 {
+        mp_need(r, 2u64)?
+        let v = r.data[r.pos + 1u64].to_f64()
+        r.pos += 2u64
+        return Value.Num(v)
+    }
+    if c == 0xcdu8 {
+        mp_need(r, 3u64)?
+        let v = mp_read_u16_at(r.data.view_of(), r.pos + 1u64).to_f64()
+        r.pos += 3u64
+        return Value.Num(v)
+    }
+    if c == 0xceu8 {
+        mp_need(r, 5u64)?
+        let v = mp_read_u32_at(r.data.view_of(), r.pos + 1u64).to_f64()
+        r.pos += 5u64
+        return Value.Num(v)
+    }
+    if c == 0xcfu8 {
+        mp_need(r, 9u64)?
+        let v = mp_read_u64_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 9u64
+        return Value.Num(v.to_f64())
+    }
+    if c == 0xd0u8 {
+        mp_need(r, 2u64)?
+        let b = r.data[r.pos + 1u64]
+        r.pos += 2u64
+        return Value.Num(b.to_i8().to_f64())
+    }
+    if c == 0xd1u8 {
+        mp_need(r, 3u64)?
+        let v = mp_read_u16_at(r.data.view_of(), r.pos + 1u64).to_u16().to_i16()
+        r.pos += 3u64
+        return Value.Num(v.to_f64())
+    }
+    if c == 0xd2u8 {
+        mp_need(r, 5u64)?
+        let v = mp_read_u32_at(r.data.view_of(), r.pos + 1u64).to_u32().to_i32()
+        r.pos += 5u64
+        return Value.Num(v.to_f64())
+    }
+    if c == 0xd3u8 {
+        mp_need(r, 9u64)?
+        let v = mp_read_u64_at(r.data.view_of(), r.pos + 1u64).to_i64()
+        r.pos += 9u64
+        return Value.Num(v.to_f64())
+    }
+    if c == 0xd9u8 {
+        mp_need(r, 2u64)?
+        let n = r.data[r.pos + 1u64].to_u64()
+        r.pos += 2u64
+        mp_need(r, n)?
+        let bs = r.data[r.pos..r.pos + n].to_vec()
+        r.pos += n
+        return Value.Str(Heap.alloc_str_vec(mut vm.heap, bs)?)
+    }
+    if c == 0xdau8 {
+        mp_need(r, 3u64)?
+        let n = mp_read_u16_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 3u64
+        mp_need(r, n)?
+        let bs = r.data[r.pos..r.pos + n].to_vec()
+        r.pos += n
+        return Value.Str(Heap.alloc_str_vec(mut vm.heap, bs)?)
+    }
+    if c == 0xdbu8 {
+        mp_need(r, 5u64)?
+        let n = mp_read_u32_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 5u64
+        mp_need(r, n)?
+        let bs = r.data[r.pos..r.pos + n].to_vec()
+        r.pos += n
+        return Value.Str(Heap.alloc_str_vec(mut vm.heap, bs)?)
+    }
+    if c == 0xdcu8 {
+        mp_need(r, 3u64)?
+        let n = mp_read_u16_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 3u64
+        return mp_decode_array(mut vm, mut r, n, depth)?
+    }
+    if c == 0xddu8 {
+        mp_need(r, 5u64)?
+        let n = mp_read_u32_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 5u64
+        return mp_decode_array(mut vm, mut r, n, depth)?
+    }
+    if c == 0xdeu8 {
+        mp_need(r, 3u64)?
+        let n = mp_read_u16_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 3u64
+        return mp_decode_map(mut vm, mut r, n, depth)?
+    }
+    if c == 0xdfu8 {
+        mp_need(r, 5u64)?
+        let n = mp_read_u32_at(r.data.view_of(), r.pos + 1u64)
+        r.pos += 5u64
+        return mp_decode_map(mut vm, mut r, n, depth)?
+    }
+    fail LuaError.Fail { msg: "Bad data format in input." }
+}
+
+fn mp_decode_array<H>(mut vm: Lua<H>, mut r: MpReader, n: u64, depth: u32) -> Value fails { LuaError } {
+    if n > 1000000u64 { fail LuaError.Fail { msg: "Bad data format in input." } }
+    let t = Heap.alloc_table(mut vm.heap)?
+    let i: u64 = 1u64
+    while i <= n {
+        let v = mp_decode_value(mut vm, mut r, depth + 1u32)?
+        table_set_raw(mut vm.heap, t, Value.Num(i.to_f64()), v)?
+        i += 1u64
+    }
+    Value.Table(t)
+}
+
+fn mp_decode_map<H>(mut vm: Lua<H>, mut r: MpReader, n: u64, depth: u32) -> Value fails { LuaError } {
+    if n > 1000000u64 { fail LuaError.Fail { msg: "Bad data format in input." } }
+    let t = Heap.alloc_table(mut vm.heap)?
+    let i: u64 = 0u64
+    while i < n {
+        let k = mp_decode_value(mut vm, mut r, depth + 1u32)?
+        let v = mp_decode_value(mut vm, mut r, depth + 1u32)?
+        table_set_raw(mut vm.heap, t, k, v)?
+        i += 1u64
+    }
+    Value.Table(t)
+}
+
+fn mp_unpack_all<H>(mut vm: Lua<H>, data: Vec<u8>, max_count: u64) -> Vec<Value> fails { LuaError } {
+    let r = MpReader { data: data.clone(), pos: 0u64 }
+    let out: Vec<Value> = []
+    let rr = r
+    let count: u64 = 0u64
+    while rr.pos < rr.data.len() && count < max_count {
+        let v = mp_decode_value(mut vm, mut rr, 0u32)?
+        out.push(v)
+        count += 1u64
+    }
+    out
+}
+
+fn mp_get_vec<H>(mut vm: Lua<H>, args: [Value], idx: u64, fname: str) -> Vec<u8> fails { LuaError } {
+    let sid = check_string_value(mut vm, idx + 1u64, fname, arg_at(args, idx))?
+    let id = match sid { .Str(x) => x, _ => 0u32 }
+    vm.heap.strs[id.to_u64()].bytes.clone()
+}
+
+pub fn cmsgpack_call<H>(mut vm: Lua<H>, nid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let _ = line
+    let out: Vec<Value> = []
+    if nid == NID_CMSGPACK_PACK {
+        if args.len() == 0u64 { fail bad_arg(1u64, "pack", "value expected") }
+        let buf: Vec<u8> = Vec.with_capacity(32u64)
+        mp_encode_value(mut vm, args[0], mut buf, 0u32)?
+        out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, buf)?))
+        return out
+    }
+    if nid == NID_CMSGPACK_UNPACK {
+        let data = mp_get_vec(mut vm, args, 0u64, "unpack")?
+        let vals = mp_unpack_all(mut vm, data, 1000000u64)?
+        let i: u64 = 0u64
+        while i < vals.len() { out.push(vals[i]); i += 1u64 }
+        return out
+    }
+    if nid == NID_CMSGPACK_UNPACK_ONE {
+        let data = mp_get_vec(mut vm, args, 0u64, "unpack_one")?
+        let pos: u64 = 0u64
+        if args.len() > 1u64 && !(args[1] is .Nil) {
+            let p = check_int(vm, 2u64, "unpack_one", args[1])?
+            if p < 0i64 { pos = 0u64 } else { pos = p.to_u64() }
+        }
+        if pos >= data.len() {
+            out.push(Value.Num(-1.0))
+            return out
+        }
+        let r = MpReader { data, pos }
+        let rr = r
+        let v = mp_decode_value(mut vm, mut rr, 0u32)?
+        let next: f64 = if rr.pos >= rr.data.len() { -1.0 } else { rr.pos.to_f64() }
+        out.push(Value.Num(next))
+        out.push(v)
+        return out
+    }
+    if nid == NID_CMSGPACK_UNPACK_LIMIT {
+        let data = mp_get_vec(mut vm, args, 0u64, "unpack_limit")?
+        let lim = check_int(vm, 2u64, "unpack_limit", arg_at(args, 1u64))?
+        if lim < 0i64 { fail bad_arg(2u64, "unpack_limit", "limit must be non-negative") }
+        let limit = lim.to_u64()
+        if limit == 0u64 {
+            let vals = mp_unpack_all(mut vm, data, 1000000u64)?
+            let i: u64 = 0u64
+            while i < vals.len() { out.push(vals[i]); i += 1u64 }
+            return out
+        }
+        let rr0 = MpReader { data, pos: 0u64 }
+        let rr = rr0
+        let vals: Vec<Value> = []
+        let count: u64 = 0u64
+        while rr.pos < rr.data.len() && count < limit {
+            let v = mp_decode_value(mut vm, mut rr, 0u32)?
+            vals.push(v)
+            count += 1u64
+        }
+        let next: f64 = if rr.pos >= rr.data.len() { -1.0 } else { rr.pos.to_f64() }
+        out.push(Value.Num(next))
+        let i: u64 = 0u64
+        while i < vals.len() { out.push(vals[i]); i += 1u64 }
+        return out
+    }
+    out
+}

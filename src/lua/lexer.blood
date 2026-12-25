@@ -1,0 +1,599 @@
+/// Lua 5.1 lexer: bytes in, tokens out with line numbers.
+namespace pulse.lua
+
+pub enum SyntaxError {
+    Message { line: u32, msg: str }
+}
+
+/// A token kind. Names, strings and numbers carry their payload.
+pub enum TokenKind {
+    TEof
+    Name(Vec<u8>)
+    String(Vec<u8>)
+    Number(f64)
+    // keywords
+    KwAnd
+    KwBreak
+    KwDo
+    KwElse
+    KwElseif
+    KwEnd
+    KwFalse
+    KwFor
+    KwFunction
+    KwIf
+    KwIn
+    KwLocal
+    KwNil
+    KwNot
+    KwOr
+    KwRepeat
+    KwReturn
+    KwThen
+    KwTrue
+    KwUntil
+    KwWhile
+    // symbols
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Caret
+    Hash
+    EqEq
+    TildeEq
+    LtEq
+    GtEq
+    Lt
+    Gt
+    Eq
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Colon
+    Comma
+    Dot
+    DotDot
+    DotDotDot
+}
+
+pub struct Token {
+    pub kind: TokenKind
+    pub line: u32
+    pub text: Vec<u8>
+}
+
+pub struct Lexer {
+    src: Vec<u8>
+    pos: u64
+    line: u32
+    chunk: str
+}
+
+pub fn Lexer.new(src: [u8], chunk: str) -> Lexer {
+    Lexer { src: src.to_vec(), pos: 0u64, line: 1u32, chunk: chunk.clone() }
+}
+
+priv fn src_len(lex: Lexer) -> u64 { lex.src.len() }
+
+priv fn peek_at(lex: Lexer, off: u64) -> i32 {
+    let p = lex.pos + off
+    if p >= lex.src.len() { -1 } else { lex.src[p].to_i32() }
+}
+
+priv fn current_line(lex: Lexer) -> u32 { lex.line }
+
+/// Advance over one byte, counting newlines (CRLF counts once).
+priv fn bump(mut lex: Lexer) {
+    if lex.pos >= lex.src.len() { return }
+    let c = lex.src[lex.pos]
+    lex.pos += 1u64
+    if c == 10u8 {
+        lex.line += 1u32
+    } else if c == 13u8 {
+        if lex.pos < lex.src.len() && lex.src[lex.pos] == 10u8 {
+            lex.pos += 1u64
+        }
+        lex.line += 1u32
+    }
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 11u8 || c == 12u8 || c == 10u8 || c == 13u8
+}
+
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+}
+
+priv fn hex_val(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_u32()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 97u8).to_u32() + 10u32
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 65u8).to_u32() + 10u32
+    } else {
+        0u32
+    }
+}
+
+pub fn is_ident_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+pub fn is_ident_continue(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+priv fn keyword_kind(name: [u8]) -> Option<TokenKind> {
+    let s = try { std.text.from_utf8_slice(name)? } catch { std.Malformed { .. } => return .None }
+    if s == "and" { return .Some(TokenKind.KwAnd) }
+    if s == "break" { return .Some(TokenKind.KwBreak) }
+    if s == "do" { return .Some(TokenKind.KwDo) }
+    if s == "else" { return .Some(TokenKind.KwElse) }
+    if s == "elseif" { return .Some(TokenKind.KwElseif) }
+    if s == "end" { return .Some(TokenKind.KwEnd) }
+    if s == "false" { return .Some(TokenKind.KwFalse) }
+    if s == "for" { return .Some(TokenKind.KwFor) }
+    if s == "function" { return .Some(TokenKind.KwFunction) }
+    if s == "if" { return .Some(TokenKind.KwIf) }
+    if s == "in" { return .Some(TokenKind.KwIn) }
+    if s == "local" { return .Some(TokenKind.KwLocal) }
+    if s == "nil" { return .Some(TokenKind.KwNil) }
+    if s == "not" { return .Some(TokenKind.KwNot) }
+    if s == "or" { return .Some(TokenKind.KwOr) }
+    if s == "repeat" { return .Some(TokenKind.KwRepeat) }
+    if s == "return" { return .Some(TokenKind.KwReturn) }
+    if s == "then" { return .Some(TokenKind.KwThen) }
+    if s == "true" { return .Some(TokenKind.KwTrue) }
+    if s == "until" { return .Some(TokenKind.KwUntil) }
+    if s == "while" { return .Some(TokenKind.KwWhile) }
+    .None
+}
+
+/// Build a lossy display string of at most `max` bytes for error messages.
+pub fn display_bytes(bytes: [u8], max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = if bytes.len() > max { max } else { bytes.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let c = bytes[i]
+        if c >= 32u8 && c < 127u8 {
+            out.push_byte(c)
+        } else if c == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if c == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if c == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else {
+            out.push_byte(63u8)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? "?"
+}
+
+pub fn chunk_display(chunk: str) -> str {
+    chunk.clone()
+}
+
+priv fn long_bracket_level(lex: Lexer, at: u64) -> i32 {
+    // Returns the number of '=' when src[at..] starts a long bracket '[' '='* '[', else -1.
+    if at >= lex.src.len() || lex.src[at] != 91u8 { return -1 }
+    let i = at + 1u64
+    let level: i32 = 0
+    while i < lex.src.len() && lex.src[i] == 61u8 {
+        level += 1
+        i += 1u64
+    }
+    if i < lex.src.len() && lex.src[i] == 91u8 { level } else { -1 }
+}
+
+/// Read a long bracket body after its opening '[' already validated at `lex.pos`.
+/// Appends content to `out` when present.
+priv fn read_long(mut lex: Lexer, level: i32, mut out: Vec<u8>, comment: bool) fails { SyntaxError } {
+    let start_line = lex.line
+    // skip opening '[' '='* '['
+    lex.pos += 1u64
+    let k: i32 = 0
+    while k < level {
+        lex.pos += 1u64
+        k += 1
+    }
+    lex.pos += 1u64
+    // first newline right after the opening bracket is skipped
+    if lex.pos < lex.src.len() {
+        let c = lex.src[lex.pos]
+        if c == 10u8 {
+            bump(mut lex)
+        } else if c == 13u8 {
+            bump(mut lex)
+        }
+    }
+    loop {
+        if lex.pos >= lex.src.len() {
+            let what = if comment { "comment" } else { "string" }
+            fail SyntaxError.Message { line: start_line, msg: "unfinished long $what near '<eof>'" }
+        }
+        let c = lex.src[lex.pos]
+        if c == 93u8 {
+            // check closing ] =* ]
+            let close = true
+            let j = lex.pos + 1u64
+            let e: i32 = 0
+            while e < level {
+                if j >= lex.src.len() || lex.src[j] != 61u8 {
+                    close = false
+                    break
+                }
+                j += 1u64
+                e += 1
+            }
+            if close && j < lex.src.len() && lex.src[j] == 93u8 {
+                lex.pos = j + 1u64
+                return
+            }
+            out.push_byte(93u8)
+            lex.pos += 1u64
+        } else {
+            if c == 10u8 || c == 13u8 {
+                bump(mut lex)
+                out.push_byte(10u8)
+            } else {
+                out.push_byte(c)
+                lex.pos += 1u64
+            }
+        }
+    }
+}
+
+priv fn skip_space_and_comments(mut lex: Lexer) fails { SyntaxError } {
+    loop {
+        if lex.pos >= lex.src.len() { return }
+        let c = lex.src[lex.pos]
+        if is_space(c) {
+            bump(mut lex)
+            continue
+        }
+        if c == 45u8 && peek_at(lex, 1u64) == 45 { // --
+            lex.pos += 2u64
+            if lex.pos < lex.src.len() && lex.src[lex.pos] == 91u8 {
+                let level = long_bracket_level(lex, lex.pos)
+                if level >= 0 {
+                    let dummy: Vec<u8> = []
+                    read_long(mut lex, level, mut dummy, true)?
+                    continue
+                }
+            }
+            while lex.pos < lex.src.len() {
+                let d = lex.src[lex.pos]
+                if d == 10u8 || d == 13u8 { break }
+                lex.pos += 1u64
+            }
+            continue
+        }
+        return
+    }
+}
+
+priv fn parse_decimal_num(bytes: [u8]) -> f64 {
+    if bytes.len() == 0u64 { return 0.0 }
+    let s = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return 0.0 }
+    let v: f64 = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => -0.0 }
+    v
+}
+
+/// Parse a Lua numeral (decimal or hex integer/float) to f64.
+pub fn parse_numeral(bytes: [u8]) -> Option<f64> {
+    let n = bytes.len()
+    if n == 0u64 { return .None }
+    let i0: u64 = if n >= 2u64 && bytes[0] == 48u8 && (bytes[1] == 120u8 || bytes[1] == 88u8) { 2u64 } else { 0u64 }
+    if i0 == 2u64 {
+        let i = i0
+        let any = false
+        let v: f64 = 0.0
+        while i < n {
+            let c = bytes[i]
+            if is_hex(c) {
+                any = true
+                v = v * 16.0 + hex_val(c).to_f64()
+                i += 1u64
+            } else {
+                return .None
+            }
+        }
+        if !any { return .None }
+        return .Some(v)
+    }
+    // decimal: validate characters and reject malformed forms
+    let i: u64 = 0
+    let digits: u64 = 0
+    let dots: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        if is_digit(c) {
+            digits += 1u64
+            i += 1u64
+        } else if c == 46u8 {
+            dots += 1u64
+            if dots > 1u64 { return .None }
+            i += 1u64
+        } else if c == 101u8 || c == 69u8 {
+            break
+        } else {
+            return .None
+        }
+    }
+    if digits == 0u64 || dots > 1u64 { return .None }
+    if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+        i += 1u64
+        if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1u64 }
+        let ed: u64 = 0
+        while i < n {
+            if !is_digit(bytes[i]) { return .None }
+            ed += 1u64
+            i += 1u64
+        }
+        if ed == 0u64 { return .None }
+    }
+    if i != n { return .None }
+    // parse_f64 accepts decimal forms; normalize "1." / ".5" if needed
+    let v = parse_decimal_num(bytes)
+    if v == -0.0 && !(n >= 1u64 && bytes[0] == 45u8) {
+        // Could be a genuine negative value or failure; fall back to manual parse.
+        return .Some(manual_decimal(bytes))
+    }
+    .Some(v)
+}
+
+priv fn manual_decimal(bytes: [u8]) -> f64 {
+    let i: u64 = 0
+    let n = bytes.len()
+    let neg = false
+    if i < n && (bytes[i] == 45u8 || bytes[i] == 43u8) {
+        neg = bytes[i] == 45u8
+        i += 1u64
+    }
+    let v: f64 = 0.0
+    while i < n && is_digit(bytes[i]) {
+        v = v * 10.0 + (bytes[i] - 48u8).to_f64()
+        i += 1u64
+    }
+    if i < n && bytes[i] == 46u8 {
+        i += 1u64
+        let scale: f64 = 0.1
+        while i < n && is_digit(bytes[i]) {
+            v += (bytes[i] - 48u8).to_f64() * scale
+            scale *= 0.1
+            i += 1u64
+        }
+    }
+    if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+        i += 1u64
+        let eneg = false
+        if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) {
+            eneg = bytes[i] == 45u8
+            i += 1u64
+        }
+        let e: i32 = 0
+        while i < n && is_digit(bytes[i]) {
+            e = e * 10 + (bytes[i] - 48u8).to_i32()
+            if e > 100000 { e = 100000 }
+            i += 1u64
+        }
+        if eneg { e = -e }
+        while e > 0 {
+            v *= 10.0
+            e -= 1
+        }
+        while e < 0 {
+            v *= 0.1
+            e += 1
+        }
+    }
+    if neg { -v } else { v }
+}
+
+priv fn read_short_string(mut lex: Lexer, quote: u8) -> Vec<u8> fails { SyntaxError } {
+    let start_line = lex.line
+    let start_pos = lex.pos
+    lex.pos += 1u64
+    let out: Vec<u8> = []
+    loop {
+        if lex.pos >= lex.src.len() {
+            fail unfinished_string(start_line, lex.src[start_pos..lex.pos].to_vec().view_of(), quote)
+        }
+        let c = lex.src[lex.pos]
+        if c == quote {
+            lex.pos += 1u64
+            return out
+        }
+        if c == 10u8 || c == 13u8 {
+            fail unfinished_string(start_line, lex.src[start_pos..lex.pos].to_vec().view_of(), quote)
+        }
+        if c == 92u8 { // backslash
+            lex.pos += 1u64
+            if lex.pos >= lex.src.len() {
+                fail unfinished_string(start_line, lex.src[start_pos..lex.pos].to_vec().view_of(), quote)
+            }
+            let e = lex.src[lex.pos]
+            if e == 97u8 { out.push_byte(7u8); lex.pos += 1u64 }
+            else if e == 98u8 { out.push_byte(8u8); lex.pos += 1u64 }
+            else if e == 102u8 { out.push_byte(12u8); lex.pos += 1u64 }
+            else if e == 110u8 { out.push_byte(10u8); lex.pos += 1u64 }
+            else if e == 114u8 { out.push_byte(13u8); lex.pos += 1u64 }
+            else if e == 116u8 { out.push_byte(9u8); lex.pos += 1u64 }
+            else if e == 118u8 { out.push_byte(11u8); lex.pos += 1u64 }
+            else if e == 92u8 { out.push_byte(92u8); lex.pos += 1u64 }
+            else if e == 34u8 { out.push_byte(34u8); lex.pos += 1u64 }
+            else if e == 39u8 { out.push_byte(39u8); lex.pos += 1u64 }
+            else if e == 10u8 || e == 13u8 {
+                bump(mut lex)
+                out.push_byte(10u8)
+            } else if is_digit(e) {
+                let val: u32 = 0
+                let cnt: u32 = 0
+                while cnt < 3u32 && lex.pos < lex.src.len() && is_digit(lex.src[lex.pos]) {
+                    val = val * 10u32 + (lex.src[lex.pos] - 48u8).to_u32()
+                    lex.pos += 1u64
+                    cnt += 1u32
+                }
+                if val > 255u32 {
+                    fail SyntaxError.Message { line: lex.line, msg: "escape sequence too large" }
+                }
+                out.push_byte(val.to_u8())
+            } else {
+                out.push_byte(e)
+                lex.pos += 1u64
+            }
+            continue
+        }
+        out.push_byte(c)
+        lex.pos += 1u64
+    }
+}
+
+priv fn unfinished_string(line: u32, text: [u8], quote: u8) -> SyntaxError {
+    let near = display_bytes(text, 40u64)
+    SyntaxError.Message { line, msg: "unfinished string near '$near'" }
+}
+
+/// Read the next token.
+pub fn Lexer.next(mut lex: Lexer) -> Token fails { SyntaxError } {
+    skip_space_and_comments(mut lex)?
+    let line = lex.line
+    let tok_start = lex.pos
+    if lex.pos >= lex.src.len() {
+        return Token { kind: TokenKind.TEof, line, text: b"<eof>".to_vec() }
+    }
+    let c = lex.src[lex.pos]
+    if is_ident_start(c) {
+        let start = lex.pos
+        lex.pos += 1u64
+        while lex.pos < lex.src.len() && is_ident_continue(lex.src[lex.pos]) {
+            lex.pos += 1u64
+        }
+        let name = lex.src[start..lex.pos].to_vec()
+        let raw = lex.src[start..lex.pos].to_vec()
+        match keyword_kind(name.view_of()) {
+            .Some(k) => return Token { kind: k, line, text: raw },
+            .None => return Token { kind: TokenKind.Name(move name), line, text: raw },
+        }
+    }
+    if is_digit(c) || (c == 46u8 && lex.pos + 1u64 < lex.src.len() && is_digit(lex.src[lex.pos + 1u64])) {
+        let start = lex.pos
+        if c == 48u8 && lex.pos + 1u64 < lex.src.len() && (lex.src[lex.pos + 1u64] == 120u8 || lex.src[lex.pos + 1u64] == 88u8) {
+            lex.pos += 2u64
+            while lex.pos < lex.src.len() && is_hex(lex.src[lex.pos]) {
+                lex.pos += 1u64
+            }
+        } else {
+            while lex.pos < lex.src.len() && (is_digit(lex.src[lex.pos]) || lex.src[lex.pos] == 46u8) {
+                lex.pos += 1u64
+            }
+            if lex.pos < lex.src.len() && (lex.src[lex.pos] == 101u8 || lex.src[lex.pos] == 69u8) {
+                lex.pos += 1u64
+                if lex.pos < lex.src.len() && (lex.src[lex.pos] == 43u8 || lex.src[lex.pos] == 45u8) { lex.pos += 1u64 }
+                while lex.pos < lex.src.len() && is_digit(lex.src[lex.pos]) { lex.pos += 1u64 }
+            }
+            while lex.pos < lex.src.len() && is_ident_continue(lex.src[lex.pos]) {
+                lex.pos += 1u64
+            }
+        }
+        // A numeral directly followed by an identifier char is malformed (e.g. 1abc).
+        let text_slice = lex.src[start..lex.pos].to_vec()
+        let num_opt = parse_numeral(text_slice.view_of())
+        if num_opt is .None {
+            let end: u64 = if lex.pos < lex.src.len() && is_ident_start(lex.src[lex.pos]) { lex.pos + 1u64 } else { lex.pos }
+            let txt = lex.src[start..end].to_vec()
+            let near = display_bytes(txt.view_of(), 40u64)
+            fail SyntaxError.Message { line, msg: "malformed number near '$near'" }
+        }
+        let num = match num_opt { .Some(v) => v, .None => 0.0 }
+        let _ = text_slice
+        return Token { kind: TokenKind.Number(num), line, text: lex.src[start..lex.pos].to_vec() }
+    }
+    if c == 34u8 || c == 39u8 {
+        let s = read_short_string(mut lex, c)?
+        return Token { kind: TokenKind.String(s), line, text: lex.src[tok_start..lex.pos].to_vec() }
+    }
+    if c == 91u8 {
+        let level = long_bracket_level(lex, lex.pos)
+        if level >= 0 {
+            let out: Vec<u8> = []
+            read_long(mut lex, level, mut out, false)?
+            return Token { kind: TokenKind.String(move out), line, text: lex.src[tok_start..lex.pos].to_vec() }
+        }
+    }
+    let kind: TokenKind = match c {
+        43u8 => { lex.pos += 1u64; TokenKind.Plus }
+        45u8 => { lex.pos += 1u64; TokenKind.Minus }
+        42u8 => { lex.pos += 1u64; TokenKind.Star }
+        47u8 => { lex.pos += 1u64; TokenKind.Slash }
+        37u8 => { lex.pos += 1u64; TokenKind.Percent }
+        94u8 => { lex.pos += 1u64; TokenKind.Caret }
+        35u8 => { lex.pos += 1u64; TokenKind.Hash }
+        61u8 => {
+            if peek_at(lex, 1u64) == 61 { lex.pos += 2u64; TokenKind.EqEq }
+            else { lex.pos += 1u64; TokenKind.Eq }
+        }
+        126u8 => {
+            if peek_at(lex, 1u64) == 61 { lex.pos += 2u64; TokenKind.TildeEq }
+            else { fail SyntaxError.Message { line, msg: "unexpected symbol near '~'" } }
+        }
+        60u8 => {
+            if peek_at(lex, 1u64) == 61 { lex.pos += 2u64; TokenKind.LtEq }
+            else { lex.pos += 1u64; TokenKind.Lt }
+        }
+        62u8 => {
+            if peek_at(lex, 1u64) == 61 { lex.pos += 2u64; TokenKind.GtEq }
+            else { lex.pos += 1u64; TokenKind.Gt }
+        }
+        40u8 => { lex.pos += 1u64; TokenKind.LParen }
+        41u8 => { lex.pos += 1u64; TokenKind.RParen }
+        123u8 => { lex.pos += 1u64; TokenKind.LBrace }
+        125u8 => { lex.pos += 1u64; TokenKind.RBrace }
+        91u8 => { lex.pos += 1u64; TokenKind.LBracket }
+        93u8 => { lex.pos += 1u64; TokenKind.RBracket }
+        59u8 => { lex.pos += 1u64; TokenKind.Semi }
+        58u8 => { lex.pos += 1u64; TokenKind.Colon }
+        44u8 => { lex.pos += 1u64; TokenKind.Comma }
+        46u8 => {
+            if peek_at(lex, 1u64) == 46 {
+                if peek_at(lex, 2u64) == 46 { lex.pos += 3u64; TokenKind.DotDotDot }
+                else { lex.pos += 2u64; TokenKind.DotDot }
+            } else {
+                lex.pos += 1u64
+                TokenKind.Dot
+            }
+        }
+        _ => {
+            let tok = lex.src[lex.pos..lex.pos + 1u64].to_vec()
+            let near = display_bytes(tok.view_of(), 1u64)
+            fail SyntaxError.Message { line, msg: "unexpected symbol near '$near'" }
+        }
+    }
+    Token { kind, line, text: lex.src[tok_start..lex.pos].to_vec() }
+}
+
+/// Look at the next token without consuming it.
+pub fn Lexer.peek_tok(mut lex: Lexer) -> Token fails { SyntaxError } {
+    let save_pos = lex.pos
+    let save_line = lex.line
+    let t = Lexer.next(mut lex)?
+    lex.pos = save_pos
+    lex.line = save_line
+    t
+}

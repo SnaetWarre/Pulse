@@ -1,0 +1,156 @@
+namespace pulse.lua
+
+@derive(Copy)
+struct StepHost {
+    pub calls: u64
+    pub fail_after: u64
+}
+
+fn step_host_hook(mut h: StepHost, mut heap: Heap, id: u32, move args: Vec<Value>) -> Vec<Value> {
+    let _ = h
+    let _ = heap
+    let _ = id
+    let _ = args
+    let out: Vec<Value> = []
+    out
+}
+
+fn step_host_step(mut h: StepHost, n: u64) -> bool {
+    let _ = n
+    h.calls += 1u64
+    h.calls < h.fail_after
+}
+
+fn zero_clock() -> f64 { 0.0 }
+
+fn make_step_vm(fail_after: u64) -> Lua<StepHost> fails { LuaError } {
+    let vm = Lua.new(move StepHost { calls: 0u64, fail_after }, step_host_hook, step_host_step, zero_clock)?
+    open_libs(mut vm)?
+    vm
+}
+
+fn has_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        while j < needle.len() && hay[i + j] == needle[j] { j += 1u64 }
+        if j == needle.len() { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "parser nesting is bounded" {
+    let deep = Vec.with_capacity(1000u64)
+    let i: u64 = 0u64
+    while i < 600u64 {
+        deep.push_byte(40u8) // (
+        i += 1u64
+    }
+    deep.push_byte(49u8)
+    i = 0u64
+    while i < 600u64 {
+        deep.push_byte(41u8)
+        i += 1u64
+    }
+    let r: Option<SyntaxError> = try { let _ = parse_chunk(deep.view_of(), "user_script")?; Option.None } catch { e => Option.Some(e) }
+    assert r is .Some
+    let code: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 400u64 {
+        code.push_bytes(b"do ")
+        k += 1u64
+    }
+    code.push_bytes(b"local x=1")
+    k = 0u64
+    while k < 400u64 {
+        code.push_bytes(b" end")
+        k += 1u64
+    }
+    let r2: Option<SyntaxError> = try { let _ = parse_chunk(code.view_of(), "user_script")?; Option.None } catch { e => Option.Some(e) }
+    assert r2 is .Some
+}
+
+test "vm recursion is bounded" {
+    let vm = new_ready_vm()?
+    vm.max_frames = 200u64
+    let r: Option<Vec<Value>> = try { Option.Some(Lua.eval(mut vm, b"local function f() return f() end return f()", "user_script", [])?) } catch { LuaError.Throw(v) => {
+        match v {
+            .Str(id) => {
+                let s = vm.heap.strs[id.to_u64()].bytes.view_of()
+                assert has_bytes(s, b"stack overflow")
+            },
+            _ => assert false,
+        }
+        Option.None
+    }, other => { let _ = other; Option.None } }
+    assert r is .None
+}
+
+test "metamethod chains are bounded" {
+    let vm = new_ready_vm()?
+    let src = "local t={} setmetatable(t,{__index=t}) local ok,e=pcall(function() return t.x end) return tostring(ok)..':'..tostring(e)"
+    let srcb = std.bytes.of_str(src)
+    let res = Lua.eval(mut vm, srcb.view_of(), "user_script", [])?
+    let id = match res[0] { .Str(x) => x, _ => 0u32 }
+    let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+    assert bs.starts_with(b"false:")
+}
+
+test "step hook can stop a script" {
+    let vm = make_step_vm(4u64)?
+    vm.step_interval = 10u64
+    let r: Option<Vec<Value>> = try { Option.Some(Lua.eval(mut vm, b"while true do end", "user_script", [])?) } catch { LuaError.Fail { msg } => {
+        assert msg == "script killed by step hook"
+        Option.None
+    }, LuaError.Throw(v) => {
+        let _ = v
+        Option.None
+    }, other => { let _ = other; Option.None } }
+    assert r is .None
+    assert vm.host.calls >= 4u64
+}
+
+test "memory limit raises a catchable error" {
+    let vm = new_ready_vm()?
+    vm.heap.memory_limit = 200_000u64
+    let src = "local ok,e=pcall(function() local s=string.rep('x', 1000000) end) return tostring(ok)..':'..tostring(e)"
+    let srcb = std.bytes.of_str(src)
+    let res = Lua.eval(mut vm, srcb.view_of(), "user_script", [])?
+    let id = match res[0] { .Str(x) => x, _ => 0u32 }
+    let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+    assert bs.starts_with(b"false:")
+}
+
+test "garbage collection keeps a long loop bounded" {
+    let vm = new_ready_vm()?
+    vm.heap.memory_limit = 400_000u64
+    let src = "local n=0 for i=1,20000 do local t={i, 'x'} t.self=t n=n+#t end return n"
+    let srcb = std.bytes.of_str(src)
+    let res = Lua.eval(mut vm, srcb.view_of(), "user_script", [])?
+    assert res[0] is .Num
+    assert vm.heap.total_bytes < 500_000u64
+}
+
+test "malformed library inputs do not trap" {
+    let vm = new_ready_vm()?
+    let src = "local r={} local function try(f,...) local ok,v=pcall(f,...) r[#r+1]=tostring(ok) end try(string.rep,'x',1e18) try(string.byte,'abc',-9223372036854775808) try(string.sub,'abc',1e18,1e18) try(cjson.decode,string.rep('[',5000)) try(cjson.encode,setmetatable({},{})) try(cmsgpack.unpack,string.rep(string.char(0xdd),100)) try(struct.pack,string.rep('i',100000)) try(string.format,'%99999999999999999999d',1) try(bit.lshift,1,1e18) try(table.concat,{1,2},3) return table.concat(r,',')"
+    let srcb = std.bytes.of_str(src)
+    let res = Lua.eval(mut vm, srcb.view_of(), "user_script", [])?
+    let id = match res[0] { .Str(x) => x, _ => 0u32 }
+    let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+    assert bs.starts_with(b"false")
+}
+
+test "string pattern recursion is bounded" {
+    let vm = new_ready_vm()?
+    let src = "local p=string.rep('(',40)..'a'..string.rep(')',40) local ok,e=pcall(string.match,'a',p) return tostring(ok)..':'..tostring(e)"
+    let srcb = std.bytes.of_str(src)
+    let res = Lua.eval(mut vm, srcb.view_of(), "user_script", [])?
+    let id = match res[0] { .Str(x) => x, _ => 0u32 }
+    let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
+    assert bs.starts_with(b"false:")
+}

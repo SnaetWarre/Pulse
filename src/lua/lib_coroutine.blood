@@ -1,0 +1,312 @@
+/// Lua 5.1 coroutine library.
+namespace pulse.lua
+
+pub struct CoroOutcome {
+    pub ok: bool
+    pub values: Vec<Value>
+}
+
+fn save_active<H>(mut vm: Lua<H>, tid: u32) {
+    let ti = tid.to_u64()
+    let st = std.mem.replace<Vec<Value>>(mut vm.stack, [])
+    let old1 = std.mem.replace<Vec<Value>>(mut vm.heap.threads[ti].stack, st)
+    let _ = old1
+    let fr = std.mem.replace<Vec<Frame>>(mut vm.heap.exec_frames, [])
+    let old2 = std.mem.replace<Vec<Frame>>(mut vm.heap.threads[ti].frames, fr)
+    let _ = old2
+    let va = std.mem.replace<Vec<Value>>(mut vm.heap.exec_varargs, [])
+    let old3 = std.mem.replace<Vec<Value>>(mut vm.heap.threads[ti].varargs, va)
+    let _ = old3
+    let op = std.mem.replace<Vec<u32>>(mut vm.heap.exec_open, [])
+    let old4 = std.mem.replace<Vec<u32>>(mut vm.heap.threads[ti].open_upvals, op)
+    let _ = old4
+}
+
+fn load_active<H>(mut vm: Lua<H>, tid: u32) {
+    let ti = tid.to_u64()
+    let st = std.mem.replace<Vec<Value>>(mut vm.heap.threads[ti].stack, [])
+    let _ = std.mem.replace<Vec<Value>>(mut vm.stack, st)
+    let fr = std.mem.replace<Vec<Frame>>(mut vm.heap.threads[ti].frames, [])
+    let _ = std.mem.replace<Vec<Frame>>(mut vm.heap.exec_frames, fr)
+    let va = std.mem.replace<Vec<Value>>(mut vm.heap.threads[ti].varargs, [])
+    let _ = std.mem.replace<Vec<Value>>(mut vm.heap.exec_varargs, va)
+    let op = std.mem.replace<Vec<u32>>(mut vm.heap.threads[ti].open_upvals, [])
+    let _ = std.mem.replace<Vec<u32>>(mut vm.heap.exec_open, op)
+}
+
+fn clear_active<H>(mut vm: Lua<H>) {
+    let _ = std.mem.replace<Vec<Value>>(mut vm.stack, [])
+    let _ = std.mem.replace<Vec<Frame>>(mut vm.heap.exec_frames, [])
+    let _ = std.mem.replace<Vec<Value>>(mut vm.heap.exec_varargs, [])
+    let _ = std.mem.replace<Vec<u32>>(mut vm.heap.exec_open, [])
+}
+
+
+fn coro_do_resume<H>(mut vm: Lua<H>, caller_tid: u32, cotid: u32, args: [Value], line: u32) -> CoroOutcome fails { LuaError } {
+    let ti = cotid.to_u64()
+    let _ = line
+    // Validate state
+    let st = vm.heap.threads[ti].status
+    if st is .Dead {
+        let vals: Vec<Value> = []
+        vals.push(Value.Str(Heap.alloc_str(mut vm.heap, b"cannot resume dead coroutine")?))
+        return CoroOutcome { ok: false, values: vals }
+    }
+    if st is .Running || st is .Normal {
+        let vals: Vec<Value> = []
+        vals.push(Value.Str(Heap.alloc_str(mut vm.heap, b"cannot resume non-suspended coroutine")?))
+        return CoroOutcome { ok: false, values: vals }
+    }
+    // Swap caller's active execution state out and this coroutine's state in.
+    save_active(mut vm, caller_tid)
+    load_active(mut vm, cotid)
+    let started = vm.heap.threads[ti].started
+    if !started {
+        // set up initial frame
+        let entry = vm.heap.threads[ti].entry
+        let fid = match entry { .Func(id) => id, _ => 0u32 }
+        if fid == 0u32 || !vm.heap.funcs[fid.to_u64()].lua {
+            let vals: Vec<Value> = []
+            vals.push(Value.Str(Heap.alloc_str(mut vm.heap, b"cannot resume dead coroutine")?))
+            vm.heap.threads[ti].status = ThreadStatus.Dead
+            return CoroOutcome { ok: false, values: vals }
+        }
+        let saved_stack = vm.stack.len()
+        let _ = saved_stack
+        let scratch: u64 = 0u64
+        ensure_stack(mut vm, cotid, 1u64)?
+        vm.stack[0u64] = Value.Nil
+        let nargs = args.len()
+        ensure_stack(mut vm, cotid, 1u64 + nargs)?
+        let k: u64 = 0u64
+        while k < nargs {
+            vm.stack[1u64 + k] = args[k]
+            k += 1u64
+        }
+        push_lua_frame_from_stack(mut vm, cotid, fid, 1u64, scratch, nargs, 0u32)?
+        vm.heap.threads[ti].started = true
+    } else {
+        // Feed resume values as results of the suspended yield CALL.
+        let yres = vm.heap.threads[ti].yield_nres.to_u64()
+        let dest = vm.heap.threads[ti].yield_dest.to_u64()
+        let nf = vm.heap.exec_frames.len()
+        if nf == 0u64 {
+            vm.heap.threads[ti].status = ThreadStatus.Dead
+            let vals: Vec<Value> = []
+            vals.push(Value.Str(Heap.alloc_str(mut vm.heap, b"cannot resume dead coroutine")?))
+            return CoroOutcome { ok: false, values: vals }
+        }
+        let frame = vm.heap.exec_frames[nf - 1u64]
+        let cbase = frame.base.to_u64()
+        let cpid = vm.heap.funcs[frame.func.to_u64()].proto
+        let cmax = vm.heap.protos[cpid.to_u64()].max_stack.to_u64()
+        let clear_end = cbase + cmax
+        if yres == 0u64 {
+            let cnt = args.len()
+            let end = dest + cnt
+            ensure_stack(mut vm, cotid, end)?
+            let i: u64 = 0u64
+            while i < cnt {
+                vm.stack[dest + i] = args[i]
+                i += 1u64
+            }
+            if end < clear_end {
+                ensure_stack(mut vm, cotid, clear_end)?
+                let j = end
+                while j < clear_end {
+                    vm.stack[j] = Value.Nil
+                    j += 1u64
+                }
+            }
+            vm.heap.exec_frames[nf - 1u64].top = end.to_u32()
+            let dl = if end > clear_end { end } else { clear_end }
+            truncate_stack(mut vm, cotid, dl)
+        } else {
+            let end = dest + yres
+            ensure_stack(mut vm, cotid, end)?
+            let i: u64 = 0u64
+            while i < yres {
+                let v = if i < args.len() { args[i] } else { Value.Nil }
+                vm.stack[dest + i] = v
+                i += 1u64
+            }
+            if end < clear_end {
+                ensure_stack(mut vm, cotid, clear_end)?
+                let j = end
+                while j < clear_end {
+                    vm.stack[j] = Value.Nil
+                    j += 1u64
+                }
+            }
+            vm.heap.exec_frames[nf - 1u64].top = end.to_u32()
+            let dl = if end > clear_end { end } else { clear_end }
+            truncate_stack(mut vm, cotid, dl)
+        }
+    }
+    // Switch execution to coroutine thread
+    let saved_native = vm.native_depth
+    vm.native_depth = 0u32
+    let prev_caller_status = vm.heap.threads[caller_tid.to_u64()].status
+    if caller_tid != cotid && caller_tid != vm.heap.main_thread {
+        vm.heap.threads[caller_tid.to_u64()].status = ThreadStatus.Normal
+    }
+    vm.heap.threads[ti].status = ThreadStatus.Running
+    let rr: Result<(), LuaError> = try {
+        run_loop(mut vm, cotid, 0u64)?;
+        .Ok(())
+    } catch { e => .Err(e) }
+    vm.native_depth = saved_native
+    if caller_tid != cotid && caller_tid != vm.heap.main_thread {
+        vm.heap.threads[caller_tid.to_u64()].status = prev_caller_status
+    }
+    match rr {
+        .Err(e) => {
+            match e {
+                .Yield => {
+                    // copy yielded values out
+                    let yv = vm.heap.threads[ti].yield_values.clone()
+                    let old = std.mem.replace<Vec<Value>>(mut vm.heap.threads[ti].yield_values, [])
+                    let _ = old
+                    vm.heap.threads[ti].status = ThreadStatus.Suspended
+                    save_active(mut vm, cotid)
+                    load_active(mut vm, caller_tid)
+                    return CoroOutcome { ok: true, values: yv }
+                },
+                .Throw(ev) => {
+                    vm.heap.threads[ti].status = ThreadStatus.Dead
+                    vm.heap.threads[ti].error = .Some(ev)
+                    let s0 = vm.stack.len()
+                    unwind_frames(mut vm, cotid, 0u64, s0, 0u64)
+                    close_upvals(mut vm, cotid, 0u64)
+                    clear_active(mut vm)
+                    load_active(mut vm, caller_tid)
+                    let vals: Vec<Value> = []
+                    vals.push(ev)
+                    return CoroOutcome { ok: false, values: vals }
+                },
+                other => fail other,
+            }
+        },
+        .Ok(_) => {
+            let dead = ThreadStatus.Dead
+            vm.heap.threads[ti].status = dead
+            let rc = vm.ret_count.to_u64()
+            let vals: Vec<Value> = Vec.with_capacity(rc)
+            let i: u64 = 0u64
+            while i < rc {
+                vals.push(vm.stack[i])
+                i += 1u64
+            }
+            close_upvals(mut vm, cotid, 0u64)
+            clear_active(mut vm)
+            load_active(mut vm, caller_tid)
+            return CoroOutcome { ok: true, values: vals }
+        },
+    }
+}
+
+fn coro_create<H>(mut vm: Lua<H>, args: [Value]) -> Vec<Value> fails { LuaError } {
+    let f = arg_at(args, 0u64)
+    match f {
+        .Func(fid) => {
+            if !vm.heap.funcs[fid.to_u64()].alive { fail bad_type(1u64, "create", "function", f) }
+        },
+        _ => fail bad_type(1u64, "create", "function", f),
+    }
+    let tid = Heap.alloc_thread(mut vm.heap, f)?
+    let out: Vec<Value> = []
+    out.push(Value.Thread(tid))
+    out
+}
+
+fn coro_resume<H>(mut vm: Lua<H>, caller_tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let co = arg_at(args, 0u64)
+    let cotid = match co {
+        .Thread(id) => id,
+        _ => fail bad_arg(1u64, "resume", "coroutine expected"),
+    }
+    let rest: Vec<Value> = Vec.with_capacity(args.len())
+    let i: u64 = 1u64
+    while i < args.len() { rest.push(args[i]); i += 1u64 }
+    let res = coro_do_resume(mut vm, caller_tid, cotid, rest.view_of(), line)?
+    let out: Vec<Value> = []
+    out.push(Value.Bool(res.ok))
+    let k: u64 = 0u64
+    while k < res.values.len() { out.push(res.values[k]); k += 1u64 }
+    out
+}
+
+fn coro_status<H>(mut vm: Lua<H>, tid: u32, args: [Value]) -> Vec<Value> fails { LuaError } {
+    let co = arg_at(args, 0u64)
+    let cotid = match co {
+        .Thread(id) => id,
+        _ => fail bad_arg(1u64, "status", "coroutine expected"),
+    }
+    let st = vm.heap.threads[cotid.to_u64()].status
+    let name: str = ""
+    if cotid == tid {
+        name = "running"
+    } else if st is .Dead {
+        name = "dead"
+    } else if st is .Suspended {
+        name = "suspended"
+    } else if st is .Normal {
+        name = "normal"
+    } else {
+        name = "running"
+    }
+    let out: Vec<Value> = []
+    out.push(Value.Str({ let bs: [u8] = name; Heap.alloc_str(mut vm.heap, bs)? }))
+    out
+}
+
+fn coro_wrap_call<H>(mut vm: Lua<H>, fid: u32, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    let bound = vm.heap.funcs[fid.to_u64()].bound
+    let cotid = match bound {
+        .Thread(id) => id,
+        _ => fail LuaError.Fail { msg: "cannot resume dead coroutine" },
+    }
+    let res = coro_do_resume(mut vm, tid, cotid, args, line)?
+    if !res.ok {
+        let ev = if res.values.len() > 0u64 { res.values[0] } else { Value.Nil }
+        fail LuaError.Throw(ev)
+    }
+    let out: Vec<Value> = Vec.with_capacity(res.values.len())
+    let i: u64 = 0u64
+    while i < res.values.len() { out.push(res.values[i]); i += 1u64 }
+    out
+}
+
+pub fn coroutine_call<H>(mut vm: Lua<H>, tid: u32, nid: u32, fid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
+    if nid == NID_CORO_CREATE { return coro_create(mut vm, args)? }
+    if nid == NID_CORO_RESUME { return coro_resume(mut vm, tid, args, line)? }
+    if nid == NID_CORO_STATUS { return coro_status(mut vm, tid, args)? }
+    if nid == NID_CORO_RUNNING {
+        let out: Vec<Value> = []
+        if tid != vm.heap.main_thread {
+            out.push(Value.Thread(tid))
+        } else {
+            out.push(Value.Nil)
+        }
+        return out
+    }
+    if nid == NID_CORO_WRAP {
+        let f = arg_at(args, 0u64)
+        match f {
+            .Func(ffid) => {
+                if !vm.heap.funcs[ffid.to_u64()].alive { fail bad_type(1u64, "wrap", "function", f) }
+            },
+            _ => fail bad_type(1u64, "wrap", "function", f),
+        }
+        let newtid = Heap.alloc_thread(mut vm.heap, f)?
+        let wf = Heap.alloc_bound_native(mut vm.heap, NID_CORO_WRAP_CALL, Value.Thread(newtid))?
+        let out: Vec<Value> = []
+        out.push(Value.Func(wf))
+        return out
+    }
+    if nid == NID_CORO_WRAP_CALL { return coro_wrap_call(mut vm, fid, tid, args, line)? }
+    if nid == NID_CORO_YIELD {
+        fail LuaError.Fail { msg: "attempt to yield from outside a coroutine" }
+    }
+    []
+}
