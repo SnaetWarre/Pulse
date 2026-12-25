@@ -1,13 +1,79 @@
-/// Persistence commands. There are no snapshots yet.
+/// SAVE, BGSAVE, BGREWRITEAOF, LASTSAVE, SHUTDOWN and DEBUG RELOAD. What they ask for is done in save.blood.
 namespace pulse.cmd_save
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
     .Some(match id {
-        // Without a snapshot this is when the server started, as in Redis.
         pulse.table.C_LASTSAVE => {
-            pulse.resp.integer(mut out, ctx.start_ms / 1000)
+            pulse.resp.integer(mut out, ctx.save.last_ms / 1000)
             .Continue
         },
+        pulse.table.C_SAVE => {
+            if ctx.save.running(.Save) { return .Some(pulse.cmd.fail_with(mut out, BUSY)) }
+            pulse.save.request(mut ctx, ses, id, .Save, "OK", mut out)
+            .Continue
+        },
+        pulse.table.C_BGSAVE => bgsave(mut ctx, ses, p, buf, mut out),
+        pulse.table.C_BGREWRITEAOF => rewrite(mut ctx, ses, mut out),
         _ => return .None,
     })
+}
+
+pub const BUSY: str = "ERR Background save already in progress"
+
+fn bgsave(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let later = p.argc() > 1
+    if p.argc() > 2 || later && !pulse.cmd.name_is(p.arg(buf, 1), "SCHEDULE") { return pulse.cmd.reply_syntax(mut out) }
+    if ctx.save.running(.Save) { return pulse.cmd.fail_with(mut out, BUSY) }
+    if ses.in_exec || ctx.save.running(.Rewrite) || ctx.save.want_rewrite {
+        if !ses.in_exec && !later {
+            return pulse.cmd.fail_with(mut out, "ERR Another child process is active (AOF?): can't BGSAVE right now. Use BGSAVE SCHEDULE in order to schedule a BGSAVE whenever possible.")
+        }
+        ctx.save.want_save = true
+        pulse.resp.simple(mut out, "Background saving scheduled")
+        return .Continue
+    }
+    pulse.save.request(mut ctx, ses, pulse.table.C_BGSAVE, .Background, "Background saving started", mut out)
+    .Continue
+}
+
+fn rewrite(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if !ctx.aof_on { return pulse.cmd.fail_with(mut out, "ERR there is no append-only file. Start Pulse with '--aof <path>' to have one") }
+    let waits = ses.in_exec || ctx.save.running(.Save)
+    if ctx.save.running(.Rewrite) || ctx.save.want_rewrite && !waits { return pulse.cmd.fail_with(mut out, "ERR Background append only file rewriting already in progress") }
+    ctx.save.want_rewrite = true
+    pulse.resp.simple(mut out, if waits { "Background append only file rewriting scheduled" } else { "Background append only file rewriting started" })
+    .Continue
+}
+
+pub fn shutdown(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let save: Option<bool> = .None
+    let (force, other, abort) = (false, false, false)
+    for i in 1..p.argc() {
+        let a = p.arg(buf, i)
+        if pulse.cmd.name_is(a, "SAVE") && save != .Some(false) { save = .Some(true) }
+        else if pulse.cmd.name_is(a, "NOSAVE") && save != .Some(true) { save = .Some(false) }
+        else if pulse.cmd.name_is(a, "NOW") { other = true }
+        else if pulse.cmd.name_is(a, "FORCE") { force = true }
+        else if pulse.cmd.name_is(a, "ABORT") { abort = true }
+        else { return pulse.cmd.reply_syntax(mut out) }
+    }
+    if abort && (save is .Some(_) || force || other) { return pulse.cmd.reply_syntax(mut out) }
+    if abort { return pulse.cmd.fail_with(mut out, "ERR No shutdown in progress.") }
+    pulse.save.request(mut ctx, ses, pulse.table.C_SHUTDOWN, .Stop { save, force }, "", mut out)
+    .Continue
+}
+
+/// DEBUG RELOAD: saves, and loads what it saved.
+pub fn reload(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let (save, flush, merge) = (true, true, false)
+    for i in 2..p.argc() {
+        let a = p.arg(buf, i)
+        if pulse.cmd.name_is(a, "MERGE") { merge = true }
+        else if pulse.cmd.name_is(a, "NOFLUSH") { flush = false }
+        else if pulse.cmd.name_is(a, "NOSAVE") { save = false }
+        else { return pulse.cmd.fail_with(mut out, "ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.") }
+    }
+    if save && ctx.save.running(.Save) { return pulse.cmd.fail_with(mut out, BUSY) }
+    pulse.save.request(mut ctx, ses, pulse.table.C_DEBUG, .Reload { save, flush, merge }, "OK", mut out)
+    .Continue
 }

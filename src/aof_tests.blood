@@ -198,7 +198,7 @@ priv fn corrupt_at(path: str, mut db: pulse.db.Db) -> Option<u64> needs { std.sy
         .None
     } catch {
         Corrupt { at } => .Some(at),
-        std.sys.IoError { .. } => .None,
+        std.sys.IoError { .. } | pulse.snapshot.Broken { .. } => .None,
     }
 }
 
@@ -536,7 +536,7 @@ test "AOF.open refuses a locked file and opening works after close" {
             false
         } catch {
             std.sys.IoError { kind, path: epath } => kind is std.sys.IoKind.WouldBlock && epath == path,
-            Corrupt { .. } => false,
+            Corrupt { .. } | pulse.snapshot.Broken { .. } => false,
         }
         assert locked
         Aof.close(move aof1)

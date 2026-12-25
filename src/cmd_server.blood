@@ -12,7 +12,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_MEMORY => pulse.cmd_memory.dispatch(mut ctx, ses, p, buf, now, mut out, id),
         pulse.table.C_HOTKEYS => pulse.hotkeys.dispatch(mut ctx, ses, p, buf, mut out, id),
         pulse.table.C_LOLWUT => cmd_lolwut(mut ctx, mut ses, p, buf, now, mut out),
-        pulse.table.C_SHUTDOWN => cmd_shutdown(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SHUTDOWN => pulse.cmd_save.shutdown(mut ctx, ses, p, buf, mut out),
         _ => return pulse.cmd_debug.dispatch(mut ctx, mut ses, p, buf, now, mut out, id),
     })
 }
@@ -750,23 +750,4 @@ fn cmd_lolwut(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     b.push_str("\nPulse: if it stops, you're dead. Redis ver. 8.12.2\n")
     pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
     .Continue
-}
-
-fn cmd_shutdown(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let save = false
-    let nosave = false
-    let other = false
-    let abort = false
-    for i in 1..p.argc() {
-        let a = p.arg(buf, i)
-        if pulse.cmd.name_is(a, "SAVE") { save = true }
-        else if pulse.cmd.name_is(a, "NOSAVE") { nosave = true }
-        else if pulse.cmd.name_is(a, "NOW") || pulse.cmd.name_is(a, "FORCE") { other = true }
-        else if pulse.cmd.name_is(a, "ABORT") { abort = true }
-        else { return pulse.cmd.reply_syntax(mut out) }
-    }
-    if save && nosave || abort && (save || nosave || other) { return pulse.cmd.reply_syntax(mut out) }
-    if abort { return pulse.cmd.fail_with(mut out, "ERR No shutdown in progress.") }
-    ctx.shutdown = true
-    .Close
 }

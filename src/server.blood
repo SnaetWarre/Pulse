@@ -109,12 +109,12 @@ priv enum SendStep {
 }
 
 /// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
-pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt } {
+pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.snapshot.Broken } {
     serve(cfg)?
     std.sys.Stdio.eprintln("pulse: stopped")
 }
 
-priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt } {
+priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.snapshot.Broken } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
 
@@ -129,22 +129,36 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let db = pulse.db.Db.new(key)
     db.databases = cfg.databases
 
-    // The counter only goes up, so what loading the log adds to it must be taken off again.
-    let unloaded = std.perf.heap_bytes()
-    let aof: Option<pulse.aof.Aof> = .None
-    defer close_aof(move aof)
-    if cfg.aof is .Some(path) {
-        db.loaded_ms = std.sys.Clock.wall().ns / 1_000_000
-        let (opened, lost) = pulse.aof.Aof.open(path, mut db)?
-        if lost > 0 {
-            std.sys.Stdio.eprintln("pulse: AOF had a cut-short tail of $lost bytes")
-        }
-        db.journaling = true
-        let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut aof, .Some(move opened))
-        close_aof(move evicted)
+    let ctx = pulse.ctx.Ctx.new(move db, std.sys.Clock.wall().ns / 1_000_000)
+    ctx.host = cfg.host.text()
+    ctx.aof_on = cfg.aof is .Some(_)
+    if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
+    ctx.process = pulse.process.Facts.read()
+    ctx.process.memory = system_memory()
+    ctx.run_id = ctx.new_run_id()
+    ctx.replid = ctx.new_run_id()
+    let random = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    for i in 0..pulse.cmd.least(random.len(), 32) { ctx.secret[i] = random[i] }
+    ctx.config_file = if cfg.file.len == 0 || cfg.file.starts_with("/") { cfg.file.clone() } else { "${ctx.process.dir}/${cfg.file}" }
+    let _ = ctx.config_set(b"dir", ctx.process.dir.clone())
+    for (name, value) in cfg.values {
+        let _ = ctx.config_set(std.bytes.of_str(name), if name == "dir" { pulse.config.absolute(value, ctx.process.dir) } else { value.clone() })
     }
+    let _ = ctx.config_set(b"bind", ctx.host.clone())
+    let _ = ctx.config_set(b"databases", "${cfg.databases}")
+    pulse.save.configure(mut ctx)
+    pulse.cmd_acl.add_declared(mut ctx, cfg.users)
+    let idle = pulse.config.idle(cfg)
+    if idle.len > 0 { std.sys.Stdio.eprintln("pulse: these settings have no effect yet: $idle") }
 
-    let loading = std.perf.heap_bytes() - unloaded
+    // The counter only goes up, so what loading adds to it must be taken off again.
+    let unloaded = std.perf.heap_bytes()
+    let aof: Option<pulse.aof.Aof> = load(cfg, mut ctx)?
+    defer close_aof(move aof)
+    ctx.startup_bytes = unloaded
+    ctx.db.other += ctx.startup_bytes
+    ctx.start_ms = std.sys.Clock.wall().ns / 1_000_000
+    ctx.save.last_ms = ctx.start_ms
 
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.v4(cfg.host, cfg.port), std.sys.ListenOptions {})?
@@ -155,32 +169,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     std.sys.Net.set_nonblocking(listener, true)?
     let port = std.sys.Net.local_port(listener)?
 
-    let start_ms = std.sys.Clock.wall().ns / 1_000_000
-    let ctx = pulse.ctx.Ctx.new(move db, start_ms)
     ctx.port = port
-    ctx.host = cfg.host.text()
-    ctx.aof_on = cfg.aof is .Some(_)
-    if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
-    ctx.process = pulse.process.Facts.read()
-    ctx.process.memory = system_memory()
-    ctx.startup_bytes = std.perf.heap_bytes() - loading
-    ctx.db.other += ctx.startup_bytes
-    ctx.run_id = ctx.new_run_id()
-    ctx.replid = ctx.new_run_id()
-    let random = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
-    for i in 0..pulse.cmd.least(random.len(), 32) { ctx.secret[i] = random[i] }
-    let laddr = make_laddr(ctx.host, port)
-    ctx.config_file = if cfg.file.len == 0 || cfg.file.starts_with("/") { cfg.file.clone() } else { "${ctx.process.dir}/${cfg.file}" }
-    let _ = ctx.config_set(b"dir", ctx.process.dir.clone())
-    for (name, value) in cfg.values {
-        let _ = ctx.config_set(std.bytes.of_str(name), if name == "dir" { pulse.config.absolute(value, ctx.process.dir) } else { value.clone() })
-    }
-    let _ = ctx.config_set(b"bind", ctx.host.clone())
     let _ = ctx.config_set(b"port", "$port")
-    let _ = ctx.config_set(b"databases", "${cfg.databases}")
-    pulse.cmd_acl.add_declared(mut ctx, cfg.users)
-    let idle = pulse.config.idle(cfg)
-    if idle.len > 0 { std.sys.Stdio.eprintln("pulse: these settings have no effect yet: $idle") }
+    let laddr = make_laddr(ctx.host, port)
 
     if !cfg.epoll && serve_uring(cfg, listener, sig, mut ctx, mut aof, port, laddr)? {
         return
@@ -209,7 +200,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let stopped = false
 
     while true {
-        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now()) }
+        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.save.adding() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() || ctx.save.busy(ctx.dirty) { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -225,7 +216,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         closed_batch.clear()
 
         if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
-        if now_ns >= next_sweep {
+        let tick = now_ns >= next_sweep
+        if tick {
             ctx.process.refresh()
             let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
@@ -238,12 +230,10 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut send_list, now_ms, lim)
         for i in 0..ready.len() {
+            if ctx.shutdown { break }
             let ev = ready[i]
             if ev.token.raw == SIGNALS {
-                if std.sys.Signals.try_recv(sig)? is .Some(_) {
-                    stopped = true
-                    break
-                }
+                if std.sys.Signals.try_recv(sig)? is .Some(which) { pulse.save.stop_on(mut ctx, which is .Int) }
             } else if ev.token.raw == LISTENER {
                 if !listener_watched {
                     continue
@@ -316,6 +306,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
             sync_aof(mut aof)?
             next_sync = advance(next_sync, now_ns, SYNC_NS)
         }
+        if tick || ctx.save.eager() { pulse.save.tend(mut ctx, mut aof); write_log(mut ctx) }
 
         for i in 0..send_list.len() {
             let fd = send_list[i]
@@ -345,6 +336,37 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     }
     flush_pending_once(mut conns, lim)
     let _ = client_count
+}
+
+/// Loads the data that is on disk: the append-only file, or else the snapshot. Returns the open log.
+priv fn load(cfg: pulse.config.Start, mut ctx: pulse.ctx.Ctx) -> Option<pulse.aof.Aof> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.snapshot.Broken } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let from = std.perf.now_ns()
+    let path = pulse.save.path_of(ctx)
+    if cfg.aof is .None {
+        if pulse.snapshot.load_file(mut ctx, path, now, false)? is .Some(l) { tell_loaded(mut ctx, path, l, from) }
+        return .None
+    }
+    ctx.db.loaded_ms = now
+    let (a, lost) = pulse.aof.Aof.open(ctx.aof_path, mut ctx.db, cfg.values)?
+    errdefer pulse.aof.Aof.close(move a)
+    if lost > 0 { std.sys.Stdio.eprintln("pulse: AOF had a cut-short tail of $lost bytes") }
+    if a.end == 0 && pulse.snapshot.load_file(mut ctx, path, now, false)? is .Some(l) {
+        // Without this the next save would replace the snapshot with nothing.
+        tell_loaded(mut ctx, path, l, from)
+        std.sys.Stdio.eprintln("pulse: the append-only file is empty, so these keys go into it")
+        a.rewrite(mut ctx)?
+    }
+    ctx.save.log_size = a.end
+    ctx.save.log_base = a.end
+    ctx.db.journaling = true
+    .Some(move a)
+}
+
+priv fn tell_loaded(mut ctx: pulse.ctx.Ctx, path: str, l: pulse.snapshot.Loaded, from: u64) needs { std.sys.Stdio } {
+    ctx.save.loaded = l
+    ctx.db.expired_keys += l.expired
+    std.sys.Stdio.eprintln("pulse: loaded ${l.keys} keys from '$path' in ${(std.perf.now_ns() - from) / 1_000_000} ms, ${l.expired} had expired")
 }
 
 /// Legacy single-keyspace entry point kept for the model checker.
@@ -793,7 +815,7 @@ priv fn advance(deadline: u64, now_ns: u64, interval: u64) -> u64 {
     deadline + steps * interval
 }
 
-priv fn close_aof(move aof: Option<pulse.aof.Aof>) needs { std.sys.Fs } {
+pub fn close_aof(move aof: Option<pulse.aof.Aof>) needs { std.sys.Fs } {
     let .Some(a) = move aof else { return }
     pulse.aof.Aof.close(move a)
 }
@@ -803,6 +825,7 @@ priv fn append_aof(mut aof: Option<pulse.aof.Aof>, mut ctx: pulse.ctx.Ctx) needs
     let .Some(a) = move held else { return }
     let outcome: Option<std.sys.IoError> = try {
         a.append(mut ctx.db)?
+        ctx.save.log_size = a.end
         .None
     } catch {
         err => .Some(err)
@@ -951,7 +974,7 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
 }
 
 /// Ends the waits whose time is up.
-priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     ctx.count_turn()
     // What expired between two commands is nobody's doing.
     ctx.actor = 0
@@ -969,6 +992,7 @@ priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
         end_wait(mut ctx, mut conns[i], from)
         carry_on(mut ctx, mut conns[i], mut list, now_ms, lim)
         if ctx.db.news { settle(mut ctx, mut conns, mut list, i, now_ms, lim) }
+        if ctx.shutdown { return }
     }
     if ctx.db.news { settle(mut ctx, mut conns, mut list, std.u64.MAX, now_ms, lim) }
 }
@@ -982,13 +1006,16 @@ priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms
 /// Sees to `Db.news`: sends out messages, serves the clients that waited for what just changed, and
 /// lets them and connection `first` carry on. As in Redis, all that comes before the next command
 /// of `first`, and the clients served carry on after it.
-priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) {
+priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     let served: std.VecDeque<u64> = std.VecDeque.new()
     let resumed: Option<u64> = .None
     let at = first
     loop {
         while ctx.db.news {
             ctx.db.news = false
+            run_tasks(mut ctx, mut conns, mut list)
+            // Nothing that happens now would be saved.
+            if ctx.shutdown { return }
             ctx.drain_expired()
             deliver_pushes(mut ctx, mut conns, mut list, lim)
             run_orders(mut ctx, mut conns, mut list, mut served, now_ms)
@@ -1020,6 +1047,21 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             }
         }
         carry_on(mut ctx, mut conns[at], mut list, now_ms, lim)
+    }
+}
+
+/// Does what commands asked of the disk. A command that said OK too soon says what went wrong instead.
+priv fn run_tasks(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    while ctx.save.tasks.pop_front() is .Some(t) {
+        let .Some(why) = pulse.save.perform(mut ctx, t.ask) else { continue }
+        ctx.stats.counts[t.command].failed += 1
+        let .Some(i) = slot_of(conns, t.fd, t.sid) else { continue }
+        if !t.answer { continue }
+        let from = conns[i].outbox.len() - t.told
+        conns[i].outbox.truncate(from)
+        pulse.resp.error(mut conns[i].outbox, why)
+        pulse.stats.note_error(mut ctx, conns[i].outbox.view_of()[from..conns[i].outbox.len()])
+        queue_send(mut list, mut conns[i])
     }
 }
 

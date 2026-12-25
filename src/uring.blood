@@ -58,9 +58,9 @@ priv fn serve_uring(
     let stopped = false
 
     while !stopped {
-        let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() { 0 } else { 1 }
+        let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() || ctx.save.adding() { 0 } else { 1 }
         if !timer_set {
-            let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
+            let base = next_timeout(aof.is_some(), if ctx.db.expiring() || ctx.save.busy(ctx.dirty) { 1u64 } else { 0u64 }, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
             let capped = if ctx.next_wake() != 0 {
                 let wall_ms = std.sys.Clock.wall().ns / 1_000_000
                 cap_blocked_timeout(base, ctx, wall_ms)
@@ -85,7 +85,8 @@ priv fn serve_uring(
         ctx.now_us = wall_ns / 1000
 
         if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
-        if now_ns >= next_sweep {
+        let tick = now_ns >= next_sweep
+        if tick {
             ctx.process.refresh()
             let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
@@ -94,7 +95,7 @@ priv fn serve_uring(
 
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut touched, now_ms, lim)
-        loop {
+        while !ctx.shutdown {
             let done = ring.pop_cqe()
             if !done.ok {
                 break
@@ -130,9 +131,7 @@ priv fn serve_uring(
                 }
             } else if op == OP_SIGNAL {
                 watching_signals = more
-                if std.sys.Signals.try_recv(sig)? is .Some(_) {
-                    stopped = true
-                }
+                if std.sys.Signals.try_recv(sig)? is .Some(which) { pulse.save.stop_on(mut ctx, which is .Int) }
             } else if op == OP_TIMEOUT {
                 timer_set = false
             }
@@ -152,6 +151,7 @@ priv fn serve_uring(
         if stopped {
             break
         }
+        if tick || ctx.save.eager() { pulse.save.tend(mut ctx, mut aof); write_log(mut ctx) }
 
         let left: u64 = 0
         for i in 0..touched.len() {

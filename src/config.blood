@@ -399,10 +399,10 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
                 return .Continue
             }
             if listed(IMMUTABLE, pname) { return config_failed(mut out, pname, "can't set immutable config") }
-            if pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "dbfilename") {
+            if (pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "dbfilename")) && !ctx.may_set_protected(ses) {
                 return config_failed(mut out, pname, "can't set protected config")
             }
-            if pulse.cmd.name_is(pname, "port") || pulse.cmd.name_is(pname, "bind") || pulse.cmd.name_is(pname, "tls-port") {
+            if pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "port") || pulse.cmd.name_is(pname, "bind") || pulse.cmd.name_is(pname, "tls-port") {
                 return config_failed(mut out, pname, "Pulse can't change this while it runs")
             }
             // No more than there are parameters, because an unknown name ends this.
@@ -435,6 +435,8 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         ctx.refused = 0
         ctx.db.evicted = 0
         ctx.over_ms = 0
+        ctx.save.saves.started = 0
+        ctx.save.rewrites.started = 0
         if ctx.over_since != 0 { ctx.over_since = ctx.now_ms }
         ctx.db.expired_keys = 0
         ctx.keyspace_hits = 0
@@ -777,7 +779,9 @@ fn bound(w: Vec<Vec<u8>>) -> Option<std.sys.Ipv4Addr> {
 }
 
 /// The settings that change what Pulse does.
-priv const IN_USE: [str; 34] = [
+priv const IN_USE: [str; 45] = [
+    "save", "dir", "dbfilename", "rdbcompression", "rdbchecksum", "stop-writes-on-bgsave-error", "shutdown-on-sigint", "shutdown-on-sigterm",
+    "auto-aof-rewrite-percentage", "auto-aof-rewrite-min-size", "enable-protected-configs",
     "bind", "port", "databases", "enable-debug-command", "enable-module-command", "hash-max-listpack-entries",
     "hash-max-listpack-value", "hll-sparse-max-bytes", "latency-monitor-threshold", "latency-tracking", "latency-tracking-info-percentiles", "lfu-decay-time",
     "lfu-log-factor", "list-max-listpack-size", "maxclients", "maxmemory", "maxmemory-eviction-tenacity", "maxmemory-policy", "maxmemory-samples", "notify-keyspace-events", "proto-max-bulk-len", "requirepass", "acl-pubsub-default", "acllog-max-len",

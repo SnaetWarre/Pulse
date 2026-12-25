@@ -7,11 +7,24 @@ struct Usage { words: [i64; 18] }
 @repr(C)
 struct Names { text: [u8; 390] }
 
+@repr(C) @derive(Copy)
+struct Status { code: i32 }
+
+@repr(C) @derive(Copy)
+struct Ends { read: i32, write: i32 }
+
 pub shareable extern service Sys {
     priv fn getpid() -> i32 = "getpid";
     priv fn getrusage(who: i32, mut out: Usage) -> i32 = "getrusage";
     priv fn uname(mut out: Names) -> i32 = "uname";
     priv fn readlink(path: std.ffi.CStr, mut to: [u8]) -> i64 = "readlink";
+    priv fn fork() -> i32 = "fork";
+    priv fn getppid() -> i32 = "getppid";
+    priv fn waitpid(pid: i32, mut status: Status, options: i32) -> i32 = "waitpid";
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    priv fn pipe(mut ends: Ends) -> i32 = "pipe";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn exit_now(code: i32) = "_exit";
 }
 
 /// CPU time in microseconds: in the kernel and outside it.
@@ -75,4 +88,82 @@ fn cpu_time(who: i32) -> CpuTime needs { Sys } {
 pub fn pause(us: u64) {
     let from = std.perf.now_ns()
     while std.perf.now_ns().saturating_sub(from) / 1000 < us {}
+}
+
+// ---------------------------------------------------------------------------
+// Child processes
+
+/// A child process, and the pipe that it tells through how far it is.
+@derive(Copy)
+pub struct Child { pub pid: i32, pub pipe: i32 }
+
+/// Which of the two processes goes on after `split`.
+@derive(Copy)
+pub enum Side {
+    Parent(Child)
+    /// With the end of the pipe to write to.
+    Child(i32)
+    Failed
+}
+
+/// Makes a copy of this process, which shares its memory until one of the two changes it. The child
+/// has none of the descriptors below `top` but the standard ones, so that a socket closes when the
+/// parent closes it, and it can't touch the ring.
+pub fn split(top: i32) -> Side needs { Sys, std.os.Libc } {
+    let ends = Ends { read: -1, write: -1 }
+    if Sys.pipe(mut ends) != 0 { return .Failed }
+    // Neither waits for the other.
+    for fd in [ends.read, ends.write] {
+        let _ = try { std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK)? } catch { std.os.Errno { .. } => 0 }
+    }
+    let pid = Sys.fork()
+    if pid == 0 {
+        for fd in 3..top { if fd != ends.write { let _ = Sys.close(fd) } }
+        return .Child(ends.write)
+    }
+    let _ = Sys.close(ends.write)
+    if pid < 0 {
+        let _ = Sys.close(ends.read)
+        return .Failed
+    }
+    .Parent(Child { pid, pipe: ends.read })
+}
+
+pub fn id() -> i32 needs { Sys } { Sys.getpid() }
+
+/// Whether the process with this id is still the parent. A child without one has nobody to work for.
+pub fn has_parent(pid: i32) -> bool needs { Sys } { Sys.getppid() == pid }
+
+/// Ends a child, without what a server does when it stops.
+pub fn leave(ok: bool) needs { Sys } { Sys.exit_now(if ok { 0 } else { 1 }) }
+
+/// What the child said last: how many keys it wrote, and how much memory it doesn't share.
+pub fn Child.news(c: Child) -> Option<(u64, u64)> needs { std.os.Libc } {
+    let last: Option<(u64, u64)> = .None
+    let b = [0u8; 1024]
+    loop {
+        let n = try { std.os.Libc.read(c.pipe, mut b[..])? } catch { std.os.Errno { .. } => 0i64 }
+        if n < 16 { return last }
+        let at = (n.to_u64() / 16 - 1) * 16
+        last = .Some((std.bytes.load_u64_le(b[..], at), std.bytes.load_u64_le(b[..], at + 8)))
+    }
+    last
+}
+
+/// Whether the child ended and did all it had to, or nothing while it runs. `let_go` comes next.
+pub fn Child.ended(c: Child) -> Option<bool> needs { Sys } {
+    let status = Status { code: 0 }
+    let got = Sys.waitpid(c.pid, mut status, 1)
+    if got == 0 { return .None }
+    .Some(got == c.pid && status.code == 0)
+}
+
+pub fn Child.let_go(c: Child) needs { Sys } { let _ = Sys.close(c.pipe) }
+
+/// Stops the child at once and waits until it is gone.
+pub fn Child.stop(c: Child) needs { Sys } {
+    let _ = Sys.kill(c.pid, 9)
+    let status = Status { code: 0 }
+    let _ = Sys.waitpid(c.pid, mut status, 0)
+    let _ = Sys.close(c.pipe)
 }

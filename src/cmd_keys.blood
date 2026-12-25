@@ -701,6 +701,7 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         ctx.dirty += 1
     }
     pulse.track.flushed(mut ctx, mut ses, mut out)
+    if all && !ctx.replay && ctx.save.has_rules() { pulse.save.request(mut ctx, ses, pulse.table.C_FLUSHALL, .Emptied, "", mut out) }
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
