@@ -1163,6 +1163,34 @@ pub fn Db.entry_key(db: Db, i: u64) -> [u8] from { db } {
 /// The value kind of entry `i`.
 pub fn Db.entry_kind(db: Db, i: u64) -> Kind { db.entries[i].kind }
 
+/// The place of entry `i`'s value in the pool of its type.
+pub fn Db.entry_id(db: Db, i: u64) -> u32 { db.entries[i].id }
+
+/// The value of entry `i`, which must be a string.
+pub fn Db.entry_text(db: Db, i: u64) -> [u8] from { db } { text(db, i) }
+
+/// When entry `i` expires, 0 for never.
+pub fn Db.entry_expiry(db: Db, i: u64) -> i64 { db.entries[i].expire_ms }
+
+/// How many seconds ago entry `i` was used, or how often under an LFU policy.
+pub fn Db.entry_access(db: Db, i: u64) -> u64 {
+    if db.lfu { lfu_count(db, i).to_u64() } else { db.clock.saturating_sub(db.entries[i].access).to_u64() * 1024 / 1000 }
+}
+
+/// Makes room for `n` keys in the active database, which must be empty.
+pub fn Db.reserve(mut db: Db, n: u64) {
+    if db.entries.len() > 0 || n < GROW_AT_ONCE { return }
+    let before = table_size(db)
+    let cap: u64 = 8
+    while n >= cap / 4 * 3 { cap *= 2 }
+    db.slots = Vec.filled(cap, 0)
+    db.next = Next {}
+    db.entries.reserve(n)
+    let after = table_size(db)
+    db.held = db.held + after - before
+    db.tables = db.tables + after - before
+}
+
 /// The metadata flags of entry `i`.
 pub fn Db.flags_of_entry(db: Db, i: u64) -> u8 { db.entries[i].flags }
 

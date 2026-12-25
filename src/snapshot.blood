@@ -1,0 +1,357 @@
+/// Whole RDB files: dump.rdb, and the start of an append-only file that was rewritten.
+namespace pulse.snapshot
+
+/// Why a file can't be loaded.
+pub struct Broken { pub why: str }
+
+/// What a file held.
+@derive(Copy)
+pub struct Loaded {
+    pub keys: u64 = 0
+    /// Keys left out because they had expired.
+    pub expired: u64 = 0
+    /// Where the RDB part ends.
+    pub end: u64 = 0
+}
+
+/// How to write a file.
+@derive(Copy)
+pub struct Style {
+    /// Compress strings (`rdbcompression`).
+    pub pack: bool = true
+    /// End with a checksum (`rdbchecksum`).
+    pub sum: bool = true
+    /// Changes will follow after it.
+    pub log: bool = false
+    /// Where to tell how far it is, or -1.
+    pub pipe: i32 = -1
+}
+
+const EOF: u8 = 255
+const SELECT: u8 = 254
+const EXPIRE_S: u8 = 253
+const EXPIRE_MS: u8 = 252
+const SIZES: u8 = 251
+const AUX: u8 = 250
+const FREQ: u8 = 249
+const IDLE: u8 = 248
+const SLOT: u8 = 244
+
+const CHUNK: u64 = 1_048_576
+/// How much may wait for the disk. More at once would hold up others who sync a file.
+const SYNC_EVERY: u64 = 8_388_608
+const TELL_NS: u64 = 500_000_000
+
+pub fn Style.of(ctx: pulse.ctx.Ctx, log: bool, pipe: i32) -> Style {
+    Style { pack: ctx.config_get(b"rdbcompression") != .Some("no"), sum: ctx.config_get(b"rdbchecksum") != .Some("no"), log, pipe }
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// What was written so far and what still has to be.
+struct Sink {
+    out: Vec<u8> = []
+    at: u64 = 0
+    synced: u64 = 0
+    crc: u64 = 0
+    told: u64 = 0
+}
+
+fn Sink.flush(mut s: Sink, fd: std.os.Fd, style: Style) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if style.sum { s.crc = pulse.crc.crc64_more(s.crc, s.out) }
+    s.at += std.sys.Fs.write_at(fd, s.at, s.out.view_of())?
+    s.out.clear()
+    // One huge value doesn't keep its memory.
+    if s.out.cap() > CHUNK * 16 { s.out = Vec.with_capacity(CHUNK * 2) }
+    if s.at - s.synced >= SYNC_EVERY {
+        std.sys.Fs.sync(fd, .Ordered)?
+        s.synced = s.at
+    }
+}
+
+fn aux(mut out: Vec<u8>, name: [u8], value: [u8]) {
+    out.push_byte(AUX)
+    pulse.rdb.write_string(mut out, name, false)
+    pulse.rdb.write_string(mut out, value, false)
+}
+
+fn aux_number(mut out: Vec<u8>, name: [u8], value: u64) {
+    let text = std.bytes.Bytes.new()
+    text.push_u64(value)
+    aux(mut out, name, text.view_of())
+}
+
+/// Tells the parent how many keys a child wrote, and how much memory it doesn't share with it.
+fn tell(pipe: i32, keys: u64) needs { std.sys.Fs, std.os.Libc } {
+    let b: Vec<u8> = []
+    pulse.rdb.push_u64_le(mut b, keys)
+    pulse.rdb.push_u64_le(mut b, own_memory())
+    let _ = try { std.os.Libc.write(pipe, b.view_of())? } catch { std.os.Errno { .. } => 0i64 }
+}
+
+/// How many bytes only this process has.
+fn own_memory() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("/proc/self/smaps_rollup") ?? return 0
+    let from = std.bytes.find(text.view_of(), 0, text.len(), b"Private_Dirty:")
+    if from == text.len() { return 0 }
+    let kb: u64 = 0
+    for c in text[from + 14..text.len()] {
+        if c >= '0' && c <= '9' { kb = kb * 10 + (c - '0').to_u64() } else if c != ' ' { break }
+    }
+    kb * 1024
+}
+
+/// Writes every key to `fd`, from its start. Returns how many bytes that took. It changes nothing in `ctx`.
+pub fn write(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, style: Style) -> u64 needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let home = ctx.db.active
+    defer { let _ = ctx.db.use_db(home) }
+    let s = Sink { out: Vec.with_capacity(CHUNK * 2), told: std.perf.now_ns() }
+    s.out.push_bytes(b"REDIS0017")
+    aux(mut s.out, b"redis-ver", b"8.12.2")
+    aux(mut s.out, b"redis-bits", b"64")
+    aux_number(mut s.out, b"ctime", (ctx.now_ms / 1000).to_u64())
+    aux_number(mut s.out, b"used-mem", ctx.db.used())
+    aux(mut s.out, b"aof-base", if style.log { b"1" } else { b"0" })
+    // Redis keeps these when they matter to the policy.
+    let access: u8 = match ctx.db.policy {
+        .Evict { order, .. } => if order == .Lru { IDLE } else if order == .Lfu { FREQ } else { 0 },
+        .None => 0,
+    }
+    let keys: u64 = 0
+    for d in 0..ctx.db.databases {
+        let n = ctx.db.db_len(d)
+        if n == 0 { continue }
+        let _ = ctx.db.use_db(d)
+        s.out.push_byte(SELECT)
+        pulse.rdb.push_len(mut s.out, d)
+        s.out.push_byte(SIZES)
+        pulse.rdb.push_len(mut s.out, n)
+        pulse.rdb.push_len(mut s.out, ctx.db.db_volatile(d))
+        for i in 0..n {
+            let at = ctx.db.entry_expiry(i)
+            if at != 0 {
+                s.out.push_byte(EXPIRE_MS)
+                pulse.rdb.push_u64_le(mut s.out, at.to_u64())
+            }
+            if access != 0 {
+                s.out.push_byte(access)
+                if access == FREQ { s.out.push_byte(ctx.db.entry_access(i).to_u8()) } else { pulse.rdb.push_len(mut s.out, ctx.db.entry_access(i)) }
+            }
+            s.out.push_byte(pulse.cmd_dump.type_of(ctx.db, i))
+            pulse.rdb.write_string(mut s.out, ctx.db.entry_key(i), style.pack)
+            // Without its value the key would make the file unreadable.
+            if !pulse.cmd_dump.write_value(ctx.db, i, mut s.out, style.pack) { fail std.sys.io(std.sys.IoKind.Invalid, "a value that can't be written") }
+            keys += 1
+            if s.out.len() < CHUNK { continue }
+            s.flush(fd, style)?
+            if style.pipe >= 0 && std.perf.now_ns() - s.told > TELL_NS {
+                tell(style.pipe, keys)
+                s.told = std.perf.now_ns()
+            }
+        }
+    }
+    s.out.push_byte(EOF)
+    s.flush(fd, style)?
+    pulse.rdb.push_u64_le(mut s.out, if style.sum { s.crc } else { 0 })
+    let end = s.at + std.sys.Fs.write_at(fd, s.at, s.out.view_of())?
+    if style.pipe >= 0 { tell(style.pipe, keys) }
+    end
+}
+
+/// The directory that holds `path`.
+pub fn dir_of(path: str) -> std.path.OsPath {
+    std.path.OsPath.from_bytes(std.path.OsPath.from_str(path).parent() ?? b"")
+}
+
+/// Makes the names of files in the directory of `path` last. Without the right to read the directory
+/// that can't be done, and isn't worth failing for.
+pub fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.sync_dir_os(dir_of(path))? } catch { e => if e.kind is .Denied {} else { fail e.with_path(path) } }
+}
+
+/// Writes every key to the file `temp` and makes that last.
+pub fn write_file(mut ctx: pulse.ctx.Ctx, temp: str, style: Style) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(temp, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    try {
+        let _ = write(mut ctx, fd, style)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch {
+        e => fail e.with_path(temp)
+    }
+}
+
+/// Writes every key to `path`. Whatever happens, `path` holds either all of the old file or all of the new one.
+pub fn save(mut ctx: pulse.ctx.Ctx, path: str, temp: str, style: Style) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    write_file(mut ctx, temp, style)?
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    try { std.sys.Fs.rename(temp, path)? } catch { e => fail e.with_path(path) }
+    sync_dir(path)?
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+/// Checks a checksum bit by bit, so that the file has to be read only once.
+@derive(Copy)
+struct Sum { crc: u64 = 0, at: u64 = 0 }
+
+fn Sum.reach(mut s: Sum, data: [u8], to: u64) {
+    s.crc = pulse.crc.crc64_more(s.crc, data[s.at..to])
+    s.at = to
+}
+
+/// Reads a string. Gives its place in the file, or copies it to `made` when it isn't there as it is.
+@inline(always)
+fn place(mut r: pulse.rdb.Rd, mut made: Vec<u8>) -> Option<(u64, u64)> fails { pulse.rdb.Bad } {
+    if r.i < r.d.len() && r.d[r.i] >> 6 == 3 {
+        made = pulse.rdb.rd_string(mut r)?
+        return .None
+    }
+    let n = pulse.rdb.rd_len(mut r)?
+    let from = r.i
+    let _ = r.take(n)?
+    .Some((from, from + n))
+}
+
+fn type_name(kind: u8) -> str {
+    match kind {
+        6u8 | 7u8 => "a value of a module, such as a vector set",
+        28u8 => "an array",
+        29u8 | 30u8 | 31u8 | 32u8 | 33u8 => "a hash with a template",
+        _ => "a value of type $kind",
+    }
+}
+
+fn can_read(kind: u8) -> bool {
+    match kind { 6u8 | 7u8 | 8u8 | 15u8 | 22u8 | 23u8 => false, _ => kind <= 27 || kind == 34 || kind == 35 }
+}
+
+/// Text from a file, to show in a message.
+fn shown(text: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    pulse.cmd_debug.push_quoted(mut b, text[0..pulse.cmd.least(text.len(), 100)])
+    b.to_str() ?? ""
+}
+
+/// Adds the keys of the RDB file in `data` to `ctx`. Those that expired by `now` are left out, none when
+/// it is 0. A key that exists already is an error, or with `merge` is replaced.
+pub fn load(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64, merge: bool) -> Loaded fails { Broken } {
+    let home = ctx.db.active
+    defer { let _ = ctx.db.use_db(home) }
+    if data.len() < 9 || !data[0..5].eq(b"REDIS") { fail Broken { why: "it is not an RDB file" } }
+    let version: u64 = 0
+    for c in data[5..9] {
+        if c < '0' || c > '9' { fail Broken { why: "it is not an RDB file" } }
+        version = version * 10 + (c - '0').to_u64()
+    }
+    if version == 0 || version > pulse.rdb.RDB_VERSION.to_u64() { fail Broken { why: "it has version $version of the format, and Pulse knows up to ${pulse.rdb.RDB_VERSION}" } }
+    let r = pulse.rdb.Rd { d: data, i: 9 }
+    let sum = Sum {}
+    let done = Loaded {}
+    let _ = ctx.db.use_db(0)
+    try { load_keys(mut ctx, data, mut r, now, merge, mut sum, mut done)? } catch {
+        pulse.rdb.Bad { .. } => fail Broken { why: "it is damaged or cut short near byte ${r.i} of ${data.len()}, after ${done.keys} keys" },
+        _ => ?,
+    }
+    sum.reach(data, r.i)
+    // Redis writes 0 when it is told to write no checksum. Files before version 5 have none.
+    if version >= 5 {
+        let want = try { std.bytes.load_u64_le(r.take(8)?, 0) } catch { pulse.rdb.Bad { .. } => fail Broken { why: "its last bytes are missing" } }
+        if want != 0 && want != sum.crc { fail Broken { why: "its checksum is wrong, so it is damaged" } }
+    }
+    done.end = r.i
+    done
+}
+
+fn load_keys(mut ctx: pulse.ctx.Ctx, data: [u8], mut r: pulse.rdb.Rd, now: i64, merge: bool, mut sum: Sum, mut done: Loaded) fails { pulse.rdb.Bad, Broken } {
+    let (key_made, value_made): (Vec<u8>, Vec<u8>) = ([], [])
+    let expire: i64 = 0
+    let idle: Option<i64> = .None
+    let freq: Option<i64> = .None
+    loop {
+        if r.i - sum.at > CHUNK { sum.reach(r.d, r.i) }
+        let op = r.u8()?
+        match op {
+            EOF => return,
+            SELECT => {
+                let n = pulse.rdb.rd_len(mut r)?
+                if !ctx.db.use_db(n) { fail Broken { why: "it uses database $n, and there are ${ctx.db.databases}. Start with a higher '--databases'" } }
+                continue
+            },
+            SIZES => {
+                let n = pulse.rdb.rd_len(mut r)?
+                let _ = pulse.rdb.rd_len(mut r)?
+                // A key takes at least 4 bytes, so a wrong number can't ask for much.
+                if n <= (r.d.len() - r.i) / 4 { ctx.db.reserve(n) }
+                continue
+            },
+            AUX => {
+                r.start()
+                let _ = place(mut r, mut key_made)?
+                let _ = place(mut r, mut value_made)?
+                continue
+            },
+            EXPIRE_MS => { expire = std.bytes.load_u64_le(r.take(8)?, 0).to_i64(); continue },
+            EXPIRE_S => {
+                let b = r.take(4)?
+                expire = (b[0].to_i64() | b[1].to_i64() << 8 | b[2].to_i64() << 16 | b[3].to_i64() << 24) * 1000
+                continue
+            },
+            IDLE => { idle = .Some((pulse.rdb.rd_len(mut r)? & 0xff_ffff).to_i64()); continue },
+            FREQ => { freq = .Some(r.u8()?.to_i64()); continue },
+            // How many keys a slot of a cluster has.
+            SLOT => { for _ in 0..3 { let _ = pulse.rdb.rd_len(mut r)? }; continue },
+            245u8 | 246u8 => fail Broken { why: "it holds functions (FUNCTION LOAD), which Pulse doesn't have yet. Run FUNCTION FLUSH on Redis and save again to leave them out" },
+            247u8 => fail Broken { why: "it holds data of a module, which Pulse can't keep" },
+            242u8 => fail Broken { why: "it holds hash templates, which Pulse can't read yet. Set hash-min-template-entries to 0 on Redis and save again" },
+            _ => {},
+        }
+        if op > 127 { fail Broken { why: "it has a part of unknown kind $op at byte ${r.i - 1}" } }
+        r.start()
+        let key = if place(mut r, mut key_made)? is .Some((from, to)) { data[from..to] } else { key_made.view_of() }
+        if key.len() > 0x7fff_ffff { fail pulse.rdb.Bad {} }
+        if !can_read(op) { fail Broken { why: "its key ${shown(key)} in database ${ctx.db.active} is ${type_name(op)}, which Pulse can't keep yet. Remove it on Redis and save again" } }
+        if expire < 0 { fail pulse.rdb.Bad {} }
+        let gone = expire != 0 && now != 0 && expire <= now
+        let before = ctx.db.len()
+        if op == 0 {
+            let value = if place(mut r, mut value_made)? is .Some((from, to)) { data[from..to] } else { value_made.view_of() }
+            if !gone { ctx.db.set(key, value, expire) }
+        } else {
+            let v = pulse.cmd_dump.read(ctx, op, mut r)?
+            if pulse.cmd_dump.is_empty(v) { gone = true; expire = 0 }
+            if !gone {
+                pulse.cmd_dump.put(mut ctx, key, move v)
+                if expire != 0 { let _ = ctx.db.set_expiry(key, expire, 0) }
+            }
+        }
+        if gone {
+            if expire != 0 { done.expired += 1 }
+        } else {
+            if ctx.db.len() == before && !merge { fail Broken { why: "it has the key ${shown(key)} twice in database ${ctx.db.active}, or it was there before" } }
+            if idle is .Some(_) || freq is .Some(_) { ctx.db.set_access(key, idle, freq, 0) }
+            done.keys += 1
+        }
+        expire = 0
+        idle = .None
+        freq = .None
+    }
+}
+
+/// Adds the keys of the file `path` to `ctx`, as `load` does. Nothing when there is no such file.
+pub fn load_file(mut ctx: pulse.ctx.Ctx, path: str, now: i64, merge: bool) -> Option<Loaded> needs { std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { e => { if e.kind is .NotFound { return .None }; fail e.with_path(path) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    .Some(load_from(mut ctx, fd, path, now, merge)?)
+}
+
+/// Adds the keys of the RDB file that is open as `fd`, or of the RDB part that it starts with.
+pub fn load_from(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, path: str, now: i64, merge: bool) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let map = try { std.sys.Fs.mmap_ro_fd(fd)? } catch { e => fail e.with_path(path) }
+    defer std.ReadMap.close(move map) ?? ()
+    std.ReadMap.advise(map, .Sequential) ?? ()
+    try { load(mut ctx, map.view_of(), now, merge)? } catch { Broken { why } => fail Broken { why: "can't load '$path': $why" } }
+}

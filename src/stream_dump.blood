@@ -20,7 +20,7 @@ priv fn put_id_lens(mut out: Vec<u8>, id: Id) {
 /// Writes a block as Redis packs it: the first entry's ID and names, and each entry as a distance
 /// from that ID, with names only where they differ.
 @overflow(wrap)
-priv fn write_block(mut out: Vec<u8>, b: Block) {
+priv fn write_block(mut out: Vec<u8>, b: Block, pack: bool) {
     let lp = pulse.rdb.lp_new()
     let n = b.ids.len()
     pulse.rdb.lp_push_int(mut lp, b.alive.to_i64())
@@ -56,11 +56,11 @@ priv fn write_block(mut out: Vec<u8>, b: Block) {
     }
     pulse.rdb.push_len(mut out, 16)
     put_id(mut out, b.base)
-    pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp))
+    pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp), pack)
 }
 
-priv fn write_group(mut out: Vec<u8>, g: Group) {
-    pulse.rdb.write_string(mut out, g.name)
+priv fn write_group(mut out: Vec<u8>, g: Group, pack: bool) {
+    pulse.rdb.write_string(mut out, g.name, pack)
     put_id_lens(mut out, g.last_delivered)
     pulse.rdb.push_len(mut out, if g.entries_read < 0 { std.u64.MAX } else { g.entries_read.to_u64() })
     pulse.rdb.push_len(mut out, g.pel.len())
@@ -77,7 +77,7 @@ priv fn write_group(mut out: Vec<u8>, g: Group) {
     pulse.rdb.push_len(mut out, order.len())
     for i in order {
         let c = g.consumers[i]
-        pulse.rdb.write_string(mut out, c.name)
+        pulse.rdb.write_string(mut out, c.name, pack)
         pulse.rdb.push_u64_le(mut out, c.seen.to_u64())
         pulse.rdb.push_u64_le(mut out, if c.active == 0 { std.u64.MAX } else { c.active.to_u64() })
         pulse.rdb.push_len(mut out, c.pending.len())
@@ -90,9 +90,9 @@ priv fn write_group(mut out: Vec<u8>, g: Group) {
 }
 
 /// Writes the whole stream, with groups, consumers and producers in the order of their names.
-pub fn Stream.write(s: Stream, mut out: Vec<u8>) {
+pub fn Stream.write(s: Stream, mut out: Vec<u8>, pack: bool) {
     pulse.rdb.push_len(mut out, s.blocks.len() - s.block_head)
-    for i in s.block_head..s.blocks.len() { write_block(mut out, s.blocks[i]) }
+    for i in s.block_head..s.blocks.len() { write_block(mut out, s.blocks[i], pack) }
     pulse.rdb.push_len(mut out, s.count)
     put_id_lens(mut out, s.last)
     put_id_lens(mut out, s.first_id() ?? Id.min())
@@ -102,7 +102,7 @@ pub fn Stream.write(s: Stream, mut out: Vec<u8>) {
     for i in 0..s.groups.len() { if s.groups[i].alive { order.push(i) } }
     order.sort_by(|a, b| s.groups[a].name.cmp(s.groups[b].name))
     pulse.rdb.push_len(mut out, order.len())
-    for i in order { write_group(mut out, s.groups[i]) }
+    for i in order { write_group(mut out, s.groups[i], pack) }
     pulse.rdb.push_len(mut out, s.idmp_duration)
     pulse.rdb.push_len(mut out, s.idmp_maxsize)
     order.clear()
@@ -111,12 +111,12 @@ pub fn Stream.write(s: Stream, mut out: Vec<u8>) {
     order.sort_by(|a, b| pids[a].cmp(pids[b]))
     pulse.rdb.push_len(mut out, order.len())
     for i in order {
-        pulse.rdb.write_string(mut out, pids[i])
+        pulse.rdb.write_string(mut out, pids[i], pack)
         let records = producers[i].records
         pulse.rdb.push_len(mut out, records.len())
         for j in 0..records.len() {
             let r = records.get(j) ?? break
-            pulse.rdb.write_string(mut out, r.iid)
+            pulse.rdb.write_string(mut out, r.iid, pack)
             put_id_lens(mut out, r.stream_id)
         }
     }

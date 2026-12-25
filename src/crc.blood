@@ -109,10 +109,13 @@ priv fn build_crc64() -> [u64; 2048] {
 
 priv const CRC64_T: [u64; 2048] = build_crc64()
 
-/// CRC64/Jones with the byte table and eight-byte slicing.
+/// CRC64/Jones of all data.
+pub fn crc64(data: [u8]) -> u64 { crc64_more(0, data) }
+
+/// CRC64/Jones of data whose first part had the checksum `from`, with the byte table and eight-byte slicing.
 @overflow(wrap)
-pub fn crc64(data: [u8]) -> u64 {
-    let c: u64 = 0u64
+pub fn crc64_more(from: u64, data: [u8]) -> u64 {
+    let c = from
     let n = data.len()
     let i: u64 = 0u64
     while i + 8u64 <= n {
