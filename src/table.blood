@@ -3904,7 +3904,7 @@ pub const CONFIG_DEFAULTS: [ConfigDefault; 235] = [
     ConfigDefault { name: "replicaof", value: "" },
     ConfigDefault { name: "requirepass", value: "" },
     ConfigDefault { name: "sanitize-dump-payload", value: "no" },
-    ConfigDefault { name: "save", value: "" },
+    ConfigDefault { name: "save", value: "3600 1 300 100 60 10000" },
     ConfigDefault { name: "server-cpulist", value: "" },
     ConfigDefault { name: "server_cpulist", value: "" },
     ConfigDefault { name: "set-max-intset-entries", value: "512" },

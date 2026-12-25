@@ -24,6 +24,7 @@ pub shareable extern service Sys {
     priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
     priv fn pipe(mut ends: Ends) -> i32 = "pipe";
     priv fn close(fd: i32) -> i32 = "close";
+    priv fn munmap(at: u64, len: u64) -> i32 = "munmap";
     priv fn exit_now(code: i32) = "_exit";
 }
 
@@ -109,7 +110,7 @@ pub enum Side {
 /// Makes a copy of this process, which shares its memory until one of the two changes it. The child
 /// has none of the descriptors below `top` but the standard ones, so that a socket closes when the
 /// parent closes it, and it can't touch the ring.
-pub fn split(top: i32) -> Side needs { Sys, std.os.Libc } {
+pub fn split(top: i32) -> Side needs { Sys, std.os.Libc, std.sys.Fs } {
     let ends = Ends { read: -1, write: -1 }
     if Sys.pipe(mut ends) != 0 { return .Failed }
     // Neither waits for the other.
@@ -119,6 +120,7 @@ pub fn split(top: i32) -> Side needs { Sys, std.os.Libc } {
     let pid = Sys.fork()
     if pid == 0 {
         for fd in 3..top { if fd != ends.write { let _ = Sys.close(fd) } }
+        drop_ring()
         return .Child(ends.write)
     }
     let _ = Sys.close(ends.write)
@@ -127,6 +129,26 @@ pub fn split(top: i32) -> Side needs { Sys, std.os.Libc } {
         return .Failed
     }
     .Parent(Child { pid, pipe: ends.read })
+}
+
+/// Lets go of the memory that io_uring shares. It keeps the ring alive, and that keeps the port in use
+/// after the parent is gone.
+fn drop_ring() needs { Sys, std.sys.Fs } {
+    let maps = std.sys.Fs.read("/proc/self/maps") ?? return
+    let from: u64 = 0
+    while from < maps.len() {
+        let end = std.bytes.find_byte(maps, from, maps.len(), '\n')
+        let line = maps[from..end]
+        from = end + 1
+        if std.bytes.find(line, 0, line.len(), b"[io_uring]") == line.len() { continue }
+        let bounds: [u64; 2] = [0, 0]
+        let at: u64 = 0
+        for c in line {
+            if c == '-' { at = 1 } else if c == ' ' { break }
+            else { bounds[at] = bounds[at] * 16 + (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64() }
+        }
+        let _ = Sys.munmap(bounds[0], bounds[1] - bounds[0])
+    }
 }
 
 pub fn id() -> i32 needs { Sys } { Sys.getpid() }

@@ -1,0 +1,189 @@
+/// Tests for `src/snapshot.blood` and for the part of `src/aof.blood` that rewrites the log.
+namespace pulse.snapshot
+
+fn context() -> pulse.ctx.Ctx { pulse.ctx.Ctx.new(pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])), 1_000_000) }
+
+/// Runs a command written with spaces between its words, and returns the reply.
+fn say(mut ctx: pulse.ctx.Ctx, line: str) -> str {
+    let req = std.bytes.Bytes.new()
+    let words = line.split(" ")
+    pulse.resp.array(mut req, words.len())
+    for w in words { pulse.resp.bulk(mut req, w) }
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let out = std.bytes.Bytes.new()
+    let p = pulse.resp.Parser.new()
+    if p.next(req.view_of()) is .Ready { let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req.view_of(), ctx.now_ms, mut out) }
+    let _ = ctx.db.use_db(ses.db)
+    out.to_str() ?? "?"
+}
+
+fn why(data: [u8], now: i64 = 1_000_000) -> str {
+    let ctx = context()
+    try { let _ = load(mut ctx, data, now, false)?; "" } catch { Broken { why } => why }
+}
+
+/// Everything after the magic, with a correct checksum behind it.
+fn file(body: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"REDIS0017")
+    b.push_bytes(body)
+    let sum = pulse.crc.crc64(b)
+    pulse.rdb.push_u64_le(mut b, sum)
+    b
+}
+
+const LINES: [str; 12] = [
+    "SET s 12345", "SET text hello-hello-hello-hello-hello-hello-hello", "RPUSH l a b 3", "SADD ints 1 2 70000", "SADD names x y",
+    "ZADD z 1.5 a -inf b", "HSET h f v g w", "HSET t f v g w", "HPEXPIREAT t 5000000 FIELDS 1 f", "XADD x 1-1 a b",
+    "XGROUP CREATE x g 0", "PEXPIREAT s 9000000",
+]
+const ASKS: [str; 12] = [
+    "GET s", "GET text", "LRANGE l 0 -1", "SMEMBERS ints", "SMEMBERS names", "ZRANGE z 0 -1 WITHSCORES", "HGETALL h", "HPEXPIRETIME t FIELDS 2 f g",
+    "XRANGE x - +", "XINFO GROUPS x", "PEXPIRETIME s", "DBSIZE",
+]
+
+test "a snapshot holds every type in every database, with and without compression and checksum" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, pulse.process.Sys } {
+        let td = std.r#test.TempDir.with_prefix("rdb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "dump.rdb")?
+        let temp = std.r#test.TempDir.join(td, "temp.rdb")?
+        for style in [Style {}, Style { pack: false }, Style { sum: false }, Style { log: true }] {
+            let ctx = context()
+            for line in LINES { assert !say(mut ctx, line).starts_with("-") }
+            assert ctx.db.use_db(9)
+            let _ = say(mut ctx, "SET other 1")
+            save(mut ctx, path, temp, style)?
+            assert ctx.db.active == 9
+            assert !std.sys.Fs.exists(temp)?
+            let back = context()
+            let got = load_file(mut back, path, 1_000_000, false)?
+            assert got is .Some(l) && l.keys == 10 && l.expired == 0 && l.end == std.sys.Fs.stat(path)?.len
+            assert ctx.db.use_db(0)
+            for ask in ASKS { assert say(mut back, ask) == say(mut ctx, ask) }
+            assert back.db.use_db(9)
+            assert say(mut back, "GET other") == "$1\r\n1\r\n"
+        }
+        let none = context()
+        assert load_file(mut none, "$path.gone", 1, false)? is .None
+    }
+}
+
+test "loading leaves out expired keys, except for a log" {
+    let data = file(b"\xfe\x00\xfb\x02\x01\xfc\x10\x27\x00\x00\x00\x00\x00\x00\x00\x01a\x01b\x00\x01c\x01d\xff")
+    let ctx = context()
+    let l = load(mut ctx, data, 10_000, false)?
+    assert l.keys == 1 && l.expired == 1 && l.end == data.len()
+    let log = context()
+    log.now_ms = 0
+    assert load(mut log, data, 0, false)?.keys == 2
+    // Its seconds, access times and slot sizes are read too, and what comes after the end isn't.
+    let more = file(b"\xfa\x03abc\x01x\xf4\x01\x01\x00\xfd\x10\x27\x00\x00\xf8\x05\x00\x01a\x01b\xf9\x07\x00\x01c\x01d\xff")
+    let size = more.len()
+    more.push_bytes(b"*1\r\n")
+    let last = context()
+    let r = load(mut last, more, 1, false)?
+    assert r.keys == 2 && r.end == size
+}
+
+test "a file that can't be loaded says why" {
+    assert why(b"") == "it is not an RDB file"
+    assert why(b"REDIS00x7") == "it is not an RDB file"
+    assert why(b"REDIS0099\xff").starts_with("it has version 99")
+    assert why(file(b"\xfe\x14\xff")).starts_with("it uses database 20, and there are 16")
+    assert why(file(b"\xf5\x01a\xff")).starts_with("it holds functions")
+    assert why(file(b"\x07\x01a\xff")).starts_with("its key \"a\" in database 0 is a value of a module")
+    assert why(file(b"\x1c\x01a\xff")).starts_with("its key \"a\" in database 0 is an array")
+    assert why(file(b"\xc8\xff")).starts_with("it has a part of unknown kind 200")
+    assert why(file(b"\x00\x01a\x01b\x00\x01a\x01c\xff")).starts_with("it has the key \"a\" twice")
+    let good = file(b"\x00\x01a\x01b\xff")
+    assert why(good) == ""
+    for end in 0..good.len() { assert why(good.view_of()[0..end]).len > 0 }
+    good[11] = 'z'
+    assert why(good) == "its checksum is wrong, so it is damaged"
+    for i in good.len() - 8..good.len() { good[i] = 0 }
+    assert why(good) == ""
+}
+
+test "random damage to a snapshot never traps" {
+    let ctx = context()
+    for line in LINES { let _ = say(mut ctx, line) }
+    let whole: Vec<u8> = []
+    whole.push_bytes(b"REDIS0017")
+    for i in 0..ctx.db.len() {
+        whole.push(pulse.cmd_dump.type_of(ctx.db, i))
+        pulse.rdb.write_string(mut whole, ctx.db.entry_key(i), true)
+        assert pulse.cmd_dump.write_value(ctx.db, i, mut whole, true)
+    }
+    whole.push(255)
+    for _ in 0..8 { whole.push(0) }
+    assert why(whole) == ""
+    let state: u64 = 7
+    for _ in 0..3000 {
+        let bad = whole.clone()
+        for _ in 0..pulse.ctx.mix(mut state) % 4 + 1 { bad[pulse.ctx.mix(mut state) % (bad.len() - 9) + 9] = (pulse.ctx.mix(mut state) & 255).to_u8() }
+        let _ = why(bad)
+    }
+}
+
+test "crc64 goes on where it stopped" {
+    let data = b"some bytes that are longer than sixteen"
+    for i in 0..data.len() { assert pulse.crc.crc64_more(pulse.crc.crc64(data[0..i]), data[i..data.len()]) == pulse.crc.crc64(data[..]) }
+}
+
+test "a rewritten log has the same keys and the changes since" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, pulse.process.Sys } {
+        let td = std.r#test.TempDir.with_prefix("rewrite")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "a.aof")?
+        let ctx = context()
+        {
+            let (a, _) = pulse.aof.Aof.open(path, mut ctx.db)?
+            defer pulse.aof.Aof.close(move a)
+            ctx.db.journaling = true
+            for line in LINES { let _ = say(mut ctx, line) }
+            a.append(mut ctx.db)?
+            // What a child does, and changes that come while it works.
+            let mark = a.end
+            write_file(mut ctx, pulse.aof.temp_of(a.path), Style { log: true })?
+            ctx.db.journal_db = std.u64.MAX
+            let _ = say(mut ctx, "SET late 1")
+            let _ = say(mut ctx, "DEL text")
+            let big = say(mut ctx, "SET big ${"x".repeat(3_000_000)}")
+            assert big == "+OK\r\n"
+            a.append(mut ctx.db)?
+            let steps: u64 = 1
+            let next = a.catch_up(mark, 0)?
+            while next is .Some((from, to)) { next = a.catch_up(from, to)?; steps += 1 }
+            assert steps == 1
+            assert !std.sys.Fs.exists(pulse.aof.temp_of(a.path))?
+            let _ = say(mut ctx, "SET after 1")
+            a.append(mut ctx.db)?
+            assert std.sys.Fs.stat(path)?.len == a.end
+        }
+        let back = context()
+        let (a, lost) = pulse.aof.Aof.open(path, mut back.db)?
+        defer pulse.aof.Aof.close(move a)
+        assert lost == 0
+        for ask in ASKS { assert say(mut back, ask) == say(mut ctx, ask) }
+        for ask in ["GET late", "GET after", "STRLEN big", "EXISTS text"] { assert say(mut back, ask) == say(mut ctx, ask) }
+        // A log that begins with a damaged snapshot isn't loaded.
+        a.rewrite(mut back)?
+        assert a.end == std.sys.Fs.stat(path)?.len
+        let bytes = std.sys.Fs.read(path)?
+        bytes[bytes.len() / 2] ^= 1
+        let broken = std.r#test.TempDir.join(td, "b.aof")?
+        std.sys.Fs.write(broken, bytes)?
+        let other = context()
+        let refused = try {
+            let (b, _) = pulse.aof.Aof.open(broken, mut other.db)?
+            pulse.aof.Aof.close(move b)
+            false
+        } catch {
+            Broken { .. } => true,
+            _ => false,
+        }
+        assert refused
+    }
+}

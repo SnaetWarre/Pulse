@@ -351,12 +351,17 @@ priv fn load(cfg: pulse.config.Start, mut ctx: pulse.ctx.Ctx) -> Option<pulse.ao
     let (a, lost) = pulse.aof.Aof.open(ctx.aof_path, mut ctx.db, cfg.values)?
     errdefer pulse.aof.Aof.close(move a)
     if lost > 0 { std.sys.Stdio.eprintln("pulse: AOF had a cut-short tail of $lost bytes") }
-    if a.end == 0 && pulse.snapshot.load_file(mut ctx, path, now, false)? is .Some(l) {
+    if a.end == 0 {
         // Without this the next save would replace the snapshot with nothing.
-        tell_loaded(mut ctx, path, l, from)
-        std.sys.Stdio.eprintln("pulse: the append-only file is empty, so these keys go into it")
-        a.rewrite(mut ctx)?
+        if pulse.snapshot.load_file(mut ctx, path, now, false)? is .Some(l) {
+            tell_loaded(mut ctx, path, l, from)
+            std.sys.Stdio.eprintln("pulse: the append-only file is empty, so these keys go into it")
+            a.rewrite(mut ctx)?
+        }
     }
+    ctx.aof_path = a.path.clone()
+    ctx.save.log_whole = a.mode is .Some(_)
+    ctx.save.log_mode = a.mode ?? 0o644
     ctx.save.log_size = a.end
     ctx.save.log_base = a.end
     ctx.db.journaling = true

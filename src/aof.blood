@@ -18,6 +18,8 @@ pub linear struct Aof {
     end: u64 = 0
     /// How much came since the last step of `catch_up`.
     fresh: u64 = 0
+    /// Its permissions, or nothing when it isn't an ordinary file, which can't be replaced.
+    mode: Option<u32> = .None
 }
 
 const CHUNK: u64 = 1_048_576
@@ -146,7 +148,10 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db, settings: Vec<(str, str)> = []) 
     } catch {
         e => fail named(e, path)
     }
-    (Aof { fd: move fd, dirty: false, path: path.clone(), end }, dropped)
+    let about = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail named(e, path) }
+    let mode: Option<u32> = if about.kind is .File { .Some(about.mode.to_u32() & 0o777) } else { .None }
+    // A rewrite puts a new file in the place of this one, not of a link to it.
+    (Aof { fd: move fd, dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, mode }, dropped)
 }
 
 /// Writes `db.journal` to the end of the file and clears it. Call it before sending the replies the
@@ -230,12 +235,12 @@ priv fn Aof.copy_part(mut a: Aof, fd: std.os.Fd, from: u64, to: u64) -> (u64, u6
 /// Puts all keys into the log, in the place of what it has.
 pub fn Aof.rewrite(mut a: Aof, mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
     let style = pulse.snapshot.Style.of(ctx, true)
-    pulse.snapshot.write_file(mut ctx, temp_of(a.path), style)?
+    pulse.snapshot.write_file(mut ctx, temp_of(a.path), style, a.mode ?? 0o644)?
     let _ = a.catch_up(a.end, 0)?
     ctx.db.journal_db = std.u64.MAX
 }
 
 pub fn Aof.close(move a: Aof) needs { std.sys.Fs } {
-    let Aof { fd, dirty: _, path: _, end: _, fresh: _ } = move a
+    let Aof { fd, dirty: _, path: _, end: _, fresh: _, mode: _ } = move a
     std.sys.Fs.close_quiet(move fd)
 }

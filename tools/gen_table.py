@@ -95,7 +95,7 @@ def main():
     docs = json.load(open(os.path.join(redis8, "command-docs.json")))
     config = json.load(open(os.path.join(redis8, "config.json")))
     # These come from the machine that made the dump. The server sets them when it starts.
-    config.update(dir="", port="6379")
+    config.update(dir="", save="3600 1 300 100 60 10000", port="6379")
 
     # Flatten depth-first: each top-level command followed by its subcommands.
     top = list(info)
