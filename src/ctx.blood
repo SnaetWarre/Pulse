@@ -376,6 +376,8 @@ pub struct Ctx {
     pub port: u16 = 6379
     /// The sockets that wait for clients.
     pub ears: Vec<pulse.ears.Ear> = []
+    /// The words of `bind` that they are for.
+    pub hosts: Vec<str> = []
     pub last_ear: u64 = 0
     /// Set when `ears` changed, for the loop of the server.
     pub ears_news: bool = false

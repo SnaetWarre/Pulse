@@ -1,6 +1,6 @@
 /// The sockets that wait for clients: one for each address of the setting `bind`, and one for `unixsocket`.
 /// `CONFIG SET` can change the first kind while the server runs. The loops of the server then find out
-/// from the marks on them which to begin with and which to close.
+/// from the marks on them which to begin with.
 namespace pulse.ears
 
 pub struct Ear {
@@ -16,20 +16,18 @@ pub struct Ear {
     pub on: bool = false
     /// Accepting went wrong, for example because too many files are open. The next sweep tries again.
     pub failed: bool = false
-    /// It has stopped, and only has to be closed.
-    pub gone: bool = false
 }
 
 /// What the module needs of the system.
 pub service Sockets {
     /// Listens on `ip` and `port`, and returns the socket with the port that it got.
     fn tcp(ip: std.sys.IpAddr, port: u16, backlog: i32) -> (i32, u16) fails { std.sys.IoError };
-    /// Lets go of the address of a socket at once. A wait that the kernel does for us can keep the socket.
+    /// Closes a socket. Its address is free at once, even if the kernel still waits on it for us.
     fn stop(fd: i32);
 }
 
 const IPPROTO_IPV6: i32 = 41
-const IPV6_V6ONLY: i32 = 26
+const IPV6_V6ONLY: i32 = if std.os.linux() { 26 } else { 27 }
 
 pub layer Host: Sockets needs { std.os.Libc } {
     fn tcp(ip: std.sys.IpAddr, port: u16, backlog: i32) -> (i32, u16) fails { std.sys.IoError } {
@@ -38,6 +36,7 @@ pub layer Host: Sockets needs { std.os.Libc } {
             let raw = std.os.Libc.socket(if ip is .V6(_) { std.os.AF_INET6 } else { std.os.AF_INET }, kind, 0)?
             let fd = std.os.from_raw(raw)
             errdefer std.os.close_quiet(move fd)
+            if !std.os.linux() { std.os.set_nonblocking(fd)? }
             std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
             // Otherwise `::` would take every IPv4 address too.
             if ip is .V6(_) { std.os.set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)? }
@@ -55,6 +54,7 @@ pub layer Host: Sockets needs { std.os.Libc } {
     }
     fn stop(fd: i32) {
         let _ = std.os.Libc.shutdown(fd, 2) ?? 0
+        std.os.close_quiet(std.os.from_raw(fd))
     }
 }
 
@@ -69,7 +69,7 @@ pub fn address(word: str) -> Option<std.sys.IpAddr> {
 
 /// Makes the TCP sockets those of `words`, or none with port 0. With `any`, port 0 is one that is free.
 /// If one can't be had, everything stays as it was. Gives the word that failed, and why.
-pub fn listen(mut ctx: pulse.ctx.Ctx, words: Vec<str>, port: u16, any: bool) -> Result<(), (str, str)> needs { Sockets } {
+pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool) -> Result<(), (str, str)> needs { Sockets, std.sys.Stdio } {
     let wanted: Vec<(str, std.sys.IpAddr)> = []
     if port > 0 || any {
         for w in words {
@@ -77,30 +77,31 @@ pub fn listen(mut ctx: pulse.ctx.Ctx, words: Vec<str>, port: u16, any: bool) -> 
             wanted.push((w.clone(), ip))
         }
     }
-    // The old ones go first, because a new one can cover their address.
-    let kept: Vec<bool> = Vec.filled(wanted.len(), false)
-    let stopped: Vec<u64> = []
-    for i in 0..ctx.ears.len() {
-        if ctx.ears[i].unix || ctx.ears[i].gone { continue }
-        let stays = false
+    // The old ones go first: a new one can cover their address, and there may be no room for more files.
+    let kept: Vec<u64> = Vec.filled(wanted.len(), 0)
+    let stopped: Vec<str> = []
+    let i: u64 = 0
+    while i < ctx.ears.len() {
+        let stays = ctx.ears[i].unix
         for j in 0..wanted.len() {
-            if !kept[j] && ctx.ears[i].place == place(wanted[j].1, port) {
-                kept[j] = true
+            if stays { break }
+            if kept[j] == 0 && ctx.ears[i].place == place(wanted[j].1, port) {
+                kept[j] = ctx.ears[i].id
                 stays = true
-                ctx.ears[i].word = wanted[j].0.clone()
-                break
             }
         }
-        if !stays { stop(mut ctx, i); stopped.push(i) }
+        if stays { i += 1; continue }
+        stopped.push(ctx.ears[i].word.clone())
+        stop(mut ctx, i)
     }
-    let made: Vec<u64> = []
+    let last = ctx.last_ear
     let actual = port
     let wrong: Option<(str, str)> = .None
     for j in 0..wanted.len() {
-        if kept[j] { continue }
+        if kept[j] != 0 { continue }
         let (word, ip) = wanted[j]
         let failed: Option<std.sys.IoError> = try {
-            made.push(open(mut ctx, word, ip, mut actual)?)
+            let _ = open(mut ctx, word, ip, mut actual)?
             .None
         } catch {
             err => .Some(err)
@@ -110,13 +111,24 @@ pub fn listen(mut ctx: pulse.ctx.Ctx, words: Vec<str>, port: u16, any: bool) -> 
         wrong = .Some((word.clone(), "${err.kind}"))
         break
     }
-    ctx.ears_news = true
-    let .Some(why) = wrong else { ctx.port = actual; return .Ok(()) }
-    for i in made { stop(mut ctx, i) }
-    for i in stopped {
+    let .Some(why) = wrong else {
+        for j in 0..wanted.len() {
+            if kept[j] == 0 { continue }
+            if find(ctx, kept[j]) is .Some(e) { ctx.ears[e].word = wanted[j].0.clone() }
+        }
+        ctx.port = actual
+        ctx.hosts = words
+        return .Ok(())
+    }
+    i = 0
+    while i < ctx.ears.len() { if ctx.ears[i].id > last { stop(mut ctx, i) } else { i += 1 } }
+    for word in stopped {
+        let .Some(ip) = address(word) else { continue }
         let again = ctx.port
-        let word = ctx.ears[i].word.clone()
-        if address(word) is .Some(ip) { let _ = open(mut ctx, word, ip, mut again) ?? 0 }
+        try { let _ = open(mut ctx, word, ip, mut again)? } catch {
+            // Only if another process was quick to take it.
+            err => std.sys.Stdio.eprintln("pulse: can't listen on $word, port $again any more: ${err.kind}"),
+        }
     }
     .Err(why)
 }
@@ -125,7 +137,7 @@ fn place(ip: std.sys.IpAddr, port: u16) -> str { std.sys.SocketAddr.from_ip(ip, 
 
 fn stop(mut ctx: pulse.ctx.Ctx, i: u64) needs { Sockets } {
     Sockets.stop(ctx.ears[i].fd)
-    ctx.ears[i].gone = true
+    let _ = ctx.ears.try_remove(i)
 }
 
 fn open(mut ctx: pulse.ctx.Ctx, word: str, ip: std.sys.IpAddr, mut port: u16) -> u64 needs { Sockets } fails { std.sys.IoError } {
@@ -148,7 +160,7 @@ pub fn backlog(ctx: pulse.ctx.Ctx) -> i32 { (pulse.cmd.parse_int(std.bytes.of_st
 /// Whether an address that may be missing is.
 fn may_miss(kind: std.sys.IoKind) -> bool {
     match kind {
-        .Other { code } => code == 99 || code == 97 || code == 93 || code == 94 || code == 96,
+        .Other { code } => code == std.os.EADDRNOTAVAIL || code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT || code == 94 || code == 96,
         _ => false,
     }
 }
@@ -170,7 +182,6 @@ pub fn find(ctx: pulse.ctx.Ctx, id: u64) -> Option<u64> {
 pub fn places(ctx: pulse.ctx.Ctx) -> str {
     let b = std.bytes.Bytes.new()
     for e in ctx.ears {
-        if e.gone { continue }
         if b.len() > 0 { b.push_str(", ") }
         b.push_str(e.place)
     }

@@ -278,9 +278,12 @@ pub fn check(name: [u8], val: [u8]) -> Option<str> {
         if val.len() == 0 { return .Some("$of can't be empty") }
         if holds(val, '/') { return .Some("$of can't be $what") }
     }
+    if pulse.ctx.eq_ci(name, "bind") { return if pulse.ears.words(std.text.from_utf8_slice(val) ?? "").len() <= 16 { .None } else { .Some("Too many bind addresses specified.") } }
     if pulse.ctx.eq_ci(name, "unixsocketperm") {
         for c in val { if c < '0' || c > '7' { return .Some("argument couldn't be parsed as an octal number") } }
-        return .None
+        let n: u64 = 0
+        for c in val { n = pulse.cmd.least(n * 8 + (c - '0').to_u64(), 512) }
+        return if n < 512 { .None } else { .Some("argument must be between 0 and 777 inclusive") }
     }
     // A part of `maxmemory`.
     if pulse.ctx.eq_ci(name, "maxmemory-clients") && val.len() > 1 && val[val.len() - 1] == '%' {
@@ -418,18 +421,18 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             i += 2u64
         }
         let places = seen.contains("port") || seen.contains("bind")
-        let before: Vec<(str, str)> = []
+        let changed: Vec<(str, str, str)> = []
         let j: u64 = 2
         while j < argc {
             let pname = p.arg(buf, j)
             let pval = p.arg(buf, j + 1u64)
             let old = ctx.config_get(pname) ?? ""
             let _ = ctx.config_set(pname, normal(pname, pval, old))
-            if places { before.push((seen[j / 2 - 1].clone(), old)) }
+            if places { changed.push((seen[j / 2 - 1].clone(), old, ctx.config_get(pname) ?? "")) }
             j += 2u64
         }
         if places {
-            pulse.files.wish_listen(mut ctx, before, mut out)
+            pulse.files.wish_listen(mut ctx, changed, mut out)
             return .Continue
         }
         pulse.resp.simple(mut out, "OK")
@@ -729,7 +732,7 @@ pub fn absolute(path: str, dir: str) -> str {
 }
 
 /// The settings that can be empty on purpose.
-priv const EMPTY: [str; 4] = ["logfile", "ignore-warnings", "locale-collate", "notify-keyspace-events"]
+priv const EMPTY: [str; 5] = ["bind", "logfile", "ignore-warnings", "locale-collate", "notify-keyspace-events"]
 
 /// What a setting looks like in a configuration file: one line, or several. Each comes with whether it has
 /// to be there, because it differs from the default.
@@ -764,7 +767,7 @@ fn as_lines(name: str, value: str, default: str) -> Vec<(Vec<u8>, bool)> {
     }
     if is_memory_param(key) { b.push_str(sized(value)) }
     else if choices_of(key).len > 0 || pulse.cmd.parse_int(std.bytes.of_str(default)) is .Some(_)
-        || name == "bind" || name == "latency-tracking-info-percentiles" || name == "oom-score-adj-values" { b.push_str(value) }
+        || name == "bind" && value.len > 0 || name == "latency-tracking-info-percentiles" || name == "oom-score-adj-values" { b.push_str(value) }
     else if value.len == 0 && !listed(EMPTY, key) { return r }
     else { pulse.cmd_debug.push_quoted(mut b, std.bytes.of_str(value)) }
     r.push((b.into_vec(), value != default))

@@ -1819,8 +1819,16 @@ def ways_in(ctx):
             info = admin.command("INFO", "server")[0]
             text = info.decode() if isinstance(info, bytes) else str(info)
             got.append([tidy(line) for line in text.replace("\\r\\n", "\n").splitlines() if line.startswith(("listener", "tcp_port"))])
+            # Redis counts differently when it's built without TLS.
+            got[-1] = [line.replace("listener1", "listener2") for line in got[-1]]
 
-        proc = subprocess.Popen([binary, "--port", str(ports[0]), "--bind", "127.0.0.1", "--unixsocket", path, "--unixsocketperm", "750", "--save", "", *extra],
+        def refused(*args):
+            r = subprocess.run([binary, "--port", str(ports[2]), "--bind", "127.0.0.1", "--save", "", *args], capture_output=True, cwd=home, timeout=5)
+            got.append((args[-1].replace(home, "HOME"), r.returncode))
+
+        conf = os.path.join(home, "r.conf")
+        open(conf, "w").close()
+        proc = subprocess.Popen([binary, conf, "--port", str(ports[0]), "--bind", "127.0.0.1", "--unixsocket", path, "--unixsocketperm", "750", "--save", "", *extra],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=home)
         try:
             wait_until(lambda: raw_answers("127.0.0.1", ports[0]))
@@ -1832,6 +1840,12 @@ def ways_in(ctx):
             admin.sock.connect(path)
             info = tidy(admin.command("CLIENT", "INFO")[0])
             got.append([word for word in info.split() if word.startswith(("addr", "laddr", "flags"))])
+            # A start that fails leaves the files of others alone.
+            refused("--unixsocket", path, "--aclfile", "/nope")
+            os.mkdir(os.path.join(home, "dir"))
+            refused("--unixsocket", os.path.join(home, "dir"))
+            refused("--unixsocketperm", "1777")
+            got.append([os.path.exists(os.path.join(home, "dir")), os.path.exists(path)])
             admin.command("CLIENT", "NO-EVICT", "ON")
             admin.command("CLIENT", "TRACKING", "ON")
             got.append([word for word in tidy(admin.command("CLIENT", "INFO")[0]).split() if word.startswith("flags")])
@@ -1851,6 +1865,27 @@ def ways_in(ctx):
             old.sendall(b"PING\r\n")
             got.append(old.recv(100))
             old.close()
+            # Each command of a MULTI stands or falls alone.
+            for first, second in ((("port", ports[1], "timeout", 5), ("port", taken)), (("port", taken, "timeout", 6), ("port", ports[2])),
+                                  (("port", taken, "timeout", 7), ("port", taken, "timeout", 8)), (("port", taken), ("bind", "127.0.0.1 ::1"))):
+                for args in (("MULTI",), ("CONFIG", "SET", *first), ("CONFIG", "SET", *second), ("EXEC",), ("CONFIG", "GET", "port"), ("CONFIG", "GET", "bind"), ("CONFIG", "GET", "timeout")):
+                    ask(*args)
+                reach()
+            ask("CONFIG", "SET", "bind", " ".join(f"127.0.0.{i}" for i in range(1, 18)))
+            # Changes don't run out of files, even without a pause between them.
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (64, 64))
+            admin.send(b"".join(resp("CONFIG", "SET", "port", str(ports[i % 2])) for i in range(300)))
+            got.append([admin.read_reply_raw()[0] for _ in range(300)].count(b"+OK\r\n"))
+            crowd = [socket.create_connection(("127.0.0.1", ports[1])) for _ in range(80)]
+            time.sleep(0.1)
+            ask("CONFIG", "SET", "port", ports[2])
+            for c in crowd:
+                c.close()
+            wait_until(lambda: raw_answers("127.0.0.1", ports[2]))
+            reach()
+            ask("CONFIG", "SET", "bind", "")
+            ask("CONFIG", "REWRITE")
+            got.append([line for line in open(conf) if line.startswith("bind")])
             got.append(tidy(admin.command("CLIENT", "KILL", "ADDR", path + ":0")))
             proc.send_signal(signal.SIGTERM)
             proc.wait(10)

@@ -93,8 +93,8 @@ fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
 fn listeners(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("listener0:name=tcp")
     // In the order of `bind`, without those that are missing.
-    for word in pulse.ears.words(ctx.config_get(b"bind") ?? "") {
-        for e in ctx.ears { if !e.unix && !e.gone && e.word == word { b.push_str(",bind=$word"); break } }
+    for word in ctx.hosts {
+        for e in ctx.ears { if !e.unix && e.word == word { b.push_str(",bind=$word"); break } }
     }
     if ctx.port != 0 { b.push_str(",port=${ctx.port}") }
     b.push_str("\r\n")
