@@ -4213,7 +4213,7 @@ def snapshot_both_ways(ctx):
                 sub.command("PSUBSCRIBE", "*")
                 c.command("DEBUG", "RELOAD")
                 c.command("PUBLISH", "end", "x")
-                first = sub.read_reply_raw()
+                first = sub.read_reply_raw()[0]
             ctx.check("reload", b"end" in first, repr(first))
             os.remove(os.path.join(d, "dump.rdb"))
             c.send(resp("SHUTDOWN", "SAVE"))
