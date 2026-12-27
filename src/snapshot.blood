@@ -248,7 +248,12 @@ fn shown(text: [u8]) -> str {
 /// it is 0. A key that exists already is an error, or with `merge` is replaced.
 pub fn load(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64, merge: bool) -> Loaded fails { Broken } {
     let home = ctx.db.active
-    defer { let _ = ctx.db.use_db(home) }
+    // Nobody hears of keys that come from a file.
+    let tell = std.mem.replace(mut ctx.db.tell_new, false)
+    defer {
+        let _ = ctx.db.use_db(home)
+        ctx.db.tell_new = tell
+    }
     if data.len() < 9 || !data[0..5].eq(b"REDIS") { fail Broken { why: "it is not an RDB file" } }
     let version: u64 = 0
     for c in data[5..9] {

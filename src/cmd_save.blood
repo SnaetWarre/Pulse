@@ -9,7 +9,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         },
         pulse.table.C_SAVE => {
             if ctx.save.running(.Save) { return .Some(pulse.cmd.fail_with(mut out, BUSY)) }
-            pulse.save.request(mut ctx, ses, id, .Save, "OK", mut out)
+            pulse.files.wish(mut ctx, id, .Disk(.Save), mut out)
             .Continue
         },
         pulse.table.C_BGSAVE => bgsave(mut ctx, ses, p, buf, mut out),
@@ -32,7 +32,7 @@ fn bgsave(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, 
         pulse.resp.simple(mut out, "Background saving scheduled")
         return .Continue
     }
-    pulse.save.request(mut ctx, ses, pulse.table.C_BGSAVE, .Background, "Background saving started", mut out)
+    pulse.files.wish(mut ctx, pulse.table.C_BGSAVE, .Disk(.Background), mut out, "Background saving started")
     .Continue
 }
 
@@ -60,7 +60,7 @@ pub fn shutdown(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Pa
     }
     if abort && (save is .Some(_) || force || other) { return pulse.cmd.reply_syntax(mut out) }
     if abort { return pulse.cmd.fail_with(mut out, "ERR No shutdown in progress.") }
-    pulse.save.request(mut ctx, ses, pulse.table.C_SHUTDOWN, .Stop { save, force }, "", mut out)
+    pulse.files.wish(mut ctx, pulse.table.C_SHUTDOWN, .Disk(.Stop { save, force }), mut out)
     .Continue
 }
 
@@ -75,6 +75,6 @@ pub fn reload(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Pars
         else { return pulse.cmd.fail_with(mut out, "ERR DEBUG RELOAD only supports the MERGE, NOFLUSH and NOSAVE options.") }
     }
     if save && ctx.save.running(.Save) { return pulse.cmd.fail_with(mut out, BUSY) }
-    pulse.save.request(mut ctx, ses, pulse.table.C_DEBUG, .Reload { save, flush, merge }, "OK", mut out)
+    pulse.files.wish(mut ctx, pulse.table.C_DEBUG, .Disk(.Reload { save, flush, merge }), mut out)
     .Continue
 }

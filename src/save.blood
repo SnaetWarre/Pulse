@@ -6,8 +6,8 @@ namespace pulse.save
 @derive(Copy, Eq)
 pub enum Job { Save, Rewrite }
 
-/// Something a command asks for that the server does before that client's next command.
-@derive(Copy)
+/// What a command asks for (`pulse.files.Task.Disk`).
+@derive(Copy, Eq)
 pub enum Ask {
     Save
     Background
@@ -17,18 +17,6 @@ pub enum Ask {
     Reload { save: bool, flush: bool, merge: bool }
     /// All keys are gone, so what is on disk must go too.
     Emptied
-}
-
-@derive(Copy)
-pub struct Task {
-    pub ask: Ask
-    pub fd: i32
-    pub sid: u64
-    pub command: u64
-    /// The client gets to see how it went.
-    pub answer: bool
-    /// The length of what it has been told already, which has to go if that isn't so.
-    pub told: u64
 }
 
 /// A child at work.
@@ -65,7 +53,6 @@ pub struct Record {
 pub struct State {
     /// The `save` setting: after so many seconds with so many changes.
     rules: Vec<(u64, u64)> = []
-    pub tasks: std.VecDeque<Task> = std.VecDeque.new()
     /// BGSAVE SCHEDULE and BGREWRITEAOF: start when no child runs.
     pub want_save: bool = false
     pub want_rewrite: bool = false
@@ -162,16 +149,17 @@ fn log(mut ctx: pulse.ctx.Ctx, line: str) {
     ctx.log.push(b)
 }
 
-/// Asks for `ask` on behalf of the client of `ses`, and tells it `reply`, if that isn't empty.
-pub fn request(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, command: u64, ask: Ask, reply: str, mut out: std.bytes.Bytes) {
-    let before = out.len()
-    if reply.len > 0 { pulse.resp.simple_str(mut out, reply) }
-    let answer = !ses.in_exec && ses.reply_mode != 1 && ses.skip_replies == 0
-    ctx.save.tasks.push_back(Task { ask, fd: ses.fd, sid: ses.id, command, answer, told: out.len() - before })
-    ctx.db.news = true
+/// What saves for the commands. The model of a connection has one that does nothing.
+pub service Disk {
+    /// Does what a command asked for. Returns the error if that fails.
+    fn perform(mut ctx: pulse.ctx.Ctx, ask: Ask) -> Option<str>
 }
 
-/// Does what a command asked for. Returns the error if that fails.
+pub layer Files: Disk needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    fn perform(mut ctx: pulse.ctx.Ctx, ask: Ask) -> Option<str> { pulse.save.perform(mut ctx, ask) }
+}
+
+/// `Disk.perform`.
 pub fn perform(mut ctx: pulse.ctx.Ctx, ask: Ask) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     match ask {
         .Save => if save_now(mut ctx) { .None } else { .Some("ERR") },
