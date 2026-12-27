@@ -195,6 +195,7 @@ pub fn exp_code(o: [u8]) -> u8 {
 }
 
 fn hash_note_field(mut ctx: pulse.ctx.Ctx, id: u32, field: [u8], value: [u8]) {
+    if ctx.db.hashes.at[id].big { return }
     if field.len() > ctx.hash_lp_value || value.len() > ctx.hash_lp_value || ctx.db.hashes.at[id].map.len() > ctx.hash_lp_entries {
         ctx.db.hashes.at[id].big = true
     }
