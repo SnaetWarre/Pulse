@@ -126,7 +126,15 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `MIGRATE` is missing.
 - Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
 - There is no cluster mode. `CLUSTER`, `ASKING`, `READONLY` and `READWRITE` give the error that Redis gives when it is off.
-- `LASTSAVE` gives the time the server started, because Pulse can't save snapshots yet.
+- Pulse refuses to start with a `dump.rdb` that holds vector sets, arrays, functions or hash templates, and names what it found. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2. `BACKUP` is missing.
+- `BGREWRITEAOF` gives an error without `--aof`. Redis then writes a log that it doesn't use.
+- When the append-only file is empty and there is a `dump.rdb`, Pulse loads that and puts its keys into the log. Redis starts empty.
+- A server that never had any keys doesn't replace an existing `dump.rdb` when it stops by itself. Redis does. `SAVE` and `SHUTDOWN SAVE` do in both.
+- `rdb_changes_since_last_save` and the `save` rules count a command as one change. In Redis `RPUSH k a b c` counts as three.
+- `DEBUG RELOAD NOFLUSH` without `MERGE` gives an error when a key exists already. Redis stops.
+- `SAVE`, `DEBUG RELOAD` and the save after `FLUSHALL` don't count in the time that `SLOWLOG` and `INFO commandstats` give.
+- `CONFIG SET dir` isn't possible while Pulse runs, also with `enable-protected-configs`.
+- When Pulse is killed during a save, `temp-<number>.rdb` can stay behind, as with Redis. It can be deleted.
 - When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
 - A hash field that expired but is still there is removed by any hash command in Pulse, and tracking clients hear of the key then. In Redis some commands leave it, and clients hear of it when the server cleans up.
 - After `FLUSHALL` or `FLUSHDB`, Redis can reply one turn of its event loop later. Messages of `CLIENT TRACKING` in `BCAST` mode, which come at the end of a turn, can then come before the reply instead of after it. Commands of other clients can also run between the flush and what the same client sent after it.
@@ -143,8 +151,8 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - A command that waits counts in `total_commands_processed` when it begins to wait. In Redis it counts when its wait ends.
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
 - Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
-- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default. `CONFIG REWRITE` is missing.
-- `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
+- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `CONFIG REWRITE` is missing.
+- `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `RELOAD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
 - Users come from `ACL SETUSER` and from `user` lines in the configuration file. An `aclfile` isn't supported, so `ACL SAVE` and `ACL LOAD` give the error that Redis gives without one, and changes are lost at a restart.
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
 - `CONFIG GET dir` keeps symbolic links as they were given.

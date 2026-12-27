@@ -360,8 +360,7 @@ priv fn load(cfg: pulse.config.Start, mut ctx: pulse.ctx.Ctx) -> Option<pulse.ao
         }
     }
     ctx.aof_path = a.path.clone()
-    ctx.save.log_whole = a.mode is .Some(_)
-    ctx.save.log_mode = a.mode ?? 0o644
+    ctx.save.log_whole = a.whole
     ctx.save.log_size = a.end
     ctx.save.log_base = a.end
     ctx.db.journaling = true

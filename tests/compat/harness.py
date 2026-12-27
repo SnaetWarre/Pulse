@@ -777,6 +777,7 @@ class ServerProc:
             self.binary,
             "--host", self.host,
             "--port", str(self.port),
+            "--save", "",
         ]
         if self.aof is not None:
             args += ["--aof", self.aof]

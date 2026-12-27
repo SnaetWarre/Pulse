@@ -86,7 +86,6 @@ pub struct State {
     /// The size of the log, and what it was after the last rewrite or at the start.
     pub log_size: u64 = 0
     pub log_base: u64 = 0
-    pub log_mode: u32 = 0o644
     /// The log is an ordinary file, which a rewrite can replace.
     pub log_whole: bool = false
     /// `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size`.
@@ -284,7 +283,7 @@ fn start(mut ctx: pulse.ctx.Ctx, job: Job) -> bool needs { std.sys.Fs, std.os.Li
         style.parent = me
         let ok = try {
             if job == .Save { pulse.snapshot.save(mut ctx, path_of(ctx), temp_of(ctx, pulse.process.id()), style)? }
-            else { pulse.snapshot.write_file(mut ctx, pulse.aof.temp_of(ctx.aof_path), style, ctx.save.log_mode)? }
+            else { pulse.snapshot.write_file(mut ctx, pulse.aof.temp_of(ctx.aof_path), style, pulse.aof.mode_of(ctx.aof_path))? }
             true
         } catch {
             e => { complain("can't save in the background: $e"); false }

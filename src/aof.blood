@@ -18,8 +18,8 @@ pub linear struct Aof {
     end: u64 = 0
     /// How much came since the last step of `catch_up`.
     fresh: u64 = 0
-    /// Its permissions, or nothing when it isn't an ordinary file, which can't be replaced.
-    mode: Option<u32> = .None
+    /// It is an ordinary file, which another one can replace.
+    whole: bool = false
 }
 
 const CHUNK: u64 = 1_048_576
@@ -42,6 +42,12 @@ priv fn truncate_quiet(fd: std.os.Fd, len: u64) needs { std.sys.Fs } {
 
 /// Where the new log is while it isn't complete.
 pub fn temp_of(path: str) -> str { "$path.rewrite" }
+
+/// The permissions of the log, for the one that replaces it.
+pub fn mode_of(path: str) -> u32 needs { std.sys.Fs } {
+    let about = std.sys.Fs.stat(path) ?? return 0o600
+    about.mode.to_u32() & 0o777
+}
 
 /// Reads every whole request into `db` and cuts off a crash tail at the end. `settings` says up to
 /// which size values stay small.
@@ -149,9 +155,8 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db, settings: Vec<(str, str)> = []) 
         e => fail named(e, path)
     }
     let about = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail named(e, path) }
-    let mode: Option<u32> = if about.kind is .File { .Some(about.mode.to_u32() & 0o777) } else { .None }
     // A rewrite puts a new file in the place of this one, not of a link to it.
-    (Aof { fd: move fd, dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, mode }, dropped)
+    (Aof { fd: move fd, dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, whole: about.kind is .File }, dropped)
 }
 
 /// Writes `db.journal` to the end of the file and clears it. Call it before sending the replies the
@@ -235,12 +240,12 @@ priv fn Aof.copy_part(mut a: Aof, fd: std.os.Fd, from: u64, to: u64) -> (u64, u6
 /// Puts all keys into the log, in the place of what it has.
 pub fn Aof.rewrite(mut a: Aof, mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
     let style = pulse.snapshot.Style.of(ctx, true)
-    pulse.snapshot.write_file(mut ctx, temp_of(a.path), style, a.mode ?? 0o644)?
+    pulse.snapshot.write_file(mut ctx, temp_of(a.path), style, mode_of(a.path))?
     let _ = a.catch_up(a.end, 0)?
     ctx.db.journal_db = std.u64.MAX
 }
 
 pub fn Aof.close(move a: Aof) needs { std.sys.Fs } {
-    let Aof { fd, dirty: _, path: _, end: _, fresh: _, mode: _ } = move a
+    let Aof { fd, dirty: _, path: _, end: _, fresh: _, whole: _ } = move a
     std.sys.Fs.close_quiet(move fd)
 }

@@ -191,6 +191,7 @@ class ServerProc:
             PULSE_BIN,
             "--host", self.host,
             "--port", str(self.port),
+            "--save", "",
         ]
         if self.aof is not None:
             args += ["--aof", self.aof]
@@ -1527,6 +1528,7 @@ def wait_until(cond, timeout=5.0):
         if time.time() > end:
             raise AssertionError("waited too long")
         time.sleep(0.01)
+    return True
 
 
 def plain(value):
@@ -3936,6 +3938,378 @@ def aof_second_server_fails(ctx):
     again = ctx.start_pulse(aof=path)
     with ctx.conn(again) as c:
         expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
+
+
+# ---------------------------------------------------------------------------
+# Snapshots and log rewrites
+
+
+def snapshot_fill(rng, count):
+    """Commands that make keys of every type, with expiries and in several databases."""
+    now = int(time.time() * 1000)
+
+    def text():
+        kind = rng.randrange(7)
+        if kind == 0:
+            return str(rng.randrange(-5, 70000))
+        if kind == 1:
+            return str(rng.randrange(-2**63, 2**63))
+        if kind == 2:
+            return "abc%d" % rng.randrange(9) * rng.randrange(1, 60)
+        if kind == 3:
+            return bytes(rng.randrange(256) for _ in range(rng.randrange(40)))
+        if kind == 4 and rng.random() < 0.05:
+            return "z" * rng.randrange(16000, 20000)
+        return "m%d" % rng.randrange(2000)
+
+    for i in range(count):
+        if i % (count // 4 + 1) == 0:
+            yield ("SELECT", i * 12 // count)
+        key = "k%d" % i
+        many = rng.choice([1, 3, 20, 130, 600]) if rng.random() < 0.3 else rng.randrange(1, 12)
+        kind = i % 7
+        if kind == 0:
+            yield ("SET", key, text())
+        elif kind == 1:
+            yield ("RPUSH", key, *(text() for _ in range(many)))
+        elif kind == 2:
+            yield ("SADD", key, *(rng.randrange(-70000, 70000) for _ in range(many)))
+        elif kind == 3:
+            yield ("SADD", key, *(text() for _ in range(many)))
+        elif kind == 4:
+            yield ("ZADD", key, *(x for _ in range(many) for x in (rng.choice([rng.randrange(9), rng.uniform(-1e6, 1e6), "inf", "-inf"]), text())))
+        elif kind == 5:
+            yield ("HSET", key, "f", "v", *(x for _ in range(many) for x in (text(), text())))
+            if rng.random() < 0.5:
+                yield ("HPEXPIREAT", key, now + rng.randrange(10**6, 10**9), "FIELDS", 1, "f")
+        else:
+            for j in range(min(many, 140)):
+                yield ("XADD", key, f"{j + 1}-{rng.randrange(9)}", rng.choice("abc"), text(), "n", text())
+            yield ("XGROUP", "CREATE", key, "g", 0)
+            yield ("XREADGROUP", "GROUP", "g", "c", "COUNT", 4, "STREAMS", key, ">")
+            yield ("XDEL", key, "2-1")
+        if rng.random() < 0.3:
+            yield ("PEXPIREAT", key, now + rng.randrange(10**6, 10**10))
+
+
+def pipe_all(conn, commands):
+    commands = list(commands)
+    for i in range(0, len(commands), 200):
+        part = commands[i:i + 200]
+        conn.send(b"".join(resp(*c) for c in part))
+        for c in part:
+            raw = conn.read_reply_raw()[0]
+            if raw[:1] == b"-":
+                raise AssertionError(f"{c[:3]}: {raw!r}")
+
+
+def everything(conn, encodings=True):
+    """All the data as one value. Replies whose order means nothing are sorted."""
+    all_keys = {}
+    wait_until(lambda: not conn.command("DBSIZE")[0].startswith(b"-LOADING"), 10.0)
+    for db in range(16):
+        conn.command("SELECT", db)
+        for _, key in conn.command("KEYS", "*")[1][1]:
+            kind = conn.command("TYPE", key)[1][1].decode()
+            asks = {
+                "string": [("GET", key)], "list": [("LRANGE", key, 0, -1)], "set": [("SMEMBERS", key)], "hash": [("HGETALL", key)],
+                "zset": [("ZRANGE", key, 0, -1, "WITHSCORES")], "stream": [("XRANGE", key, "-", "+"), ("XINFO", "GROUPS", key), ("XPENDING", key, "g")],
+            }[kind]
+            got = [conn.command(*a)[1][1] for a in asks]
+            if kind == "set":
+                got[0] = sorted(got[0])
+            if kind == "hash":
+                got[0] = sorted(zip(got[0][::2], got[0][1::2]))
+                got.append(conn.command("HPEXPIRETIME", key, "FIELDS", len(got[0]), *(f[1] for f, _ in got[0]))[1])
+            if encodings:
+                got.append(conn.command("OBJECT", "ENCODING", key)[1])
+            all_keys[db, key] = (kind, conn.command("PEXPIRETIME", key)[1], got)
+    return all_keys
+
+
+def check_same(ctx, name, ours, theirs):
+    wrong = [k for k in sorted(set(ours) | set(theirs)) if ours.get(k) != theirs.get(k)]
+    ctx.check(name, theirs and not wrong, f"{len(wrong)} keys differ, such as {wrong[:1]}: {repr([(ours.get(k), theirs.get(k)) for k in wrong[:1]])[:600]}")
+
+
+def persistence_info(conn):
+    text = conn.command("INFO", "persistence")[1][1].decode()
+    return dict(line.split(":", 1) for line in text.split("\r\n") if ":" in line)
+
+
+def in_dir(d, *args):
+    return ["--dir", d, "--enable-debug-command", "yes", *args]
+
+
+def random_seed():
+    return int(os.environ.get("PULSE_SEED", "20261225"))
+
+
+@test("snapshot_both_ways", checks=("from_redis", "reload", "to_redis", "plain"), pulse_only=True, timeout=90)
+def snapshot_both_ways(ctx):
+    """Pulse loads what Redis saved, and Redis loads what Pulse saved, with nothing lost."""
+    rng = random.Random(random_seed())
+    d = os.path.join(ctx.tmpdir, "both")
+    os.mkdir(d)
+    redis = ctx.start_redis(in_dir(d))
+    with ctx.conn(redis) as c:
+        pipe_all(c, snapshot_fill(rng, 1400))
+        c.command("DEBUG", "RELOAD")
+        want = everything(c)
+    redis.signal_and_wait(signal.SIGKILL, 3.0)
+    for name, flags in (("to_redis", []), ("plain", ["--rdbcompression", "no", "--rdbchecksum", "no"])):
+        pulse = ctx.start_pulse(extra_args=in_dir(d, *flags))
+        with ctx.conn(pulse) as c:
+            check_same(ctx, "from_redis", everything(c), want)
+            raw = c.command("DEBUG", "RELOAD")[0]
+            ctx.check("reload", raw == b"+OK\r\n", repr(raw))
+            check_same(ctx, "reload", everything(c), want)
+            os.remove(os.path.join(d, "dump.rdb"))
+            c.send(resp("SHUTDOWN", "SAVE"))
+            c.expect_closed(5.0)
+        redis = ctx.start_redis(in_dir(d))
+        with ctx.conn(redis) as c:
+            check_same(ctx, name, everything(c), want)
+        redis.signal_and_wait(signal.SIGKILL, 3.0)
+
+
+@test("snapshot_background", checks=("replies", "saved", "rule", "clients", "schedule", "flushall", "restart"), pulse_only=True, timeout=60)
+def snapshot_background(ctx):
+    d = os.path.join(ctx.tmpdir, "bg")
+    os.mkdir(d)
+    dump = os.path.join(d, "dump.rdb")
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c, ctx.conn(srv) as other:
+        c.command("DEBUG", "POPULATE", 300000)
+        c.send(resp("BGSAVE") + resp("BGSAVE") + resp("SAVE") + resp("BGSAVE", "SCHEDULE") + resp("SET", "after", 1))
+        got = [c.read_reply_raw()[0] for _ in range(5)]
+        busy = b"-ERR Background save already in progress\r\n"
+        ctx.check("replies", got == [b"+Background saving started\r\n", busy, busy, busy, b"+OK\r\n"], repr(got))
+        # A client that hangs up meanwhile isn't kept by the child.
+        other.send(resp("QUIT"))
+        ctx.check("clients", other.read_reply_raw()[0] == b"+OK\r\n" and other.expect_closed(1.0))
+        ctx.check("saved", wait_until(lambda: persistence_info(c)["rdb_bgsave_in_progress"] == "0", 20.0))
+        info = persistence_info(c)
+        ctx.check("saved", info["rdb_last_bgsave_status"] == "ok" and info["rdb_changes_since_last_save"] == "1" and info["rdb_saves"] == "1", repr(info))
+        ctx.check("saved", os.listdir(d) == ["dump.rdb"], repr(os.listdir(d)))
+        c.send(resp("MULTI") + resp("BGSAVE") + resp("EXEC"))
+        got = [c.read_reply_raw()[0] for _ in range(3)][2]
+        ctx.check("schedule", got == b"*1\r\n+Background saving scheduled\r\n", repr(got))
+        ctx.check("schedule", wait_until(lambda: persistence_info(c)["rdb_saves"] == "2" and persistence_info(c)["rdb_bgsave_in_progress"] == "0", 20.0))
+        os.remove(dump)
+        c.command("CONFIG", "SET", "save", "1 2")
+        c.command("MSET", "a", 1)
+        c.command("MSET", "b", 1)
+        ctx.check("rule", wait_until(lambda: os.path.exists(dump), 20.0))
+        # The empty data set is on disk before FLUSHALL answers, also while a child has the old keys.
+        c.send(resp("BGSAVE") + resp("FLUSHALL"))
+        got = [c.read_reply_raw()[0] for _ in range(2)][1]
+        ctx.check("flushall", got == b"+OK\r\n" and os.path.getsize(dump) < 200, f"{got!r} {os.path.getsize(dump)}")
+        time.sleep(0.3)
+        ctx.check("flushall", os.path.getsize(dump) < 200)
+        c.command("SET", "last", 1)
+    srv.signal_and_wait(signal.SIGTERM, 5.0)
+    with ctx.conn(ctx.start_pulse(extra_args=in_dir(d))) as c:
+        ctx.check("restart", c.command("KEYS", "*")[0] == b"*1\r\n$4\r\nlast\r\n")
+
+
+@test("snapshot_failures", checks=("replies", "refused", "stays", "unchanged", "forced", "kept", "off"), pulse_only=True, timeout=60)
+def snapshot_failures(ctx):
+    """Without a place to save, Pulse says so, keeps running and keeps the old file."""
+    d = os.path.join(ctx.tmpdir, "ro")
+    os.mkdir(d)
+    dump = os.path.join(d, "dump.rdb")
+    srv = ctx.start_pulse(extra_args=in_dir(d, "--save", "100 1"))
+    os.mkdir(d + "2")
+    other = ctx.start_redis(in_dir(d + "2", "--save", "100 1"))
+    with ctx.conn(srv) as c, ctx.conn(other) as r:
+        for conn in (c, r):
+            conn.command("SET", "a", 1)
+            conn.command("SAVE")
+            conn.command("SET", "b", 1)
+        with open(dump, "rb") as f:
+            old = f.read()
+        os.chmod(d, 0o500)
+        os.chmod(d + "2", 0o500)
+        try:
+            def both(check, *args):
+                ours, theirs = (conn.command(*args)[0] for conn in (c, r))
+                ctx.check(check, ours == theirs, f"{args}: {ours} {theirs}")
+                return ours
+            both("replies", "SAVE")
+            both("replies", "PING")
+            both("replies", "BGSAVE")
+            for conn in (c, r):
+                wait_until(lambda: persistence_info(conn)["rdb_last_bgsave_status"] == "err", 10.0)
+            for name in ("rdb_last_bgsave_status", "rdb_changes_since_last_save", "rdb_saves", "rdb_saves_consecutive_failures"):
+                ours, theirs = persistence_info(c)[name], persistence_info(r)[name]
+                ctx.check("replies", ours == theirs, f"{name}: {ours} {theirs}")
+            ctx.check("refused", both("refused", "SET", "x", 1).startswith(b"-MISCONF"))
+            for args in (("PING",), ("GET", "a"), ("MULTI",), ("GET", "a"), ("SET", "x", 1), ("EXEC",), ("PUBLISH", "a", "b"), ("SHUTDOWN",), ("DEBUG", "RELOAD"), ("GET", "b")):
+                both("refused", *args)
+            both("off", "CONFIG", "SET", "stop-writes-on-bgsave-error", "no")
+            both("off", "SET", "x", 1)
+            os.kill(srv.proc.pid, signal.SIGTERM)
+            time.sleep(0.3)
+            ctx.check("stays", srv.proc.poll() is None and ping_ok(srv.host, srv.port))
+            c.send(resp("SHUTDOWN", "FORCE"))
+            ctx.check("forced", c.expect_closed(3.0) and srv.proc.wait(3.0) == 0)
+            with open(dump, "rb") as f:
+                ctx.check("unchanged", f.read() == old)
+        finally:
+            os.chmod(d, 0o700)
+            os.chmod(d + "2", 0o700)
+    # A server that never had keys doesn't replace the file that someone puts there.
+    os.remove(dump)
+    srv = ctx.start_pulse(extra_args=in_dir(d, "--save", "100 1"))
+    with open(dump, "wb") as f:
+        f.write(old)
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    with open(dump, "rb") as f:
+        ctx.check("kept", f.read() == old)
+
+
+@test("snapshot_refused", checks=("damaged", "unsupported", "unchanged"), pulse_only=True, timeout=60)
+def snapshot_refused(ctx):
+    """Pulse doesn't start with a snapshot it can't load whole, and says why."""
+    d = os.path.join(ctx.tmpdir, "bad")
+    os.mkdir(d)
+    dump = os.path.join(d, "dump.rdb")
+
+    def refused(check, data, why):
+        with open(dump, "wb") as f:
+            f.write(data)
+        rc, _, err = pulse_expect_exit(ctx, ["--port", str(free_port()), "--dir", d])
+        ctx.check(check, rc == 1 and why in err, f"{why}: rc={rc} {err!r}")
+        with open(dump, "rb") as f:
+            ctx.check("unchanged", f.read() == data)
+
+    def from_redis(*commands):
+        if os.path.exists(dump):
+            os.remove(dump)
+        srv = ctx.start_redis(in_dir(d, "--databases", "20"))
+        with ctx.conn(srv) as c:
+            pipe_all(c, commands)
+            c.command("SAVE")
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+        with open(dump, "rb") as f:
+            return f.read()
+
+    good = from_redis(("SET", "a", "b"), ("RPUSH", "l", 1, 2, 3))
+    refused("damaged", b"", b"not an RDB file")
+    refused("damaged", b"REDIS0099" + good[9:], b"version 99")
+    refused("damaged", good[:-12], b"cut short")
+    refused("damaged", good[:-1] + bytes([good[-1] ^ 1]), b"checksum")
+    refused("unsupported", from_redis(("SELECT", 18), ("SET", "a", 1)), b"--databases")
+    refused("unsupported", from_redis(("FUNCTION", "LOAD", "#!lua name=l\nredis.register_function('f', function() return 1 end)")), b"FUNCTION FLUSH")
+    refused("unsupported", from_redis(("VADD", "vec", "VALUES", 2, 1, 2, "e")), b'"vec"')
+
+
+@test("snapshot_kill", checks=("old_or_new", "log"), pulse_only=True, timeout=120)
+def snapshot_kill(ctx):
+    """Killed at any moment of a save or a rewrite, Pulse starts again with the old data or the new."""
+    rng = random.Random(random_seed())
+    for logged in (False, True):
+        d = os.path.join(ctx.tmpdir, f"kill{logged}")
+        os.mkdir(d)
+        log = os.path.join(d, "a.aof") if logged else None
+        srv = ctx.start_pulse(aof=log, extra_args=in_dir(d))
+        with ctx.conn(srv) as c:
+            c.command("DEBUG", "POPULATE", 30000)
+            c.command("SET", "v", 0)
+            if not logged:
+                c.command("SAVE")
+        seen = 0
+        for turn in range(1, 21):
+            with ctx.conn(srv) as c:
+                expect_raw(c, ("SET", "v", turn), b"+OK\r\n")
+                c.send(resp("BGREWRITEAOF" if logged else rng.choice(["SAVE", "BGSAVE"])))
+                time.sleep(rng.random() * 0.06)
+                srv.signal_and_wait(signal.SIGKILL, 3.0)
+            srv = ctx.start_pulse(aof=log, extra_args=in_dir(d))
+            with ctx.conn(srv) as c:
+                got = int(c.command("GET", "v")[1][1] or -1)
+                size = c.command("DBSIZE")[0]
+            ctx.check("log" if logged else "old_or_new", size == b":30001\r\n" and got in ((turn,) if logged else (seen, turn)), f"turn {turn}: {got}, last seen {seen}, {size}")
+            seen = got
+
+
+@test("log_rewrite", checks=("same", "smaller", "automatic", "switch", "mode", "running", "replies", "failed"), pulse_only=True, timeout=90)
+def log_rewrite(ctx):
+    """Rewriting the log loses no change that comes meanwhile."""
+    rng = random.Random(random_seed())
+    d = os.path.join(ctx.tmpdir, "log")
+    os.mkdir(d)
+    log = os.path.join(d, "a.aof")
+    flags = in_dir(d, "--auto-aof-rewrite-min-size", "200000")
+    srv = ctx.start_pulse(aof=log, extra_args=flags)
+    os.chmod(log, 0o600)
+    for turn in range(3):
+        with ctx.conn(srv) as c, ctx.conn(srv) as other:
+            stop = threading.Event()
+
+            def ask():
+                while not stop.is_set():
+                    other.command("BGREWRITEAOF")
+                    stop.wait(random.random() * 0.05)
+            asking = threading.Thread(target=ask)
+            asking.start()
+            try:
+                pipe_all(c, (args for a in snapshot_fill(rng, 700) for args in ([a] if a[0] in ("SELECT", "XADD", "XGROUP", "XREADGROUP", "XDEL") or "EXPIREAT" in a[0] else [("DEL", a[1]), a])) if turn == 0 else (("SET", f"n{i % 500}", "x" * 300) for i in range(20000)))
+            finally:
+                stop.set()
+                asking.join()
+            want = everything(c, encodings=False)
+            ctx.check("running", int(persistence_info(c)["aof_rewrites"]) > 0, repr(persistence_info(c)))
+        srv.signal_and_wait(signal.SIGKILL if turn % 2 else signal.SIGTERM, 5.0)
+        srv = ctx.start_pulse(aof=log, extra_args=flags)
+        with ctx.conn(srv) as c:
+            check_same(ctx, "same", everything(c, encodings=False), want)
+    with ctx.conn(srv) as c:
+        c.command("BGREWRITEAOF")
+        ctx.check("smaller", wait_until(lambda: persistence_info(c)["aof_last_rewrite_time_sec"] != "-1" and persistence_info(c)["aof_rewrite_in_progress"] == "0", 10.0))
+        before = persistence_info(c)
+        for i in range(8000):
+            c.send(resp("SET", "again", "y" * 100))
+        for i in range(8000):
+            c.read_reply_raw()
+        ctx.check("automatic", wait_until(lambda: int(persistence_info(c)["aof_rewrites"]) > int(before["aof_rewrites"]), 10.0), repr(persistence_info(c)))
+        wait_until(lambda: persistence_info(c)["aof_rewrite_in_progress"] == "0", 10.0)
+        ctx.check("smaller", os.path.getsize(log) < int(before["aof_current_size"]) + 500000 and os.listdir(d) == ["a.aof"], f"{os.path.getsize(log)} {os.listdir(d)}")
+        # A rewrite that fails leaves the log as it is.
+        os.mkdir(log + ".rewrite")
+        c.command("BGREWRITEAOF")
+        ctx.check("failed", wait_until(lambda: persistence_info(c)["aof_last_bgrewrite_status"] == "err", 10.0))
+        c.command("SET", "still", "here")
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=log, extra_args=flags)
+    with ctx.conn(srv) as c:
+        got = c.command("GET", "still")[0]
+        ctx.check("failed", got == b"$4\r\nhere\r\n", repr(got))
+        os.rmdir(log + ".rewrite")
+    ctx.check("mode", os.stat(log).st_mode & 0o777 == 0o600, oct(os.stat(log).st_mode))
+    srv.signal_and_wait(signal.SIGTERM, 5.0)
+
+    # Someone who comes from a snapshot keeps the data, and from then on it is in the log.
+    d2 = os.path.join(ctx.tmpdir, "switch")
+    os.mkdir(d2)
+    srv = ctx.start_redis(in_dir(d2))
+    with ctx.conn(srv) as c:
+        c.command("SET", "from", "redis")
+        c.command("SAVE")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    log = os.path.join(d2, "b.aof")
+    srv = ctx.start_pulse(aof=log, extra_args=in_dir(d2))
+    with ctx.conn(srv) as c:
+        c.command("SET", "more", 1)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    os.remove(os.path.join(d2, "dump.rdb"))
+    with ctx.conn(ctx.start_pulse(aof=log, extra_args=in_dir(d2))) as c:
+        got = c.command("MGET", "from", "more")[0]
+        ctx.check("switch", got == b"*2\r\n$5\r\nredis\r\n$1\r\n1\r\n", repr(got))
+    with ctx.conn(ctx.start_pulse()) as c:
+        got = c.command("BGREWRITEAOF")[0]
+        ctx.check("replies", got.startswith(b"-ERR there is no append-only file"), repr(got))
 
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ Pulse is a small in-memory data store that speaks the Redis protocol. It is writ
 - **Works with Redis clients.** Pulse speaks RESP2 and RESP3, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it.
 - **Behaves like Redis 8.12.2.** It has [221 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, places, HyperLogLog and keys. We send the same bytes to both servers and compare the replies.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
-- **Survives a restart if you ask.** `--aof <path>` writes every change to an append-only file and replays it on startup.
+- **Survives a restart.** Pulse saves snapshots like Redis does, and reads the `dump.rdb` of a Redis server. `--aof <path>` also writes every change to an append-only file.
 - **Bounded input.** A request can't be larger than 64 MiB or carry more than 1,048,576 arguments, and before a client logs in no more than 10 of 16 KiB. A malformed request gets an error and that connection closes.
 - **Any bytes.** Keys and values can hold any byte, including zero bytes and newlines.
 
@@ -51,7 +51,7 @@ redis-cli GET greeting
 redis-cli TTL greeting
 ```
 
-Press Ctrl+C to stop it. With `--aof` on, Pulse writes everything to disk before it exits.
+Press Ctrl+C to stop it. Pulse writes everything to disk before it exits, and loads it again when it starts in the same directory. Use `--save ""` for no snapshots.
 
 ## Options
 
@@ -100,7 +100,8 @@ A case is one request or a short series, in RESP2 and RESP3. The 2 that differ n
 These work, but we have not compared them with Redis in the same depth yet:
 
 - Keyspace events
-- Server: `COMMAND`, `CONFIG`, `DBSIZE`, `HOTKEYS`, `INFO`, `LATENCY`, `MEMORY`, `MONITOR`, `SLOWLOG`, `TIME`, `SHUTDOWN`, and part of `DEBUG`
+- Server: `COMMAND`, `CONFIG`, `DBSIZE`, `HOTKEYS`, `INFO`, `LATENCY`, `MEMORY`, `MONITOR`, `SLOWLOG`, `TIME`, and part of `DEBUG`
+- Persistence: `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN`
 
 Pulse answers any other Redis command with `ERR Pulse does not support '<name>' yet`.
 
@@ -108,7 +109,25 @@ A key that has expired is removed when a command touches it. A periodic sweep re
 
 ## Persistence
 
+### Snapshots
+
+Pulse keeps its data in `dump.rdb`, in the format of Redis 8.12.2. It loads the file when it starts, and Redis can load what Pulse saved. By default it saves when 1 key changed in an hour, 100 in 5 minutes or 10,000 in a minute, as Redis does, and when it stops. `--save`, `--dir` and `--dbfilename` change that. `SAVE`, `BGSAVE`, `LASTSAVE` and `SHUTDOWN` work too.
+
+To move from Redis, stop it with `SHUTDOWN SAVE` and start Pulse with `--dir` set to the directory of its `dump.rdb`. Pulse loads all types except vector sets, arrays, functions and hash templates. When a file holds one of those, or is damaged, Pulse says so and doesn't start, so that it never replaces that file with less.
+
+A save in the background runs in a child process, and clients only wait while Pulse makes that process. With 1,000,000 keys of about 70 bytes the longest wait we saw was 9 ms, and 13 ms with Redis. The new file gets its name only when it is complete and on disk, so a crash or a full disk leaves the old one as it was. When a save fails, Pulse refuses writes until one succeeds, as Redis does (`stop-writes-on-bgsave-error`).
+
+| 1,000,000 keys | Pulse | Redis |
+|---|---:|---:|
+| `SAVE` | 0.7 s | 1.6 s |
+| Load at startup | 0.6 s | 1.2 s |
+| Size of the file | 47 MB | 48 MB |
+
+### Append-only file
+
 With `--aof`, Pulse appends each batch of changes to the file before it sends the replies, and calls `fsync` about once a second. A crash of Pulse alone should lose nothing it has confirmed. A power cut can lose about the last second. If the last request in the file was cut short, Pulse drops it and says so on startup. If the file is damaged earlier than that, Pulse refuses to start. A damaged length that points past the end of the file looks like a cut-short request, so everything after it is dropped. Expiry times are stored as absolute times, so a key keeps its deadline across a restart.
+
+`BGREWRITEAOF` makes the file as short as it can be, while clients go on. Pulse also does that by itself when the file is over 64 MB and twice as long as after the last time (`auto-aof-rewrite-min-size`, `auto-aof-rewrite-percentage`). With `--aof` the snapshot is only read when the append-only file is empty, and its keys then go into that file.
 
 ## Benchmarks
 
@@ -192,7 +211,7 @@ python3 tests/integration.py --pulse ./pulse --network io_uring
 python3 tests/integration.py --pulse ./pulse --network epoll
 ```
 
-The integration tests need Python 3, and `redis-server` and `redis-cli` 8.12.2. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts with `--aof`, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone. [`tests/compat`](tests/compat/README.md) holds the larger comparison behind the table under [Commands](#commands).
+The integration tests need Python 3, and `redis-server` and `redis-cli` 8.12.2. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts, crashes during a save, files that go from Redis to Pulse and back, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone. [`tests/compat`](tests/compat/README.md) holds the larger comparison behind the table under [Commands](#commands).
 
 The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client can send, read, half-close and reset while the kernel's buffers fill and drain. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
 
@@ -210,6 +229,8 @@ This is a proof for small cases only: one client that sends four inline `INCR` c
 | [`src/cmd.blood`](src/cmd.blood), `src/cmd_*.blood` | Command checks and dispatch, and one file per command group |
 | [`src/table.blood`](src/table.blood) | Every Redis 8.12.2 command, generated by `tools/gen_table.py` |
 | [`src/aof.blood`](src/aof.blood) | Append-only file |
+| [`src/snapshot.blood`](src/snapshot.blood) | Writing and loading `dump.rdb` |
+| [`src/save.blood`](src/save.blood) | When to save, and the child processes that do it |
 | [`src/server.blood`](src/server.blood) | Clients and the epoll loop |
 | [`src/uring.blood`](src/uring.blood) | The `io_uring` loop |
 | [`src/track.blood`](src/track.blood) | `CLIENT TRACKING`: who read which key, and telling them when it changes |
