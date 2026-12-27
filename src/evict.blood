@@ -56,6 +56,7 @@ fn same_pool(a: Kind, b: Kind) -> bool {
 
 /// What `held` has for the value at `id` of its pool.
 fn counted(db: Db, kind: Kind, id: u32) -> u64 {
+    if id == FOLDED { return 0 }
     match kind {
         .Str | .Array | .Json => 0,
         .List => db.lists.at[id].counted,
@@ -78,6 +79,7 @@ fn counted_step(db: Db, kind: Kind, id: u32) -> u8 {
 
 /// The memory that a value takes now, without what is in its key's entry.
 fn value_size(db: Db, kind: Kind, id: u32) -> u64 {
+    if id == FOLDED { return 0 }
     match kind {
         .Str | .Array | .Json => 0,
         .List => std.mem.size_of<List>() + db.lists.at[id].items.size(db.lists.at[id].bytes),

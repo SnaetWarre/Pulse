@@ -131,7 +131,7 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
         } else { return pulse.cmd.reply_syntax(mut out) }
         i += 1
     }
-    let exists = ctx.db.look_any(k, now) is .Some(_)
+    let exists = ctx.db.exists(k, now)
     let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_of(k, now) } else { .None }
     if exists && !replace { return pulse.cmd.fail_with(mut out, "BUSYKEY Target key name already exists.") }
     let at = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return pulse.cmd.reply_not_integer(mut out)

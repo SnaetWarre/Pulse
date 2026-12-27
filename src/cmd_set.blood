@@ -79,6 +79,11 @@ priv fn add(mut ctx: pulse.ctx.Ctx, id: u32, member: [u8]) -> bool {
 @inline(always)
 priv fn open(mut ctx: pulse.ctx.Ctx, k: [u8], n: u64, now: i64) -> u32 fails { pulse.db.WrongType } {
     if pulse.cmd_hash.look_live(mut ctx, k, .Set, now)? is .Some(f) { return f.id }
+    fresh(mut ctx, k, n, now)?
+}
+
+/// `open` for a key that is missing.
+priv fn fresh(mut ctx: pulse.ctx.Ctx, k: [u8], n: u64, now: i64) -> u32 fails { pulse.db.WrongType } {
     let id = ctx.db.make(k, .Set, now)?.id
     if n > ctx.set_max_ints {
         ctx.db.hashes.at[id].ints = false
@@ -89,9 +94,20 @@ priv fn open(mut ctx: pulse.ctx.Ctx, k: [u8], n: u64, now: i64) -> u32 fails { p
 
 fn cmd_sadd(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let id = open(mut ctx, k, p.argc() - 2u64, now)?
     let added: i64 = 0
-    for i in 2..p.argc() {
+    let first: u64 = 2
+    let found = pulse.cmd_hash.glance_live(mut ctx, k, .Set, now)?
+    let id = if found is .Some(f) { f.id } else { fresh(mut ctx, k, p.argc() - 2u64, now)? }
+    if id == pulse.db.FOLDED {
+        let entry = if found is .Some(f) { f.entry } else { 0 }
+        // A folded set of integers takes more of them as it is.
+        while first < p.argc() && ctx.db.folded_add(entry, p.arg(buf, first), ctx.set_max_ints) is .Some(new) {
+            if new { added += 1 }
+            first += 1
+        }
+        if first < p.argc() { id = open(mut ctx, k, p.argc() - 2u64, now)? }
+    }
+    for i in first..p.argc() {
         if add(mut ctx, id, p.arg(buf, i)) { added += 1 }
     }
     if added > 0i64 {
@@ -176,10 +192,10 @@ priv fn drop_empty(mut ctx: pulse.ctx.Ctx, k: [u8], id: u32, now: i64) -> bool {
 }
 
 fn cmd_smismember(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let found = pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)?
+    let found = pulse.cmd_hash.glance_live(mut ctx, p.arg(buf, 1), .Set, now)?
     pulse.resp.array(mut out, p.argc() - 2u64)
     for i in 2..p.argc() {
-        let there = if found is .Some(f) { ctx.db.hashes.at[f.id].map.contains(p.arg(buf, i)) } else { false }
+        let there = if found is .Some(f) { ctx.db.hash_has(f, p.arg(buf, i)) } else { false }
         pulse.resp.integer(mut out, if there { 1 } else { 0 })
     }
     .Continue
@@ -199,12 +215,23 @@ priv fn reply_all(ctx: pulse.ctx.Ctx, id: u32, mut out: std.bytes.Bytes) {
 }
 
 fn cmd_smembers(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let .Some(f) = pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? else {
+    let .Some(f) = pulse.cmd_hash.glance_live(mut ctx, p.arg(buf, 1), .Set, now)? else {
         pulse.resp.set(mut out, ses.resp, 0)
         return .Continue
     }
-    pulse.resp.set(mut out, ses.resp, ctx.db.hashes.at[f.id].map.len())
-    reply_all(ctx, f.id, mut out)
+    pulse.resp.set(mut out, ses.resp, ctx.db.hash_len(f))
+    if f.id != pulse.db.FOLDED { reply_all(ctx, f.id, mut out); return .Continue }
+    if ctx.db.folded_ints(f.entry) {
+        let text = std.bytes.Bytes.with_capacity(24)
+        for v in ctx.db.folded_sorted(f.entry) {
+            text.clear()
+            text.push_i64(v)
+            pulse.resp.bulk(mut out, text.view_of())
+        }
+        return .Continue
+    }
+    let at: u64 = 0
+    while ctx.db.hash_next(f, mut at) is .Some((member, _)) { pulse.resp.bulk(mut out, member) }
     .Continue
 }
 

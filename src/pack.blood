@@ -23,6 +23,11 @@ pub struct Pack {
 @inline(always)
 pub fn Pack.len(p: Pack) -> u64 { p.index.len() }
 
+/// An empty one with room for `n` entries that take `bytes` in `data`.
+pub fn Pack.sized(n: u64, bytes: u64) -> Pack {
+    Pack { data: Vec.with_capacity(block(bytes)), index: Vec.with_capacity(block(n * 4) / 4) }
+}
+
 /// How much memory the buffers take.
 pub fn Pack.held(p: Pack) -> u64 { pulse.dict.block_size(p.data.cap()) + pulse.dict.block_size(p.index.cap() * 4) }
 
