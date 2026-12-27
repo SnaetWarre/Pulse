@@ -4286,7 +4286,6 @@ def log_rewrite(ctx):
     with ctx.conn(srv) as c:
         got = c.command("GET", "still")[0]
         ctx.check("failed", got == b"$4\r\nhere\r\n", repr(got))
-        os.rmdir(log + ".rewrite")
     ctx.check("mode", os.stat(log).st_mode & 0o777 == 0o600, oct(os.stat(log).st_mode))
     srv.signal_and_wait(signal.SIGTERM, 5.0)
 

@@ -182,7 +182,7 @@ test "a rewritten log has the same keys and the changes since" {
             false
         } catch {
             Broken { .. } => true,
-            _ => false,
+            pulse.aof.Corrupt { .. } | std.sys.IoError { .. } => false,
         }
         assert refused
     }
