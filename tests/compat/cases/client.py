@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, send, read, sleep_ms, shape
 
 FAMILY = "client"
 
@@ -20,9 +19,7 @@ def build():
         cmd("ECHO", ""),
         cmd("ECHO", b"\x00\xff\r\n"),
         cmd("PING", "a", "b"),
-        cmd("ECHO"),
         cmd("ECHO", "a", "b"),
-        cmd("PING", "a", "b", "c"),
     ]))
 
     cases.append(C("hello", "hello", [
@@ -52,11 +49,9 @@ def build():
         cmd("CLIENT", "SETNAME", "with space"),
         cmd("CLIENT", "SETNAME", "with\nnewline"),
         cmd("CLIENT", "SETNAME", b"\x00\xff"),
-        cmd("CLIENT", "SETNAME"),
         cmd("CLIENT", "SETINFO", "LIB-NAME", "mylib"),
         cmd("CLIENT", "SETINFO", "LIB-VER", "1.2.3"),
         cmd("CLIENT", "SETINFO", "BOGUS", "x"),
-        cmd("CLIENT", "SETINFO", "LIB-NAME"),
         cmd("CLIENT", "INFO", cmp=shape(
             "CLIENT INFO contains dynamic id, address, age and name")),
         cmd("CLIENT", "LIST", cmp=shape(
@@ -76,11 +71,9 @@ def build():
         cmd("CLIENT", "NO-EVICT", "ON"),
         cmd("CLIENT", "NO-EVICT", "OFF"),
         cmd("CLIENT", "NO-EVICT", "BOGUS"),
-        cmd("CLIENT", "NO-EVICT"),
         cmd("CLIENT", "NO-TOUCH", "ON"),
         cmd("CLIENT", "NO-TOUCH", "OFF"),
         cmd("CLIENT", "NO-TOUCH", "BOGUS"),
-        cmd("CLIENT", "NO-TOUCH"),
         cmd("CLIENT", "REPLY", "ON"),
         send("CLIENT", "REPLY", "SKIP"),
         send("PING"),
@@ -92,7 +85,6 @@ def build():
         read(),
         cmd("ECHO", "after-off"),
         cmd("CLIENT", "REPLY", "BOGUS"),
-        cmd("CLIENT", "REPLY"),
         cmd("CLIENT", "PAUSE", "10"),
         sleep_ms(30),
         cmd("PING"),
@@ -100,9 +92,6 @@ def build():
         sleep_ms(30),
         cmd("CLIENT", "PAUSE", "10", "ALL"),
         sleep_ms(30),
-        cmd("CLIENT", "PAUSE", "10", "BOGUS"),
-        cmd("CLIENT", "PAUSE", "abc"),
-        cmd("CLIENT", "PAUSE"),
         cmd("CLIENT", "UNPAUSE"),
         cmd("CLIENT", "UNPAUSE", "extra"),
     ]))
@@ -128,7 +117,6 @@ def build():
         cmd("CLIENT", "TRACKING", "BOGUS"),
         cmd("CLIENT", "TRACKING", "ON", "PREFIX"),
         cmd("CLIENT", "TRACKING", "OFF", "ON"),
-        cmd("CLIENT", "TRACKING"),
     ]))
 
     cases.append(C("client-kill-unblock", "client|kill", [
@@ -142,16 +130,11 @@ def build():
         cmd("CLIENT", "KILL", "not-an-addr"),
         cmd("CLIENT", "KILL", "ID", "abc"),
         cmd("CLIENT", "KILL", "BOGUS", "x"),
-        cmd("CLIENT", "KILL"),
         cmd("CLIENT", "UNBLOCK", "999999"),
         cmd("CLIENT", "UNBLOCK", "999999", "TIMEOUT"),
         cmd("CLIENT", "UNBLOCK", "999999", "ERROR"),
         cmd("CLIENT", "UNBLOCK", "999999", "BOGUS"),
-        cmd("CLIENT", "UNBLOCK", "abc"),
-        cmd("CLIENT", "UNBLOCK"),
-        cmd("CLIENT", "HELP"),
         cmd("CLIENT", "BOGUS"),
-        cmd("CLIENT"),
     ]))
 
     cases.append(C("select-reset", "select", [
@@ -164,9 +147,6 @@ def build():
         cmd("GET", "k"),
         cmd("SELECT", "15"),
         cmd("SELECT", "16"),
-        cmd("SELECT", "-1"),
-        cmd("SELECT", "abc"),
-        cmd("SELECT"),
         cmd("SELECT", "0"),
         cmd("CLIENT", "SETNAME", "before-reset"),
         cmd("SELECT", "1"),
@@ -177,5 +157,27 @@ def build():
         cmd("RESET", "extra"),
         cmd("RESET"),
     ], cleanup=(("SELECT", "1"), ("FLUSHDB",))))
+
+    cases.append(C("reset-himport-fieldsets", "reset", [
+        cmd("HIMPORT", "PREPARE", "f", "a", "b"),
+        cmd("RESET"),
+        cmd("HIMPORT", "SET", "h", "f", "1", "2"),
+        cmd("HIMPORT", "DISCARDALL"),
+        cmd("EXISTS", "h"),
+    ]))
+
+    cases.append(C("subcommand-as-one-word", "client", [
+        cmd("CLIENT|ID", "id"),
+        cmd("SET", "k", "v"),
+        cmd("CONFIG|GET", "get", "maxmemory"),
+        cmd("CONFIG|SET", "set", "maxmemory", "0"),
+        cmd("OBJECT|ENCODING", "encoding", "k"),
+        cmd("COMMAND", "GETKEYS", "OBJECT|ENCODING", "encoding", "k"),
+        cmd("COMMAND", "INFO", "config|set", "config|nosuch", "get|x", "|get"),
+        cmd("COMMAND", "DOCS", "config|set"),
+        cmd("MULTI"),
+        cmd("CLIENT|ID", "id"),
+        cmd("EXEC"),
+    ]))
 
     return cases

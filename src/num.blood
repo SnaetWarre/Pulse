@@ -155,8 +155,9 @@ pub fn parse_double(d: [u8]) -> Option<f64> {
 }
 
 /// A score range bound, which Redis reads more loosely than a score: leading white space is
-/// skipped, nothing at all is 0, and a number too large or too small for a double is let through.
+/// skipped, a zero byte ends it, nothing at all is 0, and a number too large or too small for a double is let through.
 pub fn parse_bound(s: [u8]) -> Option<f64> {
+    let s = s[0..std.bytes.find_byte(s, 0, s.len(), 0)]
     if s.len() == 0u64 { return .Some(0.0) }
     let i: u64 = 0
     while i < s.len() && (s[i] == ' ' || s[i] >= 9u8 && s[i] <= 13u8) { i += 1 }
@@ -166,7 +167,7 @@ pub fn parse_bound(s: [u8]) -> Option<f64> {
     let at: u64 = if d[0] == '-' || d[0] == '+' { 1 } else { 0 }
     if d.len() > at + 1 && d[at] == '0' && d[at + 1] | 32u8 == 'x' {
         let neg = d[0] == '-'
-        let rv = parse_hex_rval(d, at + 2, neg, 53, -1022, 1023) ?? return .None
+        let rv = parse_hex_rval(d, at + 2, 53, -1022, 1023) ?? return .None
         return .Some(double_from_rval(rv, neg))
     }
     for c in d {
@@ -317,8 +318,6 @@ priv const CACHED_E: [i32; 87] = [
     907i32, 933i32, 960i32, 986i32, 1013i32, 1039i32, 1066i32,
 ]
 
-priv fn cached_e(idx: u64) -> i32 { CACHED_E[idx] }
-
 @overflow(wrap)
 priv fn diy_normalize(f: u64, e: i32) -> Diy {
     let ff = f
@@ -392,13 +391,9 @@ priv fn grisu_round(mut d: Digits, delta: U128, rest0: U128, ten_k: U128, wp_w: 
     }
 }
 
+/// Tells the compiler that `b` is ASCII.
 priv fn push_ascii(mut out: str, b: u8) {
     out.push_byte(b & 127u8)
-}
-
-priv fn push_double_int(mut out: str, x: f64) {
-    let n = x.to_i64()
-    out.push_i64(n)
 }
 
 /// Appends the reference's `d2string` spelling of `x`: a `long long` in [-2^62, 2^62],
@@ -450,7 +445,7 @@ pub fn push_double(mut out: str, x: f64) {
     if idx < 0i64 { idx = 0i64 }
     if idx > 86i64 { idx = 86i64 }
     let uidx = idx.to_u64()
-    let cmk = Diy { f: CACHED_F[uidx], e: cached_e(uidx) }
+    let cmk = Diy { f: CACHED_F[uidx], e: CACHED_E[uidx] }
     let K0: i64 = -(-348i64 + (uidx << 3u64).to_i64())
 
     let W = diy_mul(w, cmk)
@@ -934,30 +929,18 @@ priv fn hex_val(c: u8) -> i32 {
     -1i32
 }
 
-@derive(Copy)
-priv struct HexParsed {
-    ok: bool
-    neg: bool
-    zero: bool
-    rv: RVal
-    sticky: bool
-}
-
 /// Parses hex mantissa/exponent starting after `0x` for a float of `prec`, `emin`, `emax`.
 @overflow(wrap)
-priv fn parse_hex_rval(d: [u8], start: u64, neg: bool, prec: u64, emin: i32, emax: i32) -> Option<RVal> {
+priv fn parse_hex_rval(d: [u8], start: u64, prec: u64, emin: i32, emax: i32) -> Option<RVal> {
     let n = d.len()
     let i: u64 = start
     let mant = big_zero()
     let seen_dot: bool = false
     let started: bool = false
     let kept: u64 = 0u64
-    let dig_count: u64 = 0u64
     let dropped: u64 = 0u64
     let dropped_nz: bool = false
     let frac: u64 = 0u64
-    let first_nz_idx: u64 = 0u64
-    let total_nibbles: u64 = 0u64
     let hex_digits: u64 = 0u64
     while i < n {
         let c = d[i]
@@ -985,9 +968,6 @@ priv fn parse_hex_rval(d: [u8], start: u64, neg: bool, prec: u64, emin: i32, ema
             dropped += 1u64
             if h != 0i32 { dropped_nz = true }
         }
-        let _ = dig_count
-        let _ = first_nz_idx
-        let _ = total_nibbles
         i += 1u64
     }
     if hex_digits == 0u64 { return .None }
@@ -1030,12 +1010,11 @@ priv fn parse_hex_rval(d: [u8], start: u64, neg: bool, prec: u64, emin: i32, ema
         den.shl_bits((-e2).to_u64())
     }
     let rv = round_ratio(num, den, dropped_nz, prec, emin, emax)
-    let _ = neg
     .Some(rv)
 }
 
 priv fn parse_hex_double(d: [u8], i: u64, neg: bool) -> Option<f64> {
-    let .Some(rv) = parse_hex_rval(d, i, neg, 53u64, -1022i32, 1023i32) else { return .None }
+    let .Some(rv) = parse_hex_rval(d, i, 53u64, -1022i32, 1023i32) else { return .None }
     if rv.kind == 2u8 { return .None }
     if rv.kind == 0u8 {
         // Hex input that underflows to zero (nonzero mantissa) is rejected; 0x0 is zero.
@@ -1064,6 +1043,9 @@ const EXT_EMAX: i32 = 16383
 const EXT_PREC: u64 = 64u64
 const MAX_DEC_DIGITS: u64 = 12000u64
 
+/// The largest finite value.
+pub fn Ext.largest() -> Ext { Ext { neg: false, exp: EXT_EMAX, sig: std.u64.MAX, kind: 1u8 } }
+
 pub fn Ext.zero(neg: bool) -> Ext { Ext { neg, exp: 0i32, sig: 0u64, kind: 0u8 } }
 
 pub fn Ext.is_zero(x: Ext) -> bool { x.kind == 0u8 }
@@ -1072,24 +1054,58 @@ pub fn Ext.is_finite(x: Ext) -> bool { x.kind <= 1u8 }
 
 pub fn Ext.is_nan(x: Ext) -> bool { x.kind == 3u8 }
 
+/// 1000 times `x`, rounded up to a whole number. The product is a long double too, as in Redis, so
+/// it is rounded first. Outside of an i64 it is the nearest one.
+@overflow(wrap)
+pub fn Ext.thousandfold(x: Ext) -> i64 {
+    if x.kind == 0u8 { return 0 }
+    let far: i64 = if x.neg { std.i64.MIN } else { std.i64.MAX }
+    if x.kind != 1u8 || x.exp >= 63 { return far }
+    // Less than a thousandth of what counts.
+    if x.exp < -63 { return if x.neg { 0 } else { 1 } }
+    // The product as `hi` times 2^64 and `lo`.
+    let upper = (x.sig >> 32) * 1000
+    let lo = x.sig * 1000
+    let hi = (upper + (((x.sig & 0xffff_ffff) * 1000) >> 32)) >> 32
+    // `hi` has 9 or 10 bits, as the top bit of `sig` is set.
+    let drop: u64 = if hi >= 512 { 10 } else { 9 }
+    let sig = (hi << (64 - drop)) | (lo >> drop)
+    let rest = lo & ((1u64 << drop) - 1)
+    let half = 1u64 << (drop - 1)
+    let shift = 63i64 - x.exp.to_i64() - drop.to_i64()
+    if rest > half || rest == half && sig & 1 == 1 {
+        sig += 1
+        if sig == 0 {
+            sig = 1u64 << 63
+            shift -= 1
+        }
+    }
+    if shift <= 0 { return far }
+    if shift >= 64 { return if x.neg { 0 } else { 1 } }
+    let by = shift.to_u64()
+    let whole = (sig >> by).to_i64()
+    if x.neg { return -whole }
+    if sig & ((1u64 << by) - 1) != 0 && whole != far { whole + 1 } else { whole }
+}
+
 /// Parses a long double exactly as INCRBYFLOAT accepts one: no spaces, nan rejected, inf
 /// accepted, hex floats accepted, decimal literals that overflow to infinity or underflow to
 /// zero rejected (zero mantissa accepted). `None` is the "value is not a valid float" case.
 @overflow(wrap)
 pub fn parse_ext(d: [u8]) -> Option<Ext> {
     let n = d.len()
-    if n == 0u64 { return .None }
+    // Redis has room for 5,119 characters.
+    if n == 0u64 || n >= 5120u64 { return .None }
     let i: u64 = 0u64
     let neg = d[0] == 45u8
     if d[0] == 45u8 || d[0] == 43u8 { i = 1u64 }
     if i == n { return .None }
     if is_alpha(d[i]) {
-        let .Some(v) = parse_inf(d, i, neg) else { return .None }
-        let _ = v
+        if parse_inf(d, i, neg) is .None { return .None }
         return .Some(Ext { neg, exp: 0i32, sig: 0u64, kind: 2u8 })
     }
     if i + 1u64 < n && d[i] == 48u8 && (d[i + 1u64] == 120u8 || d[i + 1u64] == 88u8) {
-        let .Some(rv) = parse_hex_rval(d, i + 2u64, neg, EXT_PREC, EXT_EMIN, EXT_EMAX) else { return .None }
+        let .Some(rv) = parse_hex_rval(d, i + 2u64, EXT_PREC, EXT_EMIN, EXT_EMAX) else { return .None }
         if rv.kind == 0u8 {
             // zero mantissa is accepted; underflowed nonzero is rejected
             let z = parse_hex_is_zero_mant(d, i + 2u64)
@@ -1182,7 +1198,6 @@ pub fn parse_ext(d: [u8]) -> Option<Ext> {
 priv fn parse_hex_is_zero_mant(d: [u8], start: u64) -> bool {
     let n = d.len()
     let i: u64 = start
-    let any: bool = false
     let nz: bool = false
     let dot: bool = false
     while i < n {
@@ -1193,12 +1208,10 @@ priv fn parse_hex_is_zero_mant(d: [u8], start: u64) -> bool {
         } else {
             let h = hex_val(c)
             if h < 0i32 { break }
-            any = true
             if h != 0i32 { nz = true }
             i += 1u64
         }
     }
-    let _ = any
     !nz
 }
 
@@ -1218,13 +1231,10 @@ pub fn add_ext(a: Ext, b: Ext) -> Ext {
     // Order by magnitude.
     let big = a
     let small = b
-    let swapped: bool = false
     if big.exp < small.exp || (big.exp == small.exp && big.sig < small.sig) {
         big = b
         small = a
-        swapped = true
     }
-    let _ = swapped
     let neg = big.neg
     let diff: i32 = big.exp - small.exp
     let a128: U128 = u128_shl(u128_of(big.sig), 62u64)
@@ -1274,12 +1284,6 @@ pub fn add_ext(a: Ext, b: Ext) -> Ext {
     if shift <= 0i64 {
         let t = u128_shl(res, (-shift).to_u64())
         q = t.lo
-        // sticky below bit0: if sticky and t.hi==0? value slightly above; ignored except exact tie
-        // (can only matter if shift==0 and lower rounding bits zero)
-        if sticky {
-            // treat as tie-up only if q's discarded? here no discarded bits, sticky below LSB,
-            // which does not change rounding of an exact integer.
-        }
     } else {
         let sh = shift.to_u64()
         let q128 = u128_shr(res, sh)
@@ -1365,13 +1369,11 @@ pub fn push_ext_decimal(mut out: str, x: Ext) {
     while ci < chunks.len() {
         let v = chunks[ci]
         let k: u64 = 0u64
-        let limit: u64 = if ci + 1u64 == chunks.len() { 0u64 } else { 9u64 }
         while k < 9u64 {
             digits.push((v % 10u32).to_u8())
             v = v / 10u32
             k += 1u64
         }
-        let _ = limit
         ci += 1u64
     }
     // Trim leading zeros from the top chunk's padded digits.

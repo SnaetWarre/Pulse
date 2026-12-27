@@ -74,11 +74,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return .Continue
     }
     let queue = std.mem.take(mut ses.multi_queue)
-    ses.multi = false
-    ses.multi_error = false
-    ses.multi_writes = false
-    ses.multi_grows = false
-    ctx.remove_watches(ses.slot)
+    abandon(mut ctx, mut ses)
     let n = queue.len()
     pulse.resp.array(mut out, n)
     // CLIENT REPLY can be one of the commands, so each reply is for the mode at that moment.
@@ -87,6 +83,8 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     ses.in_exec = true
     ses.exec_len = n
     let closed = false
+    let first = ctx.wishes.len()
+    let sent: u64 = 0
     for i in 0..n {
         let args = queue[i].args
         let req = std.bytes.Bytes.with_capacity(64u64)
@@ -98,19 +96,27 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         let step = p2.next(req.view_of())
         if step is .Ready {
             let part = std.bytes.Bytes.with_capacity(64u64)
+            let wishes = ctx.wishes.len()
             let act = pulse.cmd.dispatch_queued(mut ctx, mut ses, p2, req.view_of(), now, mut part)
+            for w in wishes..ctx.wishes.len() { ctx.wishes[w].back = 0 }
             ctx.commands_processed += 1
             ses.traffic.cmds += 1
             // A client that kills itself gets no more replies.
             if closed { continue }
             if act is .Close { closed = true }
             if !skipped && ses.reply_mode == 0 || pulse.cmd.is_confirmation(p2, req.view_of()) {
+                sent += part.len()
+                // How far from the start for now: the end isn't known yet.
+                for w in wishes..ctx.wishes.len() { ctx.wishes[w].back = sent }
                 if silent { ses.loud.push_bytes(part.view_of()) } else { out.push_bytes(part.view_of()) }
             }
             p2.finish()
         }
     }
     ses.in_exec = false
+    for w in first..ctx.wishes.len() {
+        if ctx.wishes[w].back > 0 { ctx.wishes[w].back = sent - ctx.wishes[w].back + pulse.files.OK_LEN }
+    }
     if closed { return .Close }
     .Continue
 }

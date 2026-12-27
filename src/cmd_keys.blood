@@ -40,9 +40,9 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_OBJECT_IDLETIME => object_idletime(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_OBJECT_FREQ => object_freq(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_OBJECT_HELP => object_help(mut ctx, mut ses, p, buf, now, mut out),
-        pulse.table.C_BLESS_SET => cmd_bless_set(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_BLESS_SET => cmd_bless(mut ctx, mut ses, p, buf, now, mut out, true),
         pulse.table.C_BLESS_GET => cmd_bless_get(mut ctx, mut ses, p, buf, now, mut out),
-        pulse.table.C_BLESS_CLEAR => cmd_bless_clear(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_BLESS_CLEAR => cmd_bless(mut ctx, mut ses, p, buf, now, mut out, false),
         pulse.table.C_BLESS_SCAN => cmd_bless_scan(mut ctx, mut ses, p, buf, now, mut out),
         _ => return .None,
     })
@@ -67,7 +67,7 @@ fn cmd_del(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
 fn cmd_exists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let count: i64 = 0
     for i in 1..p.argc() {
-        if ctx.db.find(p.arg(buf, i), now) is .Some(_) { count += 1 }
+        if ctx.db.peek(p.arg(buf, i), now) is .Some(_) { count += 1 }
     }
     pulse.resp.integer(mut out, count)
     .Continue
@@ -147,6 +147,8 @@ fn cmd_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
             typ = .Some(p.arg(buf, i + 1u64))
             i += 2u64
+        } else if pulse.cmd.name_is(o, "NOVALUES") {
+            return pulse.cmd.fail_with(mut out, "ERR NOVALUES option can only be used in HSCAN")
         } else {
             return pulse.cmd.reply_syntax(mut out)
         }
@@ -165,6 +167,10 @@ fn cmd_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         }
         hits.push(idx)
     }
+    reply_scan(ctx, next, hits, mut out)
+}
+
+priv fn reply_scan(ctx: pulse.ctx.Ctx, next: u64, hits: Vec<u64>, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let nb = std.bytes.Bytes.new()
     nb.push_u64(next)
     pulse.resp.array(mut out, 2u64)
@@ -189,6 +195,7 @@ fn cmd_randomkey(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
 fn cmd_rename(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, nx: bool) -> pulse.cmd.Action {
     let src = p.arg(buf, 1)
     let dst = p.arg(buf, 2)
+    let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_of(dst, now) } else { .None }
     let res = if nx { ctx.db.rename_key_nx(src, dst, now) } else { ctx.db.rename_key(src, dst, now) }
     match res {
         .Missing => return pulse.cmd.fail_with(mut out, "ERR no such key"),
@@ -203,6 +210,7 @@ fn cmd_rename(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         ctx.changed(dst)
         ctx.event(pulse.ctx.EV_GENERIC, "rename_from", src)
         ctx.event(pulse.ctx.EV_GENERIC, "rename_to", dst)
+        tell_over(mut ctx, ctx.db.active, dst, was, now)
     }
     if nx {
         pulse.resp.integer(mut out, 1)
@@ -210,6 +218,13 @@ fn cmd_rename(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         pulse.resp.simple(mut out, "OK")
     }
     .Continue
+}
+
+/// Tells subscribers that RENAME or COPY replaced the value of `k`, which was of type `was`.
+pub fn tell_over(mut ctx: pulse.ctx.Ctx, db: u64, k: [u8], was: Option<pulse.db.Kind>, now: i64) {
+    if was is .None { return }
+    ctx.event_in(db, pulse.ctx.EV_OVER, "overwritten", k)
+    if ctx.db.kind_in(db, k, now) != was { ctx.event_in(db, pulse.ctx.EV_RETYPED, "type_changed", k) }
 }
 
 fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
@@ -240,6 +255,7 @@ fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     if dest_db == ctx.db.active && src.eq(dst) {
         return pulse.cmd.fail_with(mut out, "ERR source and destination objects are the same")
     }
+    let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_in(dest_db, dst, now) } else { .None }
     let res = ctx.db.copy_key(src, dst, dest_db, replace, now)
     match res {
         .OutOfRange => return pulse.cmd.fail_with(mut out, "ERR DB index is out of range"),
@@ -252,6 +268,7 @@ fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     }
     ctx.changed_in(dest_db, dst)
     ctx.event_in(dest_db, pulse.ctx.EV_GENERIC, "copy_to", dst)
+    tell_over(mut ctx, dest_db, dst, was, now)
     pulse.resp.integer(mut out, 1)
     .Continue
 }
@@ -409,8 +426,13 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         i += 1
     }
 
-    let (kind, id) = ctx.db.look_any(p.arg(buf, 1), now) ?? (pulse.db.Kind.List, NO_VALUE)
-    if kind == .Set && pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .None { id = NO_VALUE }
+    let (kind, id) = (pulse.db.Kind.List, NO_VALUE)
+    if ctx.db.kind_of(p.arg(buf, 1), now) == .Some(.Set) {
+        if pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .Some(f) { kind = .Set; id = f.id }
+    } else if ctx.db.look_any(p.arg(buf, 1), now) is .Some((k, i)) {
+        kind = k
+        id = i
+    }
     let n: u64 = if id == NO_VALUE { 0 } else {
         match kind {
             .List => ctx.db.lists.at[id].items.len(),
@@ -545,7 +567,7 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         for v in stored { pulse.cmd_list.list_push_copy(mut ctx, f.id, v, false, cfg) }
         ctx.changed(dest)
         ctx.event(pulse.ctx.EV_LIST, "sortstore", dest)
-    } else if ctx.db.remove(dest, now) {
+    } else if ctx.db.clear_key(dest) {
         ctx.changed(dest)
         ctx.event(pulse.ctx.EV_GENERIC, "del", dest)
     }
@@ -557,15 +579,15 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
 
 /// The TTL family: in units of `unit` ms, and the time itself rather than what is left with `at`.
 fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, unit: i64, at: bool) -> pulse.cmd.Action {
-    let reply: i64 = match ctx.db.expiry(p.arg(buf, 1), now) {
+    let k = p.arg(buf, 1)
+    let _ = ctx.db.peek(k, now)
+    let reply: i64 = match ctx.db.expiry(k, now) {
         .None => -2,
-        .Some(ms) => if ms == 0 {
-            -1
-        } else if at {
-            ms / unit + (if ms % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
-        } else {
+        .Some(0) => -1,
+        .Some(ms) => {
             // Rounded to the nearest unit, as Redis does.
-            (ms - now) / unit + (if (ms - now) % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
+            let left = if at { ms } else { ms - now }
+            left / unit + (if left % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
         },
     }
     pulse.resp.integer(mut out, reply)
@@ -574,6 +596,7 @@ fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
 
 fn cmd_persist(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let had = (ctx.db.expiry(k, now) ?? 0) != 0
     if had {
         let _ = ctx.db.set_expiry(k, 0, now)
@@ -621,66 +644,36 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         return pulse.cmd.reply_not_integer(mut out)
     }
     let .Some(expire_ms) = when(n, unit, at, now) else {
-        let b = std.bytes.Bytes.new()
-        b.push_str("ERR invalid expire time in '")
-        b.push_str(name)
-        b.push_str("' command")
-        pulse.resp.error(mut out, b.view_of())
-        return .Continue
+        return pulse.cmd_hash.fail_invalid_expire(mut out, name)
     }
     let past = expire_ms <= now
     if ctx.replay && (!at || past) { return pulse.cmd.reply_syntax(mut out) }
     let k = p.arg(buf, 1)
-    let .Some(old) = ctx.db.expiry(k, now) else {
+    let .Some(i) = ctx.db.visit(k, now) else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
-    if nx && old != 0i64 {
+    let old = ctx.db.entries[i].expire_ms
+    if nx && old != 0 || xx && old == 0 || gt && (old == 0 || expire_ms <= old) || lt && old != 0 && expire_ms >= old {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
-    if xx && old == 0i64 {
-        pulse.resp.integer(mut out, 0)
-        return .Continue
-    }
-    if gt {
-        if old == 0i64 || expire_ms <= old {
-            pulse.resp.integer(mut out, 0)
-            return .Continue
-        }
-    }
-    if lt {
-        if old != 0i64 && expire_ms >= old {
-            pulse.resp.integer(mut out, 0)
-            return .Continue
-        }
-    }
+    ctx.prop_start()
     if past {
-        if ctx.db.remove(k, now) {
-            ctx.prop_start()
-            ctx.prop_array(2)
-            ctx.prop_bulk("DEL")
-            ctx.prop_bulk(k)
-            ctx.changed(k)
-            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-            pulse.resp.integer(mut out, 1)
-        } else {
-            pulse.resp.integer(mut out, 0)
-        }
-        return .Continue
-    }
-    if ctx.db.set_expiry(k, expire_ms, now) {
-        ctx.prop_start()
+        let _ = ctx.db.remove(k, now)
+        ctx.prop_array(2)
+        ctx.prop_bulk("DEL")
+        ctx.prop_bulk(k)
+    } else {
+        let _ = ctx.db.set_expiry(k, expire_ms, now)
         ctx.prop_array(3)
         ctx.prop_bulk("PEXPIREAT")
         ctx.prop_bulk(k)
         ctx.prop_i64(expire_ms)
-        ctx.changed(k)
-        ctx.event(pulse.ctx.EV_GENERIC, "expire", k)
-        pulse.resp.integer(mut out, 1)
-    } else {
-        pulse.resp.integer(mut out, 0)
     }
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_GENERIC, if past { "del" } else { "expire" }, k)
+    pulse.resp.integer(mut out, 1)
     .Continue
 }
 
@@ -706,8 +699,10 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 }
 
 fn cmd_type(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.db.kind_of(p.arg(buf, 1), now) is .Some(k) {
-        pulse.resp.simple(mut out, pulse.db.kind_name(k))
+    let k = p.arg(buf, 1)
+    let _ = ctx.db.peek(k, now)
+    if ctx.db.kind_of(k, now) is .Some(kind) {
+        pulse.resp.simple(mut out, pulse.db.kind_name(kind))
     } else {
         pulse.resp.simple(mut out, "none")
     }
@@ -729,7 +724,7 @@ fn object_encoding(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 }
 
 fn object_refcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.db.find(p.arg(buf, 2), now) is .Some(_) {
+    if ctx.db.inspect(p.arg(buf, 2), now) is .Some(_) {
         pulse.resp.integer(mut out, 1)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -739,7 +734,7 @@ fn object_refcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn object_idletime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
-    if ctx.db.find(k, now) is .None {
+    if ctx.db.inspect(k, now) is .None {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
@@ -753,7 +748,7 @@ fn object_idletime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn object_freq(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
-    if ctx.db.find(k, now) is .None {
+    if ctx.db.inspect(k, now) is .None {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
@@ -784,38 +779,22 @@ fn object_help(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         "    Print this help.",
     ]
     pulse.resp.array(mut out, lines.len())
-    for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
+    for i in 0..lines.len() { pulse.resp.simple(mut out, lines[i]) }
     .Continue
 }
 
 // ---------------------------------------------------------------------------
 // BLESS
 
-fn cmd_bless_set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+fn cmd_bless(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, set: bool) -> pulse.cmd.Action {
     let tok = p.arg(buf, 3)
     if !pulse.cmd.name_is(tok, "NO-EVICT") { return pulse.cmd.reply_syntax(mut out) }
     let k = p.arg(buf, 2)
-    let res = ctx.db.bless_key(k, now)
+    let res = if set { ctx.db.bless_key(k, now) } else { ctx.db.unbless_key(k, now) }
     if res is .None { return pulse.cmd.fail_with(mut out, "ERR no such key") }
     if res == .Some(true) {
         ctx.changed(k)
-        ctx.event(pulse.ctx.EV_GENERIC, "bless", k)
-        pulse.resp.integer(mut out, 1)
-    } else {
-        pulse.resp.integer(mut out, 0)
-    }
-    .Continue
-}
-
-fn cmd_bless_clear(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let tok = p.arg(buf, 3)
-    if !pulse.cmd.name_is(tok, "NO-EVICT") { return pulse.cmd.reply_syntax(mut out) }
-    let k = p.arg(buf, 2)
-    let res = ctx.db.unbless_key(k, now)
-    if res is .None { return pulse.cmd.fail_with(mut out, "ERR no such key") }
-    if res == .Some(true) {
-        ctx.changed(k)
-        ctx.event(pulse.ctx.EV_GENERIC, "unbless", k)
+        ctx.event(pulse.ctx.EV_GENERIC, if set { "bless" } else { "unbless" }, k)
         pulse.resp.integer(mut out, 1)
     } else {
         pulse.resp.integer(mut out, 0)
@@ -843,7 +822,7 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     let count: u64 = 10u64
     let i: u64 = 4u64
     if i < argc {
-        if !pulse.cmd.name_is(p.arg(buf, i), "COUNT") || i + 1u64 >= argc {
+        if !pulse.cmd.name_is(p.arg(buf, i), "COUNT") || argc != 6 {
             return pulse.cmd.reply_syntax(mut out)
         }
         let .Some(c) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
@@ -853,8 +832,6 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             return pulse.cmd.fail_with(mut out, "ERR value is out of range, value must between 1 and 9223372036854775807")
         }
         count = c.to_u64()
-        i += 2u64
-        if i < argc { return pulse.cmd.reply_syntax(mut out) }
     }
     let idxs: Vec<u64> = []
     let next = ctx.db.scan_into(cursor, count, mut idxs)
@@ -866,13 +843,7 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         if flags & pulse.db.KEY_NO_EVICT == 0 { continue }
         hits.push(idx)
     }
-    let nb = std.bytes.Bytes.new()
-    nb.push_u64(next)
-    pulse.resp.array(mut out, 2u64)
-    pulse.resp.bulk(mut out, nb.view_of())
-    pulse.resp.array(mut out, hits.len())
-    for idx in hits { pulse.resp.bulk(mut out, ctx.db.entry_key(idx)) }
-    .Continue
+    reply_scan(ctx, next, hits, mut out)
 }
 
 // ---------------------------------------------------------------------------

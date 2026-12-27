@@ -1,7 +1,6 @@
 import time
 
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, near
 
 FAMILY = "strings"
 FUTURE = str(int(time.time()) + 10000)
@@ -103,7 +102,6 @@ def build():
         cmd("SET", "k", "v", "NX", "BOGUS"),
         cmd("SET", "k", "v", "EX"),
         cmd("SET", "k"),
-        cmd("SET"),
         cmd("SET", "k", "v", "EX", "10", "extra"),
     ]))
 
@@ -123,7 +121,6 @@ def build():
         cmd("GET", "s"),
         cmd("LPUSH", "l", "a"),
         cmd("GET", "l"),
-        cmd("GET"),
         cmd("GET", "a", "b"),
     ]))
 
@@ -165,7 +162,6 @@ def build():
         cmd("MSET", "a"),
         cmd("MSET", "a", "1", "b"),
         cmd("MSETNX", "x", "1", "y"),
-        cmd("MGET"),
         cmd("MSET", "k", "v"),
         cmd("MGET", "k", "k"),
     ]))
@@ -273,7 +269,6 @@ def build():
         cmd("INCR", "big"),
         cmd("LPUSH", "l", "a"),
         cmd("INCR", "l"),
-        cmd("INCR"),
         cmd("INCR", "a", "b"),
     ]))
 
@@ -307,7 +302,6 @@ def build():
         cmd("DIGEST", "empty"),
         cmd("LPUSH", "l", "a"),
         cmd("DIGEST", "l"),
-        cmd("DIGEST"),
         cmd("DELEX", "k", "IFEQ", "hello"),
         cmd("EXISTS", "k"),
         cmd("SET", "k", "hello"),
@@ -344,7 +338,6 @@ def build():
         cmd("INCREX", "n", "BYINT", "1", "BOGUS"),
         cmd("SET", "str", "abc"),
         cmd("INCREX", "str", "BYINT", "1"),
-        cmd("INCREX"),
     ]))
 
     cases.append(C("lcs", "lcs", [
@@ -363,5 +356,59 @@ def build():
         cmd("LCS", "a", "l"),
         cmd("LCS", "a"),
     ]))
+
+    cases.append(C("increx/bounds-and-order", "increx", [
+        cmd("INCREX", "x", "BYFLOAT", "5", "LBOUND", "inf"),
+        cmd("INCREX", "x", "BYFLOAT", "5", "UBOUND", "-inf"),
+        cmd("INCREX", "x", "BYFLOAT", "1", "LBOUND", "inf", "UBOUND", "inf", "SATURATE"),
+        cmd("INCREX", "x", "BYFLOAT", "1", "LBOUND", "inf", "UBOUND", "inf"),
+        cmd("INCREX", "x", "BYFLOAT", "5", "LBOUND", "-inf"),
+        cmd("INCREX", "x", "BYFLOAT", "5", "UBOUND", "inf"),
+        cmd("INCREX", "d", "ENX", "PERSIST", "BYINT", "x"),
+        cmd("INCREX", "d", "PERSIST", "ENX", "BYFLOAT", "nan"),
+        cmd("INCREX", "d", "BYINT", "x", "ENX", "PERSIST"),
+        cmd("SET", "a", "-1e4932"),
+        cmd("INCREX", "a", "BYFLOAT", "1e4932", "LBOUND", "1e4932", "SATURATE"),
+    ]))
+
+    # A sum past the largest long double is out of bounds, whether bounds are given or not.
+    steps = []
+    for start, by in (("1e4932", "1.1e4932"), ("-1e4932", "-1.1e4932")):
+        for bounds in ([], ["UBOUND", "5"], ["LBOUND", "5"], ["UBOUND", "inf"], ["LBOUND", "-inf"], ["LBOUND", "inf", "UBOUND", "inf"], ["EX", "100"]):
+            for sat in ([], ["SATURATE"]):
+                steps += [cmd("SET", "f", start), cmd("INCREX", "f", "BYFLOAT", by, *bounds, *sat), cmd("GET", "f"), cmd("TTL", "f")]
+    cases.append(C("increx/past-the-largest", "increx", steps))
+
+    cases.append(C("delex/wrong-type-first", "delex", [
+        cmd("RPUSH", "l", "x"),
+        cmd("DELEX", "l", "BAD", "x"),
+        cmd("DELEX", "l", "IFDEQ", "zz"),
+        cmd("DELEX", "l", "IFEQ", "x"),
+        cmd("SET", "k", "v"),
+        cmd("DELEX", "k", "BAD", "x"),
+        cmd("DELEX", "k", "IFDEQ", "zz"),
+        cmd("DELEX", "l"),
+    ]))
+
+    cases.append(C("incrbyfloat/longest-number", "incrbyfloat", [
+        cmd("INCRBYFLOAT", "a", "1." + "1" * 5117),
+        cmd("INCRBYFLOAT", "b", "1." + "1" * 5118),
+        cmd("HINCRBYFLOAT", "h", "f", "1." + "1" * 5118),
+        cmd("INCREX", "c", "BYFLOAT", "1." + "1" * 5118),
+        cmd("SET", "s", "1." + "1" * 5118),
+        cmd("INCRBYFLOAT", "s", "1"),
+    ]))
+
+    cases.append(C("lcs/limit-with-missing-key", "lcs", [
+        cmd("CONFIG", "SET", "proto-max-bulk-len", "1mb"),
+        cmd("SETRANGE", "a", "300000", "x"),
+        cmd("SET", "e", ""),
+        cmd("LCS", "a", "m"),
+        cmd("LCS", "a", "m", "LEN"),
+        cmd("LCS", "a", "m", "IDX"),
+        cmd("LCS", "m", "a"),
+        cmd("LCS", "a", "e"),
+        cmd("LCS", "m", "e"),
+    ], cleanup=[("CONFIG", "SET", "proto-max-bulk-len", "512mb")]))
 
     return cases

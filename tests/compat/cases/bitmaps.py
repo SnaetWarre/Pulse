@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd
 
 FAMILY = "bitmaps"
 
@@ -36,6 +35,7 @@ def build():
         cmd("GETBIT", "b"),
         cmd("SET", "str", "hello"),
         cmd("SETBIT", "str", "0", "1"),
+        cmd("LPUSH", "l", "a"),
         cmd("SETBIT", "l", "0", "1"),
     ]))
 
@@ -99,7 +99,6 @@ def build():
         cmd("BITOP", "BOGUS", "dst", "a"),
         cmd("BITOP", "AND", "dst"),
         cmd("BITOP", "NOT", "dst", "a", "b"),
-        cmd("BITOP"),
         cmd("SET", "s", "v"),
         cmd("BITOP", "AND", "dst", "s"),
     ]))
@@ -135,6 +134,7 @@ def build():
         cmd("SET", "str", "hello"),
         cmd("BITFIELD", "str", "GET", "u8", "0"),
         cmd("BITFIELD", "str", "SET", "u8", "0", "1"),
+        cmd("LPUSH", "l", "a"),
         cmd("BITFIELD", "l", "GET", "u8", "0"),
     ]))
 

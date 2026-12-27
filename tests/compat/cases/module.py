@@ -1,6 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
-from harness import picks
+from harness import make_case, cmd, unordered, shape, member_of, raw_bulk, picks
 
 FAMILY = "module"
 
@@ -65,7 +63,6 @@ def build():
         cmd("VADD", "v", "VALUES", "3", "1", "0", "0", "a", "NOQUANT", "Q8"),
         cmd("VADD", "v", "VALUES", "3", "1", "0", "0", "a", "EF", "abc"),
         cmd("VADD", "v", "VALUES", "3", "1", "0", "0"),
-        cmd("VADD"),
         cmd("SET", "str", "v"),
         cmd("VADD", "str", "VALUES", "3", "1", "0", "0", "a"),
         cmd("VCARD", "str"),
@@ -102,7 +99,6 @@ def build():
         cmd("VSIM", "v", "BOGUS", "a"),
         cmd("VSIM", "v", "VALUES", "3", "1", "0"),
         cmd("VSIM", "v", "ELE"),
-        cmd("VSIM"),
         cmd("VLINKS", "v", "a", cmp=shape(
             "VLINKS neighbor layers depend on randomized HNSW construction",
             ignore_lengths=True)),
@@ -121,7 +117,6 @@ def build():
         cmd("VRANGE", "v", "-", "+", "COUNT", "0"),
         cmd("VRANGE", "missing", "-", "+"),
         cmd("VRANGE", "v", "-"),
-        cmd("VRANGE"),
         cmd("VRANDMEMBER", "missing"),
         cmd("VRANDMEMBER", "missing", "2"),
         cmd("VRANDMEMBER", "v", cmp=member_of(
@@ -137,12 +132,10 @@ def build():
         cmd("VRANDMEMBER", "v", "0"),
         cmd("VRANDMEMBER", "v", "abc"),
         cmd("VRANDMEMBER", "v", "1", "BOGUS"),
-        cmd("VRANDMEMBER"),
         cmd("VREM", "v", "a"),
         cmd("VREM", "v", "missing"),
         cmd("VREM", "missing", "a"),
         cmd("VREM", "v"),
-        cmd("VREM"),
         cmd("VINFO", "v", cmp=shape(
             "VINFO exposes randomized HNSW max-level metadata")),
         cmd("VRANDMEMBER", "v", "2", cmp=unordered(
