@@ -222,3 +222,25 @@ test "half the memory keeps about half the keys" {
     }
     audit(mut ctx.db)
 }
+
+test "a set that was just stored can get another name" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for line in ["SADD a x y", "SUNIONSTORE b a", "RENAME b c", "SINTERSTORE b a", "RENAMENX b d", "SDIFFSTORE b a", "MOVE b 1", "SEXPIRE a 1 MEMBERS 1 x", "RENAME a e"] {
+        assert send(mut ctx, mut ses, line, 1000)[0] != '-'
+    }
+    let _ = ctx.db.tend(5000, 100)
+    let _ = send(mut ctx, mut ses, "RENAME e f", 5000)
+    audit(mut ctx.db)
+    assert ctx.db.sizes_of(0, .Set)[1] == 1 && ctx.db.sizes_of(0, .Set)[2] == 2 && ctx.db.sizes_of(1, .Set)[2] == 1
+}
+
+test "an empty result removes even an expired key" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for line in ["SUNIONSTORE k no", "BITOP NOT k no", "ZUNIONSTORE k 1 no", "ZRANGESTORE k no 0 -1", "SORT no STORE k"] {
+        let _ = send(mut ctx, mut ses, "SET k v PX 5", 1000)
+        assert send(mut ctx, mut ses, line, 2000).view_of().eq(b":0\r\n")
+        assert ctx.db.len() == 0 && ctx.db.expired_keys == 0
+    }
+}

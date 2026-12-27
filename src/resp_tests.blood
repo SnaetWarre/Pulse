@@ -375,6 +375,8 @@ test "seeded random garbage never traps" (seed: u64) {
             steps += 1u64
             let view = buf.view_of()
             let step = p.next(view)
+            if step is .Quoted { step = p.unquote(mut buf.slice_mut(0, buf.len())) }
+            let view = buf.view_of()
             if step is .Ready {
                 let argc = p.argc()
                 assert argc > 0u64 && argc <= 2048u64

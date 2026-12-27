@@ -363,12 +363,8 @@ pub fn User.rule(mut u: User, rule: [u8], open_channels: bool) -> Option<str> {
             if rule[rule.len() - 1] != ')' { return .Some(SYNTAX) }
             let p = Permits { all_channels: open_channels }
             let inside = rule[1..rule.len() - 1]
-            let from: u64 = 0
-            while from < inside.len() {
-                let end = std.bytes.find_byte(inside, from, inside.len(), ' ')
-                if end > from { if p.rule(inside[from..end]) is .Some(why) { return .Some(why) } }
-                from = end + 1
-            }
+            // With a quote that stays open, Redis takes no rule at all.
+            for one in pulse.config.words(inside) ?? [] { if p.rule(one.view_of()) is .Some(why) { return .Some(why) } }
             u.permits.push(move p)
             .None
         },

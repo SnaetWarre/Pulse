@@ -965,6 +965,13 @@ pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool {
     true
 }
 
+/// Removes `k` to put nothing in its place. Even one that has expired goes as any other.
+pub fn Db.clear_key(mut db: Db, k: [u8]) -> bool {
+    let .Some(i) = seek(db, k, hash_of(db, k)) else { return false }
+    remove_at(mut db, i)
+    true
+}
+
 /// Looks at up to 16 requests in `buf` from `from` on, and reads the memory their keys will need.
 /// Returns how many it saw. This changes no data. A lookup waits for memory about three times, one
 /// after the other. Here the CPU can wait for all the keys at once.

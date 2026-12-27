@@ -366,7 +366,7 @@ priv fn handle_client(
     failed: bool,
     mut send_list: Vec<i32>,
     lim: Limits,
-) -> bool needs { std.sys.Poll, std.sys.Net } {
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let old = std.mem.replace(mut db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
     let ctx = pulse.ctx.Ctx.new(move old, now)
     let keep = handle_client_impl(mut poll, mut c, mut ctx, now, readable, writable, hangup, failed, mut send_list, lim)

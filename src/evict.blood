@@ -133,6 +133,8 @@ fn Db.watch_size(mut db: Db, kind: Kind, id: u32) {
 
 @inline(never)
 fn Db.watch_other(mut db: Db, kind: Kind, id: u32) {
+    // Callers that take a hash or a set say `.Hash` for both. It is still the same value.
+    if db.open_id == id && same_pool(db.open_kind, kind) { return }
     db.count_open()
     db.open_kind = kind
     db.open_id = id

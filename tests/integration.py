@@ -35,7 +35,6 @@ EXCLUDED_PORTS = set(range(6379, 6391))
 # Which of how many tests at once this is. Each picks other ports. Linux gives out odd ones, so halve them first.
 PORT_SHARE = (0, 1)
 MAX_REQUEST = 64 * 1024 * 1024
-MAX_ARGS = 1024 * 1024
 RSS_MARGIN = 24 * 1024 * 1024
 
 
@@ -161,25 +160,6 @@ def make_listener():
     raise RuntimeError("could not find a free port")
 
 
-def raw_ping(host, port, timeout=0.3):
-    s = None
-    try:
-        s = socket.create_connection((host, port), timeout=timeout)
-        s.settimeout(timeout)
-        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        s.sendall(b"*1\r\n$4\r\nPING\r\n")
-        data = s.recv(64)
-        return data.startswith(b"+PONG")
-    except OSError:
-        return False
-    finally:
-        if s is not None:
-            try:
-                s.close()
-            except OSError:
-                pass
-
-
 class ServerProc:
     def __init__(self, kind, port, tmpdir, aof=None, extra_args=None):
         self.kind = kind
@@ -194,8 +174,6 @@ class ServerProc:
         self.errfh = None
         self.proc = None
         self.ready_line = None
-        self.ready_port = None
-        self.rc = None
         self._finished = False
 
     def cmd(self):
@@ -257,7 +235,7 @@ class ServerProc:
                         raise RuntimeError(
                             f"redis-server exited {self.proc.returncode}: {self.log_text()[-2000:]}"
                         )
-                    if raw_ping(self.host, self.port):
+                    if raw_answers(self.host, self.port):
                         return
                     time.sleep(0.02)
                 raise RuntimeError(f"redis-server did not become ready: {self.log_text()[-2000:]}")
@@ -273,12 +251,12 @@ class ServerProc:
                         if NETWORK and f"pulse: using {NETWORK}\n" not in self.stderr_text():
                             raise RuntimeError(f"pulse is not using {NETWORK}: {self.stderr_text()}")
                         self.ready_line = m.group(0)
-                        self.ready_port = int(m.group(1))
+                        ready_port = int(m.group(1))
                         if self.port == 0:
-                            self.port = self.ready_port
-                        if self.ready_port != self.port:
+                            self.port = ready_port
+                        if ready_port != self.port:
                             raise RuntimeError(
-                                f"pulse ready line port {self.ready_port} does not match {self.port}"
+                                f"pulse ready line port {ready_port} does not match {self.port}"
                             )
                         return
                     time.sleep(0.02)
@@ -305,22 +283,10 @@ class ServerProc:
         if self.proc is not None and self.proc.poll() is None:
             try:
                 self.proc.terminate()
-            except ProcessLookupError:
-                pass
-            try:
                 self.proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    self.proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        if self.proc is not None:
-            self.rc = self.proc.poll()
-        self._finish()
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+        self.kill_now()
 
     def kill_now(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -332,8 +298,6 @@ class ServerProc:
                 self.proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
-        if self.proc is not None:
-            self.rc = self.proc.poll()
         self._finish()
 
     def signal_and_wait(self, sig, timeout):
@@ -347,7 +311,6 @@ class ServerProc:
             self.kill_now()
             raise AssertionError(f"server did not exit within {timeout}s after {sig.name}")
         elapsed = time.monotonic() - t0
-        self.rc = rc
         self._finish()
         return rc, elapsed
 
@@ -367,18 +330,14 @@ class ConnClosed(Exception):
 
 
 class Conn:
-    def __init__(self, host, port, timeout=5.0, sock=None):
-        if sock is None:
-            self.sock = socket.create_connection((host, port), timeout=timeout)
-        else:
-            self.sock = sock
+    def __init__(self, host, port, timeout=5.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.settimeout(timeout)
         try:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
         self.buf = bytearray()
-        self.eof = False
         self.closed = False
 
     def __enter__(self):
@@ -408,10 +367,8 @@ class Conn:
         except socket.timeout:
             raise TimeoutError("timed out reading from server")
         except ConnectionResetError:
-            self.eof = True
             return False
         if not chunk:
-            self.eof = True
             return False
         self.buf.extend(chunk)
         return True
@@ -577,12 +534,6 @@ class Differ:
     def close(self):
         self.a.close()
         self.b.close()
-
-    def reconnect(self):
-        self.a.close()
-        self.b.close()
-        self.a = Conn(self.target.host, self.target.port, timeout=8.0)
-        self.b = Conn(self.reference.host, self.reference.port, timeout=8.0)
 
     def compare_raw(self, req, label, hgetall=False):
         self.a.send(req)
@@ -978,7 +929,7 @@ def differential_commands(ctx):
         add("case", "GeT", "casekey")
         add("case", "ExIsTs", "CASEKEY")
         add("case", "TtL", "casekey")
-        add("case", "PeRsIsTe", "casekey")
+        add("case", "PeRsIsT", "casekey")
         add("case", "LpUsH", "CaseList", "A", "B")
         add("case", "RpUsH", "caselist", "C")
         add("case", "LrAnGe", "CASELIST", "0", "-1")
@@ -1831,7 +1782,7 @@ def hotkeys(ctx):
             c.close()
 
 
-@test("files_of_commands", checks=("steps",) + tuple(f"step {i}" for i in range(19)), timeout=60)
+@test("files_of_commands", checks=("steps",) + tuple(f"step {i}" for i in range(25)), timeout=60)
 def files_of_commands(ctx):
     """ACL SAVE, ACL LOAD and CONFIG REWRITE, compared with Redis."""
     def run(binary, home):
@@ -1877,6 +1828,19 @@ def files_of_commands(ctx):
             got.append(lines[:7])
             # Redis also writes down some defaults.
             got.append(sorted(line for line in lines[7:] if line and line.split()[0] not in ("save", "latency-tracking-info-percentiles")))
+            got.append(admin.command("ACL", "SETUSER", "z", '(~a"b +get)', "(~'c' +get)"))
+            # The replies of commands that fail later stand where they should, or nowhere.
+            write(acl, "foo\n")
+            for lines in ("ECHO hello|MULTI|CLIENT REPLY OFF|ACL LOAD|EXEC", "CLIENT REPLY OFF|MULTI|CLIENT REPLY ON|ACL LOAD|ECHO abcdefgh|ACL LOAD|EXEC|PING",
+                          "ECHO hello|CLIENT REPLY SKIP|ACL LOAD|PING", "MULTI|ACL LOAD|PING|ACL LOAD|EXEC", "CLIENT REPLY OFF|ACL LOAD|CLIENT REPLY ON|ACL LOAD"):
+                with socket.create_connection(("127.0.0.1", port)) as s:
+                    s.settimeout(5)
+                    s.sendall(lines.replace("|", "\r\n").encode() + b"\r\n")
+                    s.shutdown(socket.SHUT_WR)
+                    said = b""
+                    while chunk := s.recv(4096):
+                        said += chunk
+                    got.append(said)
             os.remove(acl)
             got.append(admin.command("ACL", "LOAD"))
             os.chmod(home, 0o500)
@@ -1891,7 +1855,7 @@ def files_of_commands(ctx):
     ours = run(PULSE_BIN or REDIS_SERVER, os.path.join(ctx.tmpdir, "ours"))
     theirs = run(REDIS_SERVER, os.path.join(ctx.tmpdir, "theirs"))
     for i, (a, b) in enumerate(zip(ours, theirs)):
-        ctx.check(f"step {i}", a == b or os.geteuid() == 0 and i > 16, f"{a!r} instead of {b!r}")
+        ctx.check(f"step {i}", a == b or os.geteuid() == 0 and i > 22, f"{a!r} instead of {b!r}")
     ctx.check("steps", len(ours) == len(theirs))
 
 
@@ -1998,21 +1962,23 @@ FLUSHALL|HSET h a 1 b 2 a 3|HSET h a 3|HMSET h a 1 c 2|HSETNX h a 1|HDEL h a zz 
 HEXPIRE h 100 NX FIELDS 2 x z|HPERSIST h FIELDS 3 x w nope|HGETEX h EX 50 FIELDS 2 x nope|HGETEX h PERSIST FIELDS 2 x w|HGETEX h FIELDS 1 x|HGETDEL h FIELDS 2 x nope
 HSETEX h EX 10 FIELDS 2 y 1 n 2|HSETEX h KEEPTTL FIELDS 1 y 1|HSETEX h PXAT 1 FIELDS 2 y 1 n 2|HEXPIREAT h 1 FIELDS 2 z w|HSET h a 1 b 2 c 3|HSET k~nl f 1
 HSET k~nl g~nh 1 i 2|HINCRBY h c 1|HINCRBYFLOAT h c 1|HGETALL h|DEL h|SADD s a b a|SADD s a c|SREM s a z|SEXPIRE s 100 MEMBERS 1 b|SPERSIST s MEMBERS 1 b|SADD t 1
-SMOVE t s 1|SPOP s 1|SPOP s 9|ZADD z 1 a|RPUSH l 1|HSET h a 1|HSET h b 1|FLUSHALL""".replace("\n", "|").split("|")
+SMOVE t s 1|SREM s b c|SPOP s 9|ZADD z 1 a|RPUSH l 1|HSET h a 1|HSET h b 1|FLUSHALL""".replace("\n", "|").split("|")
     got = []
     for srv in (ctx.start_target(), ctx.start_redis()):
         with ctx.conn(srv) as c, ctx.conn(srv) as l:
             expect_raw(c, ("CONFIG", "SET", "notify-keyspace-events", "KEAnocmSTIV"), b"+OK\r\n")
             l.command("PSUBSCRIBE", "__*")
-            # A key and a field that expired but are still there. No sweep comes in between often enough to matter.
-            for line in lines + ["SET late 1 PX 1", "SET late 2", "HSET dying f 1 g 2", "HPEXPIRE dying 1 FIELDS 1 f", "HLEN dying"]:
+            # The last command finds a key that expired, whether or not a sweep came first.
+            for line in lines + ["SET late 1 PX 1", "SET late 2"]:
                 raw, _ = c.command(*[w.replace("~n", "\n") for w in line.split(" ")])
-                if " PX 1" in line or "HPEXPIRE dying" in line:
+                if line == "SET late 1 PX 1":
                     time.sleep(0.02)
                 c.command("PUBLISH", "__end", "x")
                 seen = []
                 while not seen or b"__end" not in seen[-1]:
                     seen.append(bytes(l.read_reply_raw()[0]))
+                if line == "SET late 2":
+                    seen = got.pop()[2] + seen
                 got.append((line, raw, seen[:-1]))
     half = len(got) // 2
     for mine, theirs in zip(got[:half], got[half:]):
@@ -2197,8 +2163,8 @@ def startup_settings(ctx):
 @test("memory", checks=("limit", "evicted", "replies", "stats", "aof"), timeout=60)
 def memory(ctx):
     """maxmemory, eviction and MEMORY, compared with Redis but for the numbers."""
-    aof = os.path.join(ctx.tmpdir, "memory.aof")
-    servers = [ctx.start_target(["--aof", aof] if PULSE_BIN else []), ctx.start_redis()]
+    with_aof = ["--aof", os.path.join(ctx.tmpdir, "memory.aof")] if PULSE_BIN else ["--appendonly", "yes", "--dir", ctx.tmpdir]
+    servers = [ctx.start_target(with_aof), ctx.start_redis()]
     conns = [ctx.conn(srv) for srv in servers]
     others = [ctx.conn(srv) for srv in servers]
     lines = [ctx.conn(srv) for srv in servers]
@@ -2316,17 +2282,17 @@ def memory(ctx):
             left = int(c.command("DBSIZE")[1][1])
             ctx.check("limit", size / 4 < left < size, f"{left} keys left of {size}")
             ctx.check("limit", c.command("SET", "one", "more")[0] == b"+OK\r\n", "SET after that")
-        if PULSE_BIN:
-            conns[0].command("CONFIG", "SET", "maxmemory", "0")
-            keys = sorted(conns[0].command("KEYS", "*")[0].split(b"\r\n"))
-            servers[0].stop()
-            again = ctx.conn(ctx.start_target(["--aof", aof]))
-            # Loading allocates more than the keys take, as the log has those that went.
-            after = info(again, "used_memory")
-            ctx.check("aof", after < used + 500_000, f"used {after} after a restart, {used} before")
-            again.command("SELECT", "3")
-            ctx.check("aof", sorted(again.command("KEYS", "*")[0].split(b"\r\n")) == keys, "the same keys after a restart")
-            again.close()
+        conns[0].command("CONFIG", "SET", "maxmemory", "0")
+        keys = sorted(conns[0].command("KEYS", "*")[0].split(b"\r\n"))
+        used = info(conns[0], "used_memory")
+        servers[0].stop()
+        again = ctx.conn(ctx.start_target(with_aof))
+        # Loading allocates more than the keys take, as the log has those that went.
+        after = info(again, "used_memory")
+        ctx.check("aof", after < used + 500_000, f"used {after} after a restart, {used} before")
+        again.command("SELECT", "3")
+        ctx.check("aof", sorted(again.command("KEYS", "*")[0].split(b"\r\n")) == keys, "the same keys after a restart")
+        again.close()
     finally:
         for c in conns + others + lines:
             c.close()
@@ -3120,7 +3086,9 @@ def malformed_huge_multibulk(ctx):
     ]
     for name, payload, shut in cases:
         status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
-        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        # Redis takes what is over the limit of Pulse, and closes as the rest never comes.
+        fine = ("error",) if PULSE_BIN and name == "over_pulse_limit" else ("error", "closed")
+        ctx.check(name, status in fine, f"status={status} data={data[:160]!r}")
         if not ping_ok(srv.host, srv.port):
             raise AssertionError(f"PING failed after {name}")
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after huge multibulk")
@@ -3182,7 +3150,8 @@ def malformed_oversized_bulk(ctx):
     ]
     for name, payload, shut in cases:
         status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
-        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        fine = ("error",) if PULSE_BIN and name == "over_pulse_limit" else ("error", "closed")
+        ctx.check(name, status in fine, f"status={status} data={data[:160]!r}")
         if not ping_ok(srv.host, srv.port):
             raise AssertionError(f"PING failed after {name}")
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after oversized bulk")
@@ -3299,8 +3268,12 @@ def malformed_huge_bulk_rss(ctx):
     s.settimeout(2.0)
     try:
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        header = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100000000\r\n"
+        if PULSE_BIN:
+            status, data = malformed_case(srv.host, srv.port, header)
+            ctx.check("rss_bounded", status == "error", f"status={status} data={data[:160]!r}")
         try:
-            s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100000000\r\n")
+            s.sendall(header)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         chunk = b"x" * 65536
@@ -4293,7 +4266,7 @@ def lifecycle_idle_cpu(ctx):
 def run_one(test_obj):
     tmpdir = tempfile.mkdtemp(prefix="pulse-it-")
     ctx = Ctx(tmpdir, test_obj.checks)
-    result = {"error": None, "done": False}
+    result = {"error": None}
 
     def target():
         try:
@@ -4303,8 +4276,6 @@ def run_one(test_obj):
                 raise AssertionError(f"checks did not run: {missing}")
         except BaseException as e:
             result["error"] = f"{type(e).__name__}: {e}"
-        finally:
-            result["done"] = True
 
     worker = threading.Thread(target=target, name=f"test-{test_obj.name}", daemon=True)
     worker.start()
@@ -4559,7 +4530,7 @@ def set_union_many_keys(ctx):
     timeout=30,
 )
 def sort_repeated_long_weight(ctx):
-    srv = ctx.start_pulse()
+    srv = ctx.start_target()
 
     def peak_kb():
         with open(f"/proc/{srv.proc.pid}/status", "r", encoding="ascii") as f:

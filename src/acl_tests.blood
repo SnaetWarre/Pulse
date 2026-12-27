@@ -153,7 +153,7 @@ fn parsed(text: str) -> str {
         },
         .Err(why) => {
             if !why.ends_with(" WARNING: ACL errors detected, no change to the previously active ACL rules was performed") { return "no end: $why" }
-            b.push_bytes(std.bytes.of_str(why)[0..why.len - 90])
+            b.push_bytes(std.bytes.of_str(why)[0..why.len - 89])
         },
     }
     b.to_str() ?? ""

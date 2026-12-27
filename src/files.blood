@@ -6,14 +6,17 @@ namespace pulse.files
 @derive(Copy, Eq)
 pub enum Task { LoadUsers, SaveUsers, RewriteConfig }
 
-/// `at` is where the reply `+OK` stands, in case it goes wrong, and `text` what to save.
-pub struct Wish { pub task: Task, pub at: u64, pub text: Vec<u8> = [] }
+/// `back` is how far before the end of the output the reply `+OK` starts, in case it goes wrong, and 0 if
+/// the client gets none. `text` is what to save.
+pub struct Wish { pub task: Task, pub back: u64, pub text: Vec<u8> = [] }
+
+pub const OK_LEN: u64 = 5
 
 /// Leaves a wish, and replies as if it went well.
 pub fn wish(mut ctx: pulse.ctx.Ctx, task: Task, mut out: std.bytes.Bytes) {
     let b = std.bytes.Bytes.new()
     if task == .SaveUsers { for line in pulse.cmd_acl.lines(ctx, true) { b.push_bytes(line); b.push_byte('\n') } }
-    ctx.wishes.push(Wish { task, at: out.len(), text: b.into_vec() })
+    ctx.wishes.push(Wish { task, back: OK_LEN, text: b.into_vec() })
     pulse.resp.simple(mut out, "OK")
     ctx.db.news = true
 }
@@ -21,7 +24,6 @@ pub fn wish(mut ctx: pulse.ctx.Ctx, task: Task, mut out: std.bytes.Bytes) {
 /// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
 pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     let gone = false
-    let moved: i64 = 0
     for w in std.mem.take(mut ctx.wishes) {
         let why: Option<str> = match w.task {
             .LoadUsers => match load_users(ctx) {
@@ -36,12 +38,11 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
         }
         let .Some(text) = why else { continue }
         // Without a reply, as after CLIENT REPLY OFF, there is nothing to correct.
-        let at = (w.at.to_i64() + moved).to_u64()
-        if at + 5 > out.len() { continue }
-        let rest = out.view_of()[at + 5..out.len()].to_vec()
+        if w.back == 0 { continue }
+        let at = out.len() - w.back
+        let rest = out.view_of()[at + OK_LEN..out.len()].to_vec()
         out.truncate(at)
         pulse.resp.error(mut out, std.bytes.of_str(text))
-        moved += out.len().to_i64() - at.to_i64() - 5
         pulse.stats.note_error(mut ctx, out.view_of()[at..out.len()])
         out.push_bytes(rest)
     }
