@@ -29,7 +29,7 @@ fn file(body: [u8]) -> Vec<u8> {
     b.push_bytes(b"REDIS0017")
     b.push_bytes(body)
     let sum = pulse.crc.crc64(b)
-    pulse.rdb.push_u64_le(mut b, sum)
+    b.push_u64_le(sum)
     b
 }
 

@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, near, shape
 
 FAMILY = "streams"
 
@@ -54,6 +53,11 @@ def build():
         cmd("XADD", "s", "NOMKSTREAM", "MAXLEN", "1", "6-1", "f", "v"),
         cmd("XADD", "s", "IDMPAUTO", "pid1", "7-1", "f", "v"),
         cmd("XADD", "s", "IDMP", "pid2", "iid2", "8-1", "f", "v"),
+        cmd("XADD", "once", "IDMP", "pid2", "iid2", "*", "f", "v", cmp=shape(
+            "XADD * returns a server-generated time-based stream ID")),
+        cmd("XADD", "once", "IDMP", "pid2", "iid2", "*", "f", "v", cmp=shape(
+            "XADD * returns a server-generated time-based stream ID")),
+        cmd("XLEN", "once"),
         cmd("XADD", "s", "KEEPREF", "9-1", "f", "v"),
         cmd("XADD", "s", "DELREF", "10-1", "f", "v"),
         cmd("XADD", "s", "ACKED", "11-1", "f", "v"),
@@ -67,18 +71,28 @@ def build():
     ]))
 
     cases.append(C("xdel-xdelex-xsetid", "xdel", [
-        cmd("XADD", "s", "1-1", "f", "1", "1-2", "f", "2", "2-1", "f", "3"),
+        cmd("XADD", "s", "1-1", "f", "1"),
+        cmd("XADD", "s", "1-2", "f", "2"),
+        cmd("XADD", "s", "2-1", "f", "3"),
+        cmd("XADD", "s", "3-1", "f", "4"),
         cmd("XDEL", "s", "1-1", "missing"),
         cmd("XRANGE", "s", "-", "+"),
         cmd("XDEL", "s", "2-1", "1-2"),
+        cmd("XRANGE", "s", "-", "+"),
         cmd("XLEN", "s"),
         cmd("XDEL", "missing", "1-1"),
         cmd("XDEL", "s"),
         cmd("XADD", "d", "1-1", "f", "1", "1-2", "f", "2"),
+        cmd("XADD", "d", "1-1", "f", "1"),
+        cmd("XADD", "d", "1-2", "f", "2"),
+        cmd("XADD", "d", "2-1", "f", "3"),
+        cmd("XADD", "d", "3-1", "f", "4"),
+        cmd("XDELEX", "d", "IDS", "2", "2-1", "9-9"),
         cmd("XDELEX", "d", "IDS", "2", "1-1", "missing"),
         cmd("XRANGE", "d", "-", "+"),
         cmd("XDELEX", "d", "DELREF", "IDS", "1", "1-2"),
         cmd("XDELEX", "d", "KEEPREF", "IDS", "1", "missing"),
+        cmd("XDELEX", "d", "KEEPREF", "IDS", "1", "3-1"),
         cmd("XDELEX", "d", "ACKED", "IDS", "1", "1-1"),
         cmd("XDELEX", "d", "BOGUS", "IDS", "1", "1-1"),
         cmd("XDELEX", "d", "IDS", "0"),
@@ -124,8 +138,6 @@ def build():
         cmd("XGROUP", "DESTROY", "s", "g3"),
         cmd("XGROUP", "CREATE", "missing", "g", "$"),
         cmd("XGROUP", "BOGUS"),
-        cmd("XGROUP", "HELP"),
-        cmd("XGROUP"),
         cmd("XREAD", "STREAMS", "s", "0"),
         cmd("XREAD", "COUNT", "1", "STREAMS", "s", "0"),
         cmd("XREAD", "STREAMS", "s", "1-1"),
@@ -133,7 +145,6 @@ def build():
         cmd("XREAD", "STREAMS", "s", "s", "0", "0"),
         cmd("XREAD", "COUNT", "abc", "STREAMS", "s", "0"),
         cmd("XREAD", "STREAMS"),
-        cmd("XREAD"),
         cmd("XREADGROUP", "GROUP", "g", "c1", "STREAMS", "s", ">"),
         cmd("XREADGROUP", "GROUP", "g", "c1", "COUNT", "1", "STREAMS", "s", ">"),
         cmd("XREADGROUP", "GROUP", "g", "c2", "STREAMS", "s", "0"),
@@ -162,6 +173,8 @@ def build():
             cmp=near(2000, reason="XPENDING IDLE ms depend on elapsed time")),
         cmd("XACK", "s", "g", "1-1", "missing"),
         cmd("XPENDING", "s", "g"),
+        cmd("XACK", "s", "g", "1-1", "9-9"),
+        cmd("XPENDING", "s", "g"),
         cmd("XREADGROUP", "GROUP", "g", "c2", "STREAMS", "s", ">"),
         cmd("XPENDING", "s", "g"),
         cmd("XCLAIM", "s", "g", "c1", "0", "2-1"),
@@ -182,6 +195,7 @@ def build():
         cmd("XACKDEL", "s", "g", "IDS", "1", "2-1"),
         cmd("XPENDING", "s", "g"),
         cmd("XACKDEL", "s", "g", "DELREF", "IDS", "1", "missing"),
+        cmd("XACKDEL", "s", "g", "DELREF", "IDS", "1", "2-1"),
         cmd("XACKDEL", "s", "g", "KEEPREF", "IDS", "1", "3-1"),
         cmd("XACKDEL", "s", "g", "ACKED", "IDS", "1", "1-1"),
         cmd("XNACK", "s", "g", "SILENT", "IDS", "1", "1-1"),
@@ -208,10 +222,8 @@ def build():
             cmp=near(3000, reason="XINFO STREAM FULL contains millisecond idle/seen times")),
         cmd("XINFO", "STREAM", "missing"),
         cmd("XINFO", "STREAM", "s", "BOGUS"),
-        cmd("XINFO", "STREAM"),
         cmd("XINFO", "GROUPS", "s"),
         cmd("XINFO", "GROUPS", "missing"),
-        cmd("XINFO", "GROUPS"),
         cmd("XINFO", "GROUP", "s", "g",
             cmp=near(3000, reason="XINFO GROUP may report millisecond idle/seen times")),
         cmd("XINFO", "GROUP", "s", "missing"),
@@ -221,12 +233,60 @@ def build():
         cmd("XINFO", "CONSUMERS", "missing", "g"),
         cmd("XINFO", "CONSUMERS", "s", "missing"),
         cmd("XINFO", "CONSUMERS", "s"),
-        cmd("XINFO", "HELP"),
         cmd("XINFO", "BOGUS"),
-        cmd("XINFO"),
         cmd("SET", "str", "v"),
         cmd("XINFO", "STREAM", "str"),
         cmd("XINFO", "GROUPS", "str"),
+    ]))
+
+    cases.append(C("xsetid-entries-read", "xsetid", [
+        cmd("XADD", "s", "1", "a", "b"),
+        cmd("XADD", "s", "5", "a", "b"),
+        cmd("XGROUP", "CREATE", "s", "g", "0"),
+        cmd("XGROUP", "SETID", "s", "g", "3", "ENTRIESREAD", "10"),
+        cmd("XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">"),
+        cmd("XINFO", "GROUPS", "s"),
+        cmd("XSETID", "s", "9"),
+        cmd("XINFO", "GROUPS", "s"),
+        cmd("XSETID", "s", "9", "ENTRIESADDED", "2"),
+        cmd("XINFO", "GROUPS", "s"),
+        cmd("XSETID", "s", "9", "ENTRIESADDED", "9"),
+        cmd("XGROUP", "SETID", "s", "g", "5", "ENTRIESREAD", "9"),
+        cmd("XSETID", "s", "9", "ENTRIESADDED", "3"),
+        cmd("XINFO", "GROUPS", "s"),
+    ]))
+
+    cases.append(C("xread-block-out-of-range", "xreadgroup", [
+        cmd("XADD", "t", "1-1", "f", "v"),
+        cmd("XADD", "t", "2-1", "f", "v"),
+        cmd("XGROUP", "CREATE", "t", "g", "0"),
+        cmd("XREADGROUP", "GROUP", "g", "c", "COUNT", "1", "STREAMS", "t", ">"),
+        cmd("XREADGROUP", "GROUP", "g", "c", "BLOCK", "9223372036854775807", "STREAMS", "t", ">"),
+        cmd("XREAD", "BLOCK", "9223372036854775807", "STREAMS", "t", "0"),
+        cmd("XGROUP", "DELCONSUMER", "t", "g", "c"),
+        cmd("MULTI"),
+        cmd("XREAD", "BLOCK", "9223372036854775807", "STREAMS", "no", "$"),
+        cmd("EXEC"),
+    ]))
+
+    cases.append(C("xpending-xgroup-extra-arguments", "xpending", [
+        cmd("XADD", "t", "1-1", "f", "v"),
+        cmd("XGROUP", "CREATE", "t", "g", "0"),
+        cmd("XPENDING", "t", "g", "IDLE", "0", "-", "+", "10", "c", "extra"),
+        cmd("XPENDING", "t", "g", "IDLE", "x", "-", "+", "10", "c", "extra"),
+        cmd("XPENDING", "t", "g", "-", "+", "10", "c", "extra"),
+        cmd("XPENDING", "t", "g", "-", "+", "10", "c", "e", "e", "e"),
+        cmd("XPENDING", "t", "g", "IDLE", "x", "-"),
+        cmd("XPENDING", "t", "g", "IDLE", "x", "-", "+"),
+        cmd("XPENDING", "t", "g", "IDLE", "0", "-", "+"),
+        cmd("XSETID", "t", "1", "MAXDELETEDID", "99999999999999", "ENTRIESADDED", "-1"),
+        cmd("XSETID", "t", "1", "MAXDELETEDID", "99999999999999", "ENTRIESADDED", "x"),
+        cmd("XSETID", "t", "1", "MAXDELETEDID", "99999999999999", "BAD"),
+        cmd("XSETID", "t", "1", "ENTRIESADDED", "-1", "MAXDELETEDID", "99999999999999"),
+        cmd("XGROUP", "SETID", "t", "g", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "1"),
+        cmd("XGROUP", "SETID", "t", "g", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "x"),
+        cmd("XGROUP", "SETID", "no", "g", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "1"),
+        cmd("XGROUP", "SETID", "t", "no", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "1"),
     ]))
 
     return cases

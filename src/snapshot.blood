@@ -86,8 +86,8 @@ fn aux_number(mut out: Vec<u8>, name: [u8], value: u64) {
 /// Tells the parent how many keys a child wrote, and how much memory it doesn't share with it.
 fn tell(pipe: i32, keys: u64) needs { std.sys.Fs, std.os.Libc } {
     let b: Vec<u8> = []
-    pulse.rdb.push_u64_le(mut b, keys)
-    pulse.rdb.push_u64_le(mut b, own_memory())
+    b.push_u64_le(keys)
+    b.push_u64_le(own_memory())
     let _ = try { std.os.Libc.write(pipe, b.view_of())? } catch { std.os.Errno { .. } => 0i64 }
 }
 
@@ -138,7 +138,7 @@ pub fn write(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, style: Style) -> u64 needs {
             let at = ctx.db.entry_expiry(i)
             if at != 0 {
                 s.out.push_byte(EXPIRE_MS)
-                pulse.rdb.push_u64_le(mut s.out, at.to_u64())
+                s.out.push_u64_le(at.to_u64())
             }
             if access != 0 {
                 s.out.push_byte(access)
@@ -160,7 +160,7 @@ pub fn write(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, style: Style) -> u64 needs {
     }
     s.out.push_byte(EOF)
     s.flush(fd, style)?
-    pulse.rdb.push_u64_le(mut s.out, if style.sum { s.crc } else { 0 })
+    s.out.push_u64_le(if style.sum { s.crc } else { 0 })
     let end = s.at + std.sys.Fs.write_at(fd, s.at, s.out.view_of())?
     if style.pipe >= 0 { tell(style.pipe, keys) }
     end

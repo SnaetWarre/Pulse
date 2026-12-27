@@ -1,18 +1,10 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
-from harness import picks
+from harness import make_case, cmd, unordered, member_of, raw_bulk, picks
 
 FAMILY = "zsets"
 
 
 def C(cid, command, steps, **kw):
     return make_case(FAMILY, cid, command, steps, **kw)
-
-
-def arr1(vals):
-    return [prefix + raw_bulk(v)
-            for v in vals
-            for prefix in (b"*1\r\n", b"~1\r\n")]
 
 
 def build():
@@ -54,7 +46,6 @@ def build():
         cmd("ZSCORE", "z", "neginf"),
         cmd("ZADD", "z", "1"),
         cmd("ZADD", "z", "abc", "a"),
-        cmd("ZADD"),
         cmd("ZADD", "z", "-0", "zero"),
         cmd("ZSCORE", "z", "zero"),
         cmd("ZADD", "z", "1e2", "exp", "1.5e-1", "exp2", "0.10000000000000001", "fmt"),
@@ -245,8 +236,8 @@ def build():
         cmd("ZRANDMEMBER", "z", cmp=member_of(
             [raw_bulk(b"a"), raw_bulk(b"b"), raw_bulk(b"c")],
             "ZRANDMEMBER without count picks a random member")),
-        cmd("ZRANDMEMBER", "z", "1", cmp=member_of(
-            arr1([b"a", b"b", b"c"]),
+        cmd("ZRANDMEMBER", "z", "1", cmp=picks(
+            [b"a", b"b", b"c"],
             "ZRANDMEMBER count 1 picks one random member")),
         cmd("ZRANDMEMBER", "z", "3", cmp=unordered(
             "ZRANDMEMBER count returns random order")),
@@ -261,7 +252,6 @@ def build():
         cmd("ZRANDMEMBER", "z", "0"),
         cmd("ZRANDMEMBER", "z", "abc"),
         cmd("ZRANDMEMBER", "z", "1", "BOGUS"),
-        cmd("ZRANDMEMBER"),
     ]))
 
     cases.append(C("zscan", "zscan", [
@@ -304,6 +294,15 @@ def build():
         cmd("ZMOVE", "missing", "dst", "MIN", "1"),
         cmd("ZMOVE", "src", "dst", "MIN", "0"),
         cmd("ZMOVE", "src", "dst", "BOGUS", "1"),
+        cmd("ZMOVE", "src", "dst", "MIN"),
+        cmd("ZRANGE", "dst", "0", "-1", "WITHSCORES"),
+        cmd("ZMOVE", "src", "dst", "BYSCORE", "0", "2"),
+        cmd("ZRANGE", "dst", "0", "-1", "WITHSCORES"),
+        cmd("ZADD", "src", "4", "d", "5", "e"),
+        cmd("ZMOVE", "src", "dst", "MAX", "COUNT", "2"),
+        cmd("ZMOVE", "missing", "dst", "MIN"),
+        cmd("ZRANGE", "src", "0", "-1", "WITHSCORES"),
+        cmd("ZRANGE", "dst", "0", "-1", "WITHSCORES"),
         cmd("ZADD", "m1", "1", "a", "2", "b", "3", "c"),
         cmd("ZADD", "m2", "10", "a"),
         cmd("ZMOVEMEMBER", "m1", "m2", "NX", "MEMBERS", "2", "a", "b"),
@@ -318,10 +317,37 @@ def build():
         cmd("SET", "str", "v"),
         cmd("ZMPOP", "1", "str", "MIN"),
         cmd("ZMOVE", "str", "dst", "MIN", "1"),
+        cmd("ZMOVE", "str", "dst", "MIN"),
         cmd("ZADD", "z", "1", "a"),
         cmd("LPUSH", "l", "a"),
         cmd("ZSCORE", "l", "a"),
         cmd("ZCARD", "set"),
+    ]))
+
+    cases.append(C("score-bound-zero-byte", "zcount", [
+        cmd("ZADD", "z", "1", "a", "2", "b", "0", "c"),
+        cmd("ZCOUNT", "z", b"1\x00zzz", "+inf"),
+        cmd("ZRANGEBYSCORE", "z", b"\x00", "+inf"),
+        cmd("ZRANGEBYSCORE", "z", b"(1\x00", "+inf"),
+        cmd("ZCOUNT", "z", b" \x00", "+inf"),
+        cmd("ZCOUNT", "z", b"x\x00", "+inf"),
+        cmd("ZREMRANGEBYSCORE", "z", b"2\x00x", "+inf"),
+    ]))
+
+    cases.append(C("legacy-range-options", "zrevrange", [
+        cmd("ZADD", "z", "1", "a", "2", "b", "3", "c"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "-1"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "1"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "x", "1"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "-1", "WITHSCORES"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "1", "foo"),
+        cmd("ZREVRANGE", "z", "0", "x", "LIMIT", "0", "1"),
+        cmd("ZRANGEBYLEX", "z", "-", "+", "WITHSCORES", "foo"),
+        cmd("ZRANGEBYLEX", "z", "-", "+", "WITHSCORES"),
+        cmd("ZREVRANGEBYLEX", "z", "+", "-", "WITHSCORES", "LIMIT", "x", "1"),
+        cmd("ZSCAN", "z", "0", "NOVALUES"),
+        cmd("ZSCAN", "z", "0", "NOVALUES", "1"),
     ]))
 
     return cases

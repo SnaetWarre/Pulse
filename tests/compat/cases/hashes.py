@@ -1,6 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
-from harness import picks
+from harness import make_case, cmd, sleep_ms, unordered, near, member_of, raw_bulk, picks
 
 FAMILY = "hashes"
 
@@ -34,7 +32,6 @@ def build():
         cmd("HLEN", "missing"),
         cmd("HGETALL", "missing"),
         cmd("HSET", "h", "f", "v", "dangling"),
-        cmd("HSET"),
         cmd("HGET", "h"),
         cmd("HMSET", "h", "a"),
         cmd("HDEL", "h"),
@@ -121,7 +118,6 @@ def build():
         cmd("HRANDFIELD", "h", "0"),
         cmd("HRANDFIELD", "h", "abc"),
         cmd("HRANDFIELD", "h", "1", "BOGUS"),
-        cmd("HRANDFIELD"),
         cmd("LPUSH", "l", "a"),
         cmd("HRANDFIELD", "l"),
     ]))

@@ -81,19 +81,12 @@ fn zs_new(mut z: pulse.db.ZSet, member: [u8], score: f64, max_e: u64, max_v: u64
     z.order.insert(kept, member)
 }
 
-fn zs_change(mut z: pulse.db.ZSet, member: [u8], old: f64, score: f64, max_e: u64, max_v: u64) {
+fn zs_change(mut z: pulse.db.ZSet, member: [u8], old: f64, score: f64) {
     let new = stored(z, score)
     if z.scores.value_mut(member) is .Some(v) {
         std.bytes.store_u64_le_slice(mut v, 0u64, new.to_bits())
-    } else {
-        let sb = score_bytes(new)
-        let _ = z.scores.set(member, sb)
     }
-    if !z.order.update(old, new, member) {
-        let _ = z.order.remove(old, member)
-        z.order.insert(new, member)
-    }
-    if !z.big && (z.scores.len() > max_e || member.len() > max_v) { z.big = true }
+    let _ = z.order.update(old, new, member)
 }
 
 fn zs_del(mut z: pulse.db.ZSet, member: [u8], old: f64) {
@@ -215,13 +208,7 @@ fn cmd_zadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             if !cond_ok {
                 if incr { skipped = true }
             } else if write_new {
-                if !ctx.db.zsets.at[f_id].order.update(old, kept, member) {
-                    let _ = ctx.db.zsets.at[f_id].order.remove(old, member)
-                    ctx.db.zsets.at[f_id].order.insert(kept, member)
-                }
-                if !ctx.db.zsets.at[f_id].big && (ctx.db.zsets.at[f_id].scores.len() > max_e || member.len() > max_v) {
-                    ctx.db.zsets.at[f_id].big = true
-                }
+                let _ = ctx.db.zsets.at[f_id].order.update(old, kept, member)
                 changed += 1u64
             }
             last_score = new_score
@@ -272,23 +259,14 @@ fn cmd_zincrby(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let member = p.arg(buf, 3)
     let max_e = ctx.zset_max_entries
     let max_v = ctx.zset_max_value
-    let maybe = ctx.db.look(k, .ZSet, now)?
-    if maybe is .None {
-        let f = ctx.db.make(k, .ZSet, now)?
-        zs_new(mut ctx.db.zsets.at[f.id], member, inc, max_e, max_v)
-        ctx.changed(k)
-        ctx.event(pulse.ctx.EV_ZSET, "zincr", k)
-        reply_score(mut out, ses.resp, inc)
-        return .Continue
-    }
-    let f = maybe ?? pulse.db.Found { entry: 0, id: 0 }
+    let f = if ctx.db.look(k, .ZSet, now)? is .Some(f) { f } else { ctx.db.make(k, .ZSet, now)? }
     if zs_get(ctx.db.zsets.at[f.id], member) is .Some(old) {
         let nv = old + inc
         if nv != nv {
             return pulse.cmd.fail_with(mut out, "ERR resulting score is not a number (NaN)")
         }
         if nv != old {
-            zs_change(mut ctx.db.zsets.at[f.id], member, old, nv, max_e, max_v)
+            zs_change(mut ctx.db.zsets.at[f.id], member, old, nv)
             ctx.changed(k)
             ctx.event(pulse.ctx.EV_ZSET, "zincr", k)
         }
@@ -378,30 +356,17 @@ fn cmd_zrank(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         }
         withscore = true
     }
-    let maybe = ctx.db.look(p.arg(buf, 1), .ZSet, now)?
-    if maybe is .None {
-        if withscore {
-            pulse.resp.null_array_resp(mut out, ses.resp)
-        } else {
-            pulse.resp.null_bulk_resp(mut out, ses.resp)
-        }
-        return .Continue
-    }
-    let f = maybe ?? pulse.db.Found { entry: 0, id: 0 }
-    let member = p.arg(buf, 2)
-    if zs_get(ctx.db.zsets.at[f.id], member) is .Some(score) {
-        let z = ctx.db.zsets.at[f.id].order
-        if z.rank(score, member) is .Some(r0) {
-            let n = z.len()
-            let r = if rev { n - 1u64 - r0 } else { r0 }
-            if withscore {
-                pulse.resp.array(mut out, 2u64)
+    if ctx.db.look(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
+        let member = p.arg(buf, 2)
+        if zs_get(ctx.db.zsets.at[f.id], member) is .Some(score) {
+            let z = ctx.db.zsets.at[f.id].order
+            if z.rank(score, member) is .Some(r0) {
+                let r = if rev { z.len() - 1u64 - r0 } else { r0 }
+                if withscore { pulse.resp.array(mut out, 2u64) }
                 pulse.resp.integer(mut out, r.to_i64())
-                reply_score(mut out, ses.resp, score)
-            } else {
-                pulse.resp.integer(mut out, r.to_i64())
+                if withscore { reply_score(mut out, ses.resp, score) }
+                return .Continue
             }
-            return .Continue
         }
     }
     if withscore {
@@ -458,40 +423,22 @@ fn parse_lex_bound(s: [u8]) -> Option<LexBound> {
     .None
 }
 
-fn lex_rank_lower(z: pulse.zset.ZSet, member: [u8]) -> u64 {
-    let lo: u64 = 0u64
-    let hi: u64 = z.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let v = z.at(mid) ?? (0.0, b"")
-        if std.bytes.cmp(v.1, member) is .Less { lo = mid + 1u64 } else { hi = mid }
-    }
-    lo
-}
-
-fn lex_rank_upper(z: pulse.zset.ZSet, member: [u8]) -> u64 {
-    let lo: u64 = 0u64
-    let hi: u64 = z.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let v = z.at(mid) ?? (0.0, b"")
-        if std.bytes.cmp(v.1, member) is .Greater { hi = mid } else { lo = mid + 1u64 }
-    }
-    lo
-}
-
 fn lex_lower(z: pulse.zset.ZSet, arg: [u8], b: LexBound) -> u64 {
-    if b.kind == 0u8 { return 0u64 }
-    if b.kind == 1u8 { return z.len() }
-    let data = arg[b.off..b.off + b.len]
-    if b.kind == 2u8 { lex_rank_lower(z, data) } else { lex_rank_upper(z, data) }
+    let (lo, hi): (u64, u64) = (0u64, z.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if lex_gte((z.at(mid) ?? (0.0, b"")).1, arg, b) { hi = mid } else { lo = mid + 1u64 }
+    }
+    lo
 }
 
 fn lex_upper(z: pulse.zset.ZSet, arg: [u8], b: LexBound) -> u64 {
-    if b.kind == 0u8 { return 0u64 }
-    if b.kind == 1u8 { return z.len() }
-    let data = arg[b.off..b.off + b.len]
-    if b.kind == 2u8 { lex_rank_upper(z, data) } else { lex_rank_lower(z, data) }
+    let (lo, hi): (u64, u64) = (0u64, z.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if lex_lte((z.at(mid) ?? (0.0, b"")).1, arg, b) { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
 }
 
 fn lex_gte(member: [u8], arg: [u8], b: LexBound) -> bool {
@@ -516,8 +463,8 @@ fn lex_lte(member: [u8], arg: [u8], b: LexBound) -> bool {
 fn lex_bounds(z: pulse.zset.ZSet, min_arg: [u8], minb: LexBound, max_arg: [u8], maxb: LexBound, rev: bool) -> (u64, u64) {
     let n = z.len()
     if n == 0u64 { return (0u64, 0u64) }
-    let s0 = z.score_at(0) ?? 0.0
-    let sn = z.score_at(n - 1u64) ?? 0.0
+    let s0 = (z.at(0) ?? (0.0, b"")).0
+    let sn = (z.at(n - 1u64) ?? (0.0, b"")).0
     if s0 == sn {
         let lo = lex_lower(z, min_arg, minb)
         let hi = lex_upper(z, max_arg, maxb)
@@ -624,10 +571,8 @@ struct RangeCmd {
     withscores: bool = false
     r1: i64 = 0
     r2: i64 = 0
-    min_s: f64 = 0.0
-    max_s: f64 = 0.0
-    min_ex: bool = false
-    max_ex: bool = false
+    min_s: ScoreBound = ScoreBound {}
+    max_s: ScoreBound = ScoreBound {}
     min_l: LexBound = LexBound { kind: 0, off: 0, len: 0 }
     max_l: LexBound = LexBound { kind: 0, off: 0, len: 0 }
 }
@@ -703,6 +648,11 @@ fn parse_new_range(p: pulse.resp.Parser, buf: [u8], start_idx: u64, allow_withsc
         cmd.err = 3u8
         return cmd
     }
+    parse_range_bounds(p, buf, start_idx, cmd)
+}
+
+/// Fills in the two bounds of a range at argument `start_idx`.
+fn parse_range_bounds(p: pulse.resp.Parser, buf: [u8], start_idx: u64, move cmd: RangeCmd) -> RangeCmd {
     let a1 = p.arg(buf, start_idx)
     let a2 = p.arg(buf, start_idx + 1u64)
     if cmd.kind == 0u8 {
@@ -727,10 +677,8 @@ fn parse_new_range(p: pulse.resp.Parser, buf: [u8], start_idx: u64, allow_withsc
             cmd.err = 5u8
             return cmd
         }
-        cmd.min_s = minb.val
-        cmd.min_ex = minb.ex
-        cmd.max_s = maxb.val
-        cmd.max_ex = maxb.ex
+        cmd.min_s = minb
+        cmd.max_s = maxb
     } else {
         let minarg = if cmd.rev { a2 } else { a1 }
         let maxarg = if cmd.rev { a1 } else { a2 }
@@ -788,8 +736,8 @@ fn apply_range_bounds(cmd: RangeCmd, z: pulse.zset.ZSet, p: pulse.resp.Parser, b
         return rank_bounds(z.len(), cmd.r1, cmd.r2, cmd.rev)
     }
     if cmd.kind == 1u8 {
-        let lo = score_lower(z, ScoreBound { val: cmd.min_s, ex: cmd.min_ex })
-        let hi = score_upper(z, ScoreBound { val: cmd.max_s, ex: cmd.max_ex })
+        let lo = score_lower(z, cmd.min_s)
+        let hi = score_upper(z, cmd.max_s)
         if lo >= hi { return (0u64, 0u64) }
         return (lo, hi)
     }
@@ -800,16 +748,16 @@ fn apply_range_bounds(cmd: RangeCmd, z: pulse.zset.ZSet, p: pulse.resp.Parser, b
     lex_bounds(z, minarg, cmd.min_l, maxarg, cmd.max_l, cmd.rev)
 }
 
-/// Applies LIMIT and returns the starting rank, count and direction.
-fn limited_slice(lo: u64, hi: u64, rev: bool, has_limit: bool, offset: i64, count: i64) -> (u64, u64, bool) {
+/// Applies LIMIT and returns the starting rank and count.
+fn limited_slice(lo: u64, hi: u64, rev: bool, has_limit: bool, offset: i64, count: i64) -> (u64, u64) {
     let span: u64 = if hi > lo { hi - lo } else { 0u64 }
-    if span == 0u64 { return (0u64, 0u64, rev) }
+    if span == 0u64 { return (0u64, 0u64) }
     let off: u64 = 0u64
     let take: u64 = 0u64
     if has_limit {
-        if offset < 0i64 || count == 0i64 { return (0u64, 0u64, rev) }
+        if offset < 0i64 || count == 0i64 { return (0u64, 0u64) }
         let off0 = offset.to_u64()
-        if off0 >= span { return (0u64, 0u64, rev) }
+        if off0 >= span { return (0u64, 0u64) }
         if count < 0i64 {
             off = off0
             take = span - off0
@@ -822,9 +770,8 @@ fn limited_slice(lo: u64, hi: u64, rev: bool, has_limit: bool, offset: i64, coun
     } else {
         take = span
     }
-    if take == 0u64 { return (0u64, 0u64, rev) }
     let start_rank = if rev { hi - 1u64 - off } else { lo + off }
-    (start_rank, take, rev)
+    (start_rank, take)
 }
 
 fn range_reply(mut out: std.bytes.Bytes, ses: pulse.ctx.Session, z: pulse.zset.ZSet, start_rank: u64, take: u64, rev: bool, withscores: bool) {
@@ -852,11 +799,16 @@ fn range_reply(mut out: std.bytes.Bytes, ses: pulse.ctx.Session, z: pulse.zset.Z
 fn cmd_zrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let rc = parse_new_range(p, buf, 2u64, true)
     if rc.err != 0u8 { return range_error(mut out, rc.err) }
+    answer_range(mut ctx, ses, p, buf, now, mut out, rc)?
+}
+
+/// Replies with the range `rc` of the sorted set at argument 1.
+fn answer_range(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, rc: RangeCmd) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     if ctx.db.look(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
         let z = ctx.db.zsets.at[f.id].order
         let bounds = apply_range_bounds(rc, z, p, buf, 2u64)
-        let (start_rank, take, rev) = limited_slice(bounds.0, bounds.1, rc.rev, rc.has_limit, rc.offset, rc.count)
-        range_reply(mut out, ses, z, start_rank, take, rev, rc.withscores)
+        let (start_rank, take) = limited_slice(bounds.0, bounds.1, rc.rev, rc.has_limit, rc.offset, rc.count)
+        range_reply(mut out, ses, z, start_rank, take, rc.rev, rc.withscores)
     } else {
         pulse.resp.array(mut out, 0u64)
     }
@@ -871,14 +823,12 @@ fn cmd_zrangestore(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     let maybe = ctx.db.look(src, .ZSet, now)?
     let start_rank: u64 = 0u64
     let take: u64 = 0u64
-    let rev = rc.rev
     if maybe is .Some(f) {
         let z = ctx.db.zsets.at[f.id].order
         let bounds = apply_range_bounds(rc, z, p, buf, 3u64)
         let s = limited_slice(bounds.0, bounds.1, rc.rev, rc.has_limit, rc.offset, rc.count)
         start_rank = s.0
         take = s.1
-        rev = s.2
     }
     if take == 0u64 {
         if ctx.db.remove(dst, now) {
@@ -896,7 +846,7 @@ fn cmd_zrangestore(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     let c = zsrc.cursor_at(start_rank) ?? pulse.zset.Cursor { node: 0, idx: 0, small: false, valid: false }
     let k: u64 = 0u64
     while k < take {
-        let item = if rev { c.prev(zsrc) } else { c.next(zsrc) }
+        let item = if rc.rev { c.prev(zsrc) } else { c.next(zsrc) }
         if item is .Some(v) {
             items_s.push(v.0)
             let mv: Vec<u8> = v.1.to_vec()
@@ -922,29 +872,29 @@ fn cmd_zrangestore(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 fn cmd_zrevrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let withscores = false
+    let limited = false
     let oi: u64 = 4u64
     while oi < argc {
-        if !pulse.cmd.name_is(p.arg(buf, oi), "WITHSCORES") {
+        if pulse.cmd.name_is(p.arg(buf, oi), "WITHSCORES") {
+            withscores = true
+            oi += 1u64
+        } else if pulse.cmd.name_is(p.arg(buf, oi), "LIMIT") && oi + 2 < argc {
+            // Redis reads it, and minds only a count that isn't -1.
+            if pulse.cmd.parse_int(p.arg(buf, oi + 1)) is .None { return pulse.cmd.reply_not_integer(mut out) }
+            limited = (pulse.cmd.parse_int(p.arg(buf, oi + 2)) ?? return pulse.cmd.reply_not_integer(mut out)) != -1
+            oi += 3
+        } else {
             return pulse.cmd.reply_syntax(mut out)
         }
-        withscores = true
-        oi += 1u64
     }
+    if limited { return pulse.cmd.fail_with(mut out, "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX") }
     let .Some(r1) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
         return pulse.cmd.fail_with(mut out, "ERR value is not an integer or out of range")
     }
     let .Some(r2) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
         return pulse.cmd.fail_with(mut out, "ERR value is not an integer or out of range")
     }
-    if ctx.db.look(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
-        let z = ctx.db.zsets.at[f.id].order
-        let bounds = rank_bounds(z.len(), r1, r2, true)
-        let (start_rank, take, rev) = limited_slice(bounds.0, bounds.1, true, false, 0i64, -1i64)
-        range_reply(mut out, ses, z, start_rank, take, rev, withscores)
-    } else {
-        pulse.resp.array(mut out, 0u64)
-    }
-    .Continue
+    answer_range(mut ctx, ses, p, buf, now, mut out, RangeCmd { rev: true, r1, r2, withscores })?
 }
 
 fn cmd_legacy_range(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: u8, rev: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
@@ -956,7 +906,6 @@ fn cmd_legacy_range(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
     while i < argc {
         let o = p.arg(buf, i)
         if pulse.cmd.name_is(o, "WITHSCORES") {
-            if kind == 2u8 { return pulse.cmd.fail_with(mut out, "ERR syntax error, WITHSCORES not supported in combination with BYLEX") }
             rc.withscores = true
             i += 1u64
         } else if pulse.cmd.name_is(o, "LIMIT") {
@@ -975,85 +924,22 @@ fn cmd_legacy_range(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
             return pulse.cmd.reply_syntax(mut out)
         }
     }
-    let a1 = p.arg(buf, 2)
-    let a2 = p.arg(buf, 3)
-    if kind == 1u8 {
-        let minarg = if rev { a2 } else { a1 }
-        let maxarg = if rev { a1 } else { a2 }
-        let .Some(minb) = parse_score_bound(minarg) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max is not a float")
-        }
-        let .Some(maxb) = parse_score_bound(maxarg) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max is not a float")
-        }
-        rc.min_s = minb.val
-        rc.min_ex = minb.ex
-        rc.max_s = maxb.val
-        rc.max_ex = maxb.ex
-    } else {
-        let minarg = if rev { a2 } else { a1 }
-        let maxarg = if rev { a1 } else { a2 }
-        let .Some(minb) = parse_lex_bound(minarg) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max not valid string range item")
-        }
-        let .Some(maxb) = parse_lex_bound(maxarg) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max not valid string range item")
-        }
-        rc.min_l = minb
-        rc.max_l = maxb
-    }
-    if ctx.db.look(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
-        let z = ctx.db.zsets.at[f.id].order
-        let bounds = apply_range_bounds(rc, z, p, buf, 2u64)
-        let (start_rank, take, direction) = limited_slice(bounds.0, bounds.1, rev, rc.has_limit, rc.offset, rc.count)
-        range_reply(mut out, ses, z, start_rank, take, direction, rc.withscores)
-    } else {
-        pulse.resp.array(mut out, 0u64)
-    }
-    .Continue
+    if rc.withscores && kind == 2 { return pulse.cmd.fail_with(mut out, "ERR syntax error, WITHSCORES not supported in combination with BYLEX") }
+    rc = parse_range_bounds(p, buf, 2u64, rc)
+    if rc.err != 0u8 { return range_error(mut out, rc.err) }
+    answer_range(mut ctx, ses, p, buf, now, mut out, rc)?
 }
 
 fn cmd_zremrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: u8) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let rc = RangeCmd {}
     rc.kind = kind
-    let a1 = p.arg(buf, 2)
-    let a2 = p.arg(buf, 3)
-    if kind == 0u8 {
-        let .Some(r1) = pulse.cmd.parse_int(a1) else {
-            return pulse.cmd.fail_with(mut out, "ERR value is not an integer or out of range")
-        }
-        let .Some(r2) = pulse.cmd.parse_int(a2) else {
-            return pulse.cmd.fail_with(mut out, "ERR value is not an integer or out of range")
-        }
-        rc.r1 = r1
-        rc.r2 = r2
-    } else if kind == 1u8 {
-        let .Some(minb) = parse_score_bound(a1) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max is not a float")
-        }
-        let .Some(maxb) = parse_score_bound(a2) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max is not a float")
-        }
-        rc.min_s = minb.val
-        rc.min_ex = minb.ex
-        rc.max_s = maxb.val
-        rc.max_ex = maxb.ex
-    } else {
-        let .Some(minb) = parse_lex_bound(a1) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max not valid string range item")
-        }
-        let .Some(maxb) = parse_lex_bound(a2) else {
-            return pulse.cmd.fail_with(mut out, "ERR min or max not valid string range item")
-        }
-        rc.min_l = minb
-        rc.max_l = maxb
-    }
+    rc = parse_range_bounds(p, buf, 2u64, rc)
+    if rc.err != 0u8 { return range_error(mut out, rc.err) }
     let k = p.arg(buf, 1)
     let .Some(f) = ctx.db.look(k, .ZSet, now)? else {
         pulse.resp.integer(mut out, 0i64)
         return .Continue
     }
-    let zlen = ctx.db.zsets.at[f.id].order.len()
     let bounds = apply_range_bounds(rc, ctx.db.zsets.at[f.id].order, p, buf, 2u64)
     let removed: u64 = if bounds.1 > bounds.0 { bounds.1 - bounds.0 } else { 0u64 }
     if removed > 0u64 {
@@ -1071,7 +957,6 @@ fn cmd_zremrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
         else { ctx.event(pulse.ctx.EV_ZSET, "zremrangebylex", k) }
         if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     }
-    let _ = zlen
     pulse.resp.integer(mut out, removed.to_i64())
     .Continue
 }
@@ -1127,10 +1012,6 @@ fn cmd_zpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     }
     let k = p.arg(buf, 1)
     let .Some(f) = ctx.db.look(k, .ZSet, now)? else {
-        pulse.resp.array(mut out, 0u64)
-        return .Continue
-    }
-    if count == 0u64 {
         pulse.resp.array(mut out, 0u64)
         return .Continue
     }
@@ -1204,13 +1085,10 @@ fn cmd_zmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     if after >= argc { return pulse.cmd.reply_syntax(mut out) }
     let .Some(max) = parse_where(p.arg(buf, after)) else { return pulse.cmd.reply_syntax(mut out) }
     let .Some(count) = parse_count(p, buf, after + 1u64, 1u64, mut out) else { return .Continue }
-    let t: pulse.cmd.TimeoutParse = .Bad
+    let until: i64 = 0
     if blocking {
-        t = pulse.cmd.parse_timeout(p.arg(buf, 1))
-        if t == .Bad || t == .Negative || t == .OutOfRange {
-            pulse.cmd.timeout_error(mut out, t)
-            return .Continue
-        }
+        let .Some(at) = pulse.cmd.deadline(p.arg(buf, 1), now, mut out) else { return .Continue }
+        until = at
     }
     for i in at + 1u64..after {
         let k = p.arg(buf, i)
@@ -1238,7 +1116,7 @@ fn cmd_zmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     }
     let keys: Vec<Vec<u8>> = Vec.with_capacity(nk)
     for i in at + 1u64..after { keys.push(p.arg(buf, i).to_vec()) }
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, until, mut out)
 }
 
 /// The sorted set a move takes from, and the one it adds to when that exists already.
@@ -1284,7 +1162,7 @@ fn finish_move(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, src: [u8], dst: [
         reply_nested_pair(mut out, ses.resp, member, score)
         if zs_get(ctx.db.zsets.at[id], member) is .Some(old) {
             if old == score { continue }
-            zs_change(mut ctx.db.zsets.at[id], member, old, score, max_e, max_v)
+            zs_change(mut ctx.db.zsets.at[id], member, old, score)
         } else {
             zs_new(mut ctx.db.zsets.at[id], member, score, max_e, max_v)
         }
@@ -1402,37 +1280,31 @@ fn cmd_zmovemember(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn cmd_bzpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, max: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
-    let t = pulse.cmd.parse_timeout(p.arg(buf, argc - 1u64))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, argc - 1u64), now, mut out) else { return .Continue }
     let last = argc - 1u64
     let i: u64 = 1u64
     while i < last {
         let k = p.arg(buf, i)
         if ctx.db.look(k, .ZSet, now)? is .Some(f) {
-            if ctx.db.zsets.at[f.id].order.len() > 0u64 {
-                if pop_one(mut ctx.db.zsets.at[f.id], max) is .Some(pair) {
-                    let emptied = ctx.db.zsets.at[f.id].order.len() == 0u64
-                    if emptied { ctx.db.drop_found(f) }
-                    ctx.changed(k)
-                    ctx.event(pulse.ctx.EV_ZSET, if max { "zpopmax" } else { "zpopmin" }, k)
-                    if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
-                    pulse.resp.array(mut out, 3u64)
-                    pulse.resp.bulk(mut out, k)
-                    pulse.resp.bulk(mut out, pair.1.view_of())
-                    reply_score(mut out, ses.resp, pair.0)
-                    prop_pop(mut ctx, max, k, 1u64, false)
-                }
-                return .Continue
+            if pop_one(mut ctx.db.zsets.at[f.id], max) is .Some(pair) {
+                let emptied = ctx.db.zsets.at[f.id].order.len() == 0u64
+                if emptied { ctx.db.drop_found(f) }
+                ctx.changed(k)
+                ctx.event(pulse.ctx.EV_ZSET, if max { "zpopmax" } else { "zpopmin" }, k)
+                if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+                pulse.resp.array(mut out, 3u64)
+                pulse.resp.bulk(mut out, k)
+                pulse.resp.bulk(mut out, pair.1.view_of())
+                reply_score(mut out, ses.resp, pair.0)
+                prop_pop(mut ctx, max, k, 1u64, false)
             }
+            return .Continue
         }
         i += 1u64
     }
     let keys: Vec<Vec<u8>> = Vec.with_capacity(last - 1u64)
     for j in 1u64..last { keys.push(p.arg(buf, j).to_vec()) }
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, until, mut out)
 }
 
 
@@ -1440,16 +1312,12 @@ fn cmd_bzmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let src = p.arg(buf, 1)
     let dst = p.arg(buf, 2)
     let .Some(max) = parse_where(p.arg(buf, 3)) else { return pulse.cmd.reply_syntax(mut out) }
-    let t = pulse.cmd.parse_timeout(p.arg(buf, 4))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, 4), now, mut out) else { return .Continue }
     let .Some(count) = parse_count(p, buf, 5u64, 1u64, mut out) else { return .Continue }
     if ctx.db.look(src, .ZSet, now)? is .None {
         let keys: Vec<Vec<u8>> = []
         keys.push(src.to_vec())
-        return pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, t, now, mut out)
+        return pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, until, mut out)
     }
     let .Some(m) = read_move(mut ctx, src, dst, now)? else {
         pulse.resp.null_array_resp(mut out, ses.resp)
@@ -1615,16 +1483,6 @@ fn deliver(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, dst: Option<[u8]>, mo
     ctx.event(pulse.ctx.EV_ZSET, event, k)
 }
 
-fn reply_named_error(mut out: std.bytes.Bytes, prefix: str, name: str) {
-    let b = std.bytes.Bytes.new()
-    b.push_str("ERR ")
-    b.push_str(prefix)
-    b.push_str(" '")
-    b.push_str(name)
-    b.push_str("' command")
-    pulse.resp.error(mut out, b.view_of())
-}
-
 /// The number of keys at argument `at`, which the keys follow; replies when it is wrong.
 fn parse_numkeys(p: pulse.resp.Parser, buf: [u8], at: u64, name: str, mut out: std.bytes.Bytes) -> Option<u64> {
     let .Some(n) = pulse.cmd.parse_int(p.arg(buf, at)) else {
@@ -1632,7 +1490,7 @@ fn parse_numkeys(p: pulse.resp.Parser, buf: [u8], at: u64, name: str, mut out: s
         return .None
     }
     if n <= 0i64 {
-        reply_named_error(mut out, "at least 1 input key is needed for", name)
+        pulse.resp.error(mut out, "ERR at least 1 input key is needed for '$name' command")
         return .None
     }
     if n.to_u64() > p.argc() - at - 1u64 {
@@ -1833,6 +1691,7 @@ fn cmd_zscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let i: u64 = 3
     while i < argc {
         let o = p.arg(buf, i)
+        if pulse.cmd.name_is(o, "NOVALUES") { return pulse.cmd.fail_with(mut out, "ERR NOVALUES option can only be used in HSCAN") }
         if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
         if pulse.cmd.name_is(o, "MATCH") {
             pat = .Some(p.arg(buf, i + 1u64))

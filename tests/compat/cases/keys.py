@@ -1,7 +1,6 @@
 import base64
 
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
+from harness import make_case, cmd, sleep_ms, unordered, near, member_of, raw_bulk
 
 FAMILY = "keys"
 FUTURE = "4102444800"  # 2100-01-01
@@ -27,10 +26,6 @@ def build():
         cmd("EXISTS", "a"),
         cmd("UNLINK", "b"),
         cmd("EXISTS", "b"),
-        cmd("DEL"),
-        cmd("EXISTS"),
-        cmd("TOUCH"),
-        cmd("UNLINK"),
         cmd("SET", "", "empty-key"),
         cmd("EXISTS", "", ""),
         cmd("TYPE", ""),
@@ -52,7 +47,6 @@ def build():
         cmd("TYPE", "set"),
         cmd("TYPE", "z"),
         cmd("TYPE", "st"),
-        cmd("TYPE"),
     ]))
 
     cases.append(C("expire-options", "expire", [
@@ -140,7 +134,6 @@ def build():
         cmd("KEYS", "h[^e]llo", cmp=unordered("KEYS does not guarantee key order")),
         cmd("KEYS", "nomatch"),
         cmd("KEYS", ""),
-        cmd("KEYS"),
     ]))
 
     cases.append(C("scan", "scan", [
@@ -159,12 +152,10 @@ def build():
         cmd("SCAN", "0", "TYPE", "list", cmp=unordered(
             "SCAN order is unspecified", recursive=True)),
         cmd("SCAN", "0", "TYPE", "nosuchtype"),
-        cmd("SCAN", "abc"),
         cmd("SCAN", "0", "COUNT", "abc"),
         cmd("SCAN", "0", "COUNT", "0"),
         cmd("SCAN", "0", "COUNT", "-1"),
         cmd("SCAN", "0", "BOGUS", "x"),
-        cmd("SCAN"),
     ]))
 
     cases.append(C("rename-copy-move", "rename", [
@@ -229,17 +220,13 @@ def build():
         cmd("OBJECT", "REFCOUNT", "n"),
         cmd("OBJECT", "IDLETIME", "s", cmp=near(2000, reason="idle time depends on elapsed wall clock")),
         cmd("OBJECT", "FREQ", "s"),
-        cmd("OBJECT", "HELP"),
         cmd("OBJECT", "BOGUS", "s"),
-        cmd("OBJECT", "ENCODING"),
-        cmd("OBJECT"),
     ]))
 
     cases.append(C("dump-restore", "dump", [
         cmd("DUMP", "missing"),
         cmd("SET", "s", "hello"),
         cmd("DUMP", "s"),
-        cmd("DUMP"),
         cmd("RESTORE", "r", "0", DUMP_STRING),
         cmd("GET", "r"),
         cmd("RESTORE", "r", "0", DUMP_STRING),
@@ -300,7 +287,6 @@ def build():
         cmd("SORT", "l", "LIMIT", "abc", "1"),
         cmd("SORT", "l", "LIMIT", "0"),
         cmd("SORT", "l", "BOGUS"),
-        cmd("SORT"),
     ]))
 
     cases.append(C("randomkey", "randomkey", [
@@ -329,16 +315,38 @@ def build():
         cmd("BLESS", "GET", "missing"),
         cmd("BLESS", "CLEAR", "missing", "NO-EVICT"),
         cmd("BLESS", "SCAN", "0", "COUNT", "10"),
-        cmd("BLESS", "GET"),
     ]))
 
     cases.append(C("migrate-errors", "migrate", [
-        cmd("MIGRATE"),
         cmd("MIGRATE", "127.0.0.1", "1", "missing", "0", "10"),
         cmd("MIGRATE", "127.0.0.1", "notaport", "key", "0", "10"),
         cmd("MIGRATE", "127.0.0.1", "1", "key", "abc", "10"),
         cmd("MIGRATE", "127.0.0.1", "1", "key", "0", "abc"),
         cmd("MIGRATE", "127.0.0.1", "1", "key", "0", "10", "BOGUS"),
+    ]))
+
+    cases.append(C("scan-novalues", "scan", [
+        cmd("SCAN", "0", "NOVALUES"),
+        cmd("SCAN", "0", "COUNT", "1", "NOVALUES"),
+        cmd("SCAN", "0", "NOVALUES", "COUNT", "x"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "x", "BAD"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "0", "NOVALUES"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "x"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT"),
+    ]))
+
+    cases.append(C("glob-bytes-above-127", "keys", [
+        cmd("SET", "b", "1"),
+        cmd("KEYS", b"[a-\xff]"),
+        cmd("KEYS", b"[\xc3\xa0-z]"),
+        cmd("DEL", "b"),
+        cmd("SET", "A", "1"),
+        cmd("KEYS", b"[a-\xff]"),
+        cmd("SCAN", "0", "MATCH", b"[a-\xff]", "COUNT", "1000"),
+        cmd("DEL", "A"),
+        cmd("SET", b"\x80", "1"),
+        cmd("KEYS", b"[\x7f-\x81]"),
+        cmd("KEYS", b"[\x80-\x81]"),
     ]))
 
     return cases

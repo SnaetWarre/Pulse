@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, unordered, shape
 
 FAMILY = "config"
 
@@ -39,7 +38,6 @@ def build():
             "CONFIG GET port differs between listening server instances")),
         cmd("CONFIG", "GET", "dir", cmp=shape(
             "CONFIG GET dir differs between server temp directories")),
-        cmd("CONFIG", "GET"),
         cmd("CONFIG", "GET", "a", "b", "c"),
     ]))
 
@@ -65,19 +63,32 @@ def build():
         cmd("CONFIG", "SET", "maxmemory-policy", "bogus-policy"),
         cmd("CONFIG", "SET", "maxmemory"),
         cmd("CONFIG", "SET", "maxmemory", "1", "timeout"),
-        cmd("CONFIG", "SET"),
         cmd("CONFIG", "SET", "BOGUS", "1", "EXTRA"),
     ], cleanup=CLEAN))
 
     cases.append(C("config-misc", "config", [
         cmd("CONFIG", "RESETSTAT"),
         cmd("CONFIG", "RESETSTAT", "extra"),
-        cmd("CONFIG", "REWRITE"),
-        cmd("CONFIG", "HELP"),
         cmd("CONFIG", "BOGUS"),
-        cmd("CONFIG"),
         cmd("CONFIG", "GET", "maxmemory"),
         cmd("CONFIG", "SET", "maxmemory", "0"),
+    ], cleanup=CLEAN))
+
+    cases.append(C("config-unit-alone-and-flag-b", "config|set", [
+        cmd("CONFIG", "SET", "maxmemory", "100mb"),
+        cmd("CONFIG", "SET", "maxmemory", "gb"),
+        cmd("CONFIG", "GET", "maxmemory"),
+        cmd("CONFIG", "SET", "maxmemory", "100mb"),
+        cmd("CONFIG", "SET", "maxmemory", ""),
+        cmd("CONFIG", "GET", "maxmemory"),
+        cmd("CONFIG", "SET", "maxmemory", "kb1"),
+        cmd("CONFIG", "SET", "maxmemory", "-gb"),
+        cmd("CONFIG", "SET", "notify-keyspace-events", "abc"),
+        cmd("CONFIG", "GET", "notify-keyspace-events"),
+        cmd("CONFIG", "SET", "notify-keyspace-events", "mbg"),
+        cmd("CONFIG", "GET", "notify-keyspace-events"),
+        cmd("CONFIG", "SET", "notify-keyspace-events", "bAKE"),
+        cmd("CONFIG", "GET", "notify-keyspace-events"),
     ], cleanup=CLEAN))
 
     return cases

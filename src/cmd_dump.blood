@@ -101,7 +101,7 @@ pub fn write_value(db: pulse.db.Db, i: u64, mut out: Vec<u8>, pack: bool) -> boo
                 for _ in 0..n {
                     let (score, member) = c.prev(z.order) ?? break
                     pulse.rdb.write_string(mut out, member, pack)
-                    pulse.rdb.push_u64_le(mut out, score.to_bits())
+                    out.push_u64_le(score.to_bits())
                 }
             } else {
                 let lp = pulse.rdb.lp_new()
@@ -172,16 +172,16 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
     }
     put(mut ctx, k, move v)
     if at != 0 { let _ = ctx.db.set_expiry(k, at, now) }
-    ctx.db.set_access(k, idle, freq, now)
     ctx.changed(k)
+    ctx.db.set_access(k, idle, freq, now)
     ctx.prop_start()
-    ctx.prop_array(if absolute || at == 0 { 5 } else { 6 })
+    ctx.prop_array(if at == 0 { 5 } else { 6 })
     ctx.prop_bulk(b"RESTORE")
     ctx.prop_bulk(k)
     ctx.prop_i64(at)
     ctx.prop_bulk(payload)
     ctx.prop_bulk(b"REPLACE")
-    if !(absolute || at == 0) { ctx.prop_bulk(b"ABSTTL") }
+    if at != 0 { ctx.prop_bulk(b"ABSTTL") }
     ctx.event(pulse.ctx.EV_GENERIC, "restore", k)
     pulse.resp.simple(mut out, "OK")
     .Continue
