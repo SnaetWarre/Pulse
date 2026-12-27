@@ -471,6 +471,7 @@ priv enum Test {
     Regex
 }
 
+@derive(Copy)
 priv struct Wanted {
     how: Test
     /// Which argument has the text.

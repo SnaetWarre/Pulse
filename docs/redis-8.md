@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG` and `ACL` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, array, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG` and `ACL` commands.
 
 - `MIGRATE` is missing.
 - Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
@@ -149,7 +149,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
 - `CONFIG GET dir` keeps symbolic links as they were given.
 - `--port 0` picks a free port. Redis refuses to start.
-- Redis checks a few values more at startup: `array-slice-size`, `proc-title-template` and `locale-collate`.
+- Redis checks a few values more at startup: `proc-title-template` and `locale-collate`.
 - A client with `MONITOR` that falls more than 32 MiB behind is disconnected, as a subscriber is. Redis has no limit for it by default.
 - `MODULE LIST` names `vectorset`, as Redis does, but Pulse can't load modules.
 - `LOLWUT` draws its own picture.
@@ -168,6 +168,12 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `RESTORE` of a small hash, set or sorted set takes 3 to 6 times as long as in Redis, about 9 to 24 microseconds for 100 items. Redis stores the packed bytes as they are, and Pulse builds its own tables.
 - `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
 - Set commands may return members in another order, which Redis leaves open. `SMEMBERS` on a small set of integers sorts them, as Redis does.
+- `ARINFO` describes how Redis would arrange the array, not how Pulse does. The numbers are the same as long as `array-sparse-kmin` and `array-sparse-kmax` stay what they were when the array was made. After a change, the ones that `FULL` adds can be a little off.
+- `ARLASTITEMS` refuses to reply with more than 1,000,000 places if some of them are empty, as `ARGETRANGE` does. In Redis two values far apart are enough for a reply without end.
+- `ARGREP` with `RE` finds the same as Redis with these exceptions. In some patterns Redis lets `$` match before a zero byte, and minds the case of `\x41` with `NOCASE`. Redis lets letters through that a set excludes, when a range follows a letter that is in it, as in `[^aa-c]`, or a class does and `NOCASE` is on, as in `[^ab[:alpha:]]`. Pulse has no approximate matching, such as `{~1}`. Redis 8.12.2 accepts it, and can crash on it.
+- A pattern that would take more than 20,000 instructions, such as `((a{0,255}){0,255}){0,255}`, gets `Out of memory`. One `ARGREP` ends with `ERR regular expression takes too long` when its patterns need more than 100 million steps, not counting one per byte. Redis has neither limit, and this pattern stopped it in our test.
+- An array index with a zero byte in it is an error. Redis stops reading there.
+- `RESTORE` of an array keeps every double as it was dumped. Redis drops the last two bits of one that it would not have written.
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
 - An expired hash field or set member that nobody has removed yet still counts in Redis for a moment, for instance in the replies of `HLEN`, `SCARD`, `HDEL` and `SREM`. Pulse removes it before the command runs, and sends the `hexpired` or `sexpired` event then. `ZUNION` and its relatives refuse a set with expiring members, and in that moment only Redis still does.
 - `OBJECT ENCODING` can differ after `SDIFFSTORE`.

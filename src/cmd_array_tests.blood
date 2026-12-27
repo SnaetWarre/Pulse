@@ -1,0 +1,58 @@
+namespace pulse.cmd_array
+
+/// Runs commands, each a line of words, and returns the reply to the last one.
+priv fn reply(mut db: pulse.db.Db, lines: str) -> str needs { std.test.Asserts } {
+    let last: str = ""
+    for line in lines.split("; ") {
+        let words = line.split(" ")
+        let b = std.bytes.Bytes.new()
+        pulse.resp.array(mut b, words.len())
+        for w in words { pulse.resp.bulk(mut b, std.bytes.of_str(if w == "''" { "" } else { w })) }
+        let req = b.into_vec()
+        let p = pulse.resp.Parser.new()
+        assert p.next(req) is .Ready
+        let out = std.bytes.Bytes.new()
+        let _ = pulse.cmd.exec(mut db, p, req, 1000, mut out)
+        p.finish()
+        last = pulse.ctx.bytes_to_str(out.view_of()).replace("\r\n", " ")
+    }
+    last
+}
+
+test "array commands reply as Redis does" {
+    for (lines, want) in [
+        ("ARSET a 3 x y; ARSET a 4 z w", ":1 "), ("ARSET a -1 x", "-ERR invalid array index "), ("ARSET a 18446744073709551614 x y", "-ERR array index overflow "),
+        ("ARMSET a 1 x 2", "-ERR wrong number of arguments for 'armset' command "), ("ARMSET a 1 x 1 y; ARGET a 1", "$1 y "), ("ARSET a 1 x; ARGET a -5", "-ERR invalid array index "),
+        // C reads these as numbers from 2^64 down.
+        ("ARSET a 18446744073709551611 x; ARGET a -05", "$1 x "),
+        ("ARINSERT a x y; ARNEXT a", ":2 "), ("ARSET a 0 x; ARSEEK a 18446744073709551615; ARNEXT a", "$-1 "), ("ARSET a 0 x; ARSEEK a 18446744073709551614; ARINSERT a x y", "-ERR insert index overflow "),
+        ("ARSET a 1 x 5; ARGETRANGE a 3 0", "*4 $-1 $1 5 $1 x $-1 "), ("ARSET a 1 x 5 z; ARSCAN a 9 0 LIMIT 2", "*2 *2 :3 $1 z *2 :2 $1 5 "),
+        ("ARRING a 3 a b c d e; ARLASTITEMS a 9", "*3 $1 c $1 d $1 e "), ("ARRING a 3 a b c d e; ARRING a 5 f; ARLASTITEMS a 9 REV", "*4 $1 f $1 e $1 d $1 c "),
+        ("ARRING a 5 a b c d e; ARSEEK a 3; ARRING a 2 f; ARGETRANGE a 0 9", "*10 $1 f $1 c $-1 $-1 $-1 $-1 $-1 $-1 $-1 $-1 "),
+        ("ARRING a 0 x", "-ERR size must be positive "), ("ARSET a 0 1 2 3.5 x; AROP a 0 9 SUM", "$3 6.5 "), ("ARSET a 0 0.1 0.2; AROP a 0 9 SUM", "$3 0.3 "),
+        ("ARSET a 0 9223372036854775807 1; AROP a 0 9 SUM", "$22 9.2233720368547758e+18 "), ("ARSET a 0 3 -7 x; AROP a 0 9 MIN", "$2 -7 "), ("ARSET a 0 3 -7 x; AROP a 9 0 MAX", "$1 3 "),
+        ("ARSET a 0 3.99; AROP a 0 9 MAX", "$18 3.9900000000000002 "), ("ARSET a 0 -0; AROP a 0 9 MAX", "$2 -0 "), ("ARSET a 0 1e-5 x; AROP a 0 9 SUM", "$5 1e-05 "),
+        ("ARSET a 0 6 3.9 1e30; AROP a 0 9 AND", ":2 "), ("ARSET a 0 6 3; AROP a 0 9 XOR", ":5 "), ("ARSET a 0 x x y; AROP a 0 9 MATCH x", ":2 "), ("ARSET a 0 x; AROP a 0 9 SUM", "$-1 "),
+        ("AROP a 0 1 FOO", "-ERR unknown operation "), ("ARSET a 0 foo bar Foo; ARGREP a - + MATCH oo NOCASE", "*2 :0 :2 "), ("ARSET a 0 foo bar Foo; ARGREP a + - GLOB [fF]* RE ^b", "*3 :2 :1 :0 "),
+        ("ARSET a 0 foo bar fob; ARGREP a - + MATCH o RE b$ AND WITHVALUES", "*1 *2 :2 $3 fob "), ("ARGREP a - + RE (", "-ERR invalid regular expression: Missing ')' "),
+        ("ARGREP a - + RE (a)\\1", "-ERR regular expression backreferences are not supported "), ("ARGREP a - + LIMIT 1", "-ERR syntax error "),
+        ("ARSET a 0 x y z; ARDEL a 0 0 7", ":1 "), ("ARSET a 0 x y z; ARDELRANGE a 9 1 0 0; EXISTS a", ":0 "), ("ARINFO nokey", "-ERR no such key "), ("SET a x; ARLEN a", "-WRONGTYPE Operation against a key holding the wrong kind of value "),
+        ("ARSET a 0 x; OBJECT ENCODING a", "$12 sliced-array "), ("ARSET a 5 x y; COPY a b; ARDEL a 5; ARGETRANGE b 5 6", "*2 $1 x $1 y "),
+        ("ARINSERT a 1 2; ARINFO a FULL", "*24 $5 count :2 $3 len :2 $17 next-insert-index :2 $6 slices :1 $14 directory-size :1 $17 super-dir-entries :0 $10 slice-size :4096 $12 dense-slices :0 $13 sparse-slices :1 $14 avg-dense-size $1 0 $14 avg-dense-fill $1 0 $15 avg-sparse-size $1 4 "),
+    ] {
+        let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+        assert reply(mut db, lines) == want
+    }
+}
+
+test "long texts are searched in time that goes by their length" {
+    let text: Vec<u8> = []
+    text.resize_u8(200_000, 'a')
+    let part: Vec<u8> = []
+    part.resize_u8(100_000, 'a')
+    assert contains(text, part, false)
+    part.push_byte('b')
+    assert !contains(text, part, false)
+    text.push_byte('B')
+    assert contains(text, part, true) && !contains(text, part, false)
+}

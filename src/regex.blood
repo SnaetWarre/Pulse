@@ -46,6 +46,7 @@ pub fn Refused.text(r: Refused) -> [u8] {
     }
 }
 
+@derive(Copy)
 pub struct Bad { pub why: Refused }
 
 /// The most instructions a program has, and how deep groups go.
