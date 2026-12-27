@@ -107,6 +107,8 @@ pub struct Proto {
     pub ups: Vec<UpDesc>
     pub hints: Vec<Hint>
     pub source: u32
+    /// See `Lexer.chunk`.
+    pub chunk: u32
     pub params: u8
     pub vararg: bool
     pub regs: u8
@@ -123,7 +125,7 @@ pub fn Protos.new() -> Protos { Protos { at: [blank_proto()], free: [] } }
 fn blank_proto() -> Proto {
     Proto {
         code: [], consts: [], lines: [], protos: [], ups: [], hints: [],
-        source: NONE, params: 0, vararg: false, regs: 0, mark: .Free,
+        source: NONE, chunk: NONE, params: 0, vararg: false, regs: 0, mark: .Free,
     }
 }
 
@@ -202,7 +204,7 @@ fn Parser.generate(p: Parser, mut h: Heap, mut protos: Protos, body: u32) -> u32
     }
     let proto = Proto {
         code: tight(g.code), consts: tight(g.consts), lines: tight(g.lines), protos: f.protos.clone(), ups: f.ups.clone(),
-        hints: tight(g.hints), source: p.lx.source, params: f.params.to_u8(), vararg: f.vararg, regs: g.top.to_u8(),
+        hints: tight(g.hints), source: p.lx.source, chunk: p.lx.chunk, params: f.params.to_u8(), vararg: f.vararg, regs: g.top.to_u8(),
         mark: .White,
     }
     let cost = proto.cost()
@@ -238,7 +240,7 @@ fn Gen.alloc(mut g: Gen, p: Parser, mut h: Heap, n: u32) -> u32 fails { Raise } 
     g.free += n
     if g.free > MAX_REGS {
         let msg = "function or expression too complex"
-        let lx = Lexer { at: 0, line: g.line, source: p.lx.source, lexeme: [] }
+        let lx = Lexer { at: 0, line: g.line, source: p.lx.source, chunk: p.lx.chunk, lexeme: [] }
         fail lx.fail(mut h, msg, "")
     }
     g.top = std.num.max(g.top, g.free + 1)

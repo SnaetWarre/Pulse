@@ -82,6 +82,7 @@ fn Vm.open_libs(mut vm: Vm) fails { Raise } {
     let meta = vm.heap.table(0, 0)?
     vm.add_native(meta, "__index", NAT_NO_GLOBAL)?
     vm.heap.tables[g.to_u64()].meta = meta
+    vm.no_global = meta
 }
 
 /// Makes the globals and the libraries in them read-only, metatables included.

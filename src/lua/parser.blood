@@ -115,9 +115,9 @@ const MAX_LOCALS: u64 = 200
 const MAX_UPS: u64 = 60
 
 /// Compiles a chunk and returns the index of its prototype.
-pub fn compile(mut h: Heap, mut protos: Protos, src: [u8], source: u32) -> u32 fails { Raise } {
+pub fn compile(mut h: Heap, mut protos: Protos, src: [u8], source: u32, chunk: u32) -> u32 fails { Raise } {
     let p = Parser {
-        lx: Lexer { at: 0, line: 1, source, lexeme: [] },
+        lx: Lexer { at: 0, line: 1, source, chunk, lexeme: [] },
         tok: token(.Eof, 0, 0),
         ahead: token(.Eof, 0, 0),
         has_ahead: false,

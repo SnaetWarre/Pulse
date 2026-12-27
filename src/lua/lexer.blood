@@ -26,6 +26,8 @@ pub struct Lexer {
     pub line: u32
     /// How the chunk is called in messages.
     pub source: u32
+    /// The name that the chunk was given, with its `@` or `=`.
+    pub chunk: u32
     /// The last text with its quotes, for messages.
     lexeme: Vec<u8>
 }

@@ -67,7 +67,8 @@ const MAX_CHUNK_NAME: u64 = 63
 fn Vm.load_text(mut vm: Vm, c: Args, src: Vec<u8>, name: Vec<u8>) -> Did fails { Raise } {
     vm.heap.work(src.len() * 4)
     let source = vm.heap.intern(chunk_name(name))
-    let r: Option<u32> = try { .Some(compile(mut vm.heap, mut vm.protos, src, source)?) } catch { Raise {} => .None }
+    let chunk = vm.heap.intern(name)
+    let r: Option<u32> = try { .Some(compile(mut vm.heap, mut vm.protos, src, source, chunk)?) } catch { Raise {} => .None }
     if r is .Some(proto) { return vm.ret(c, .Func(vm.heap.closure(proto, [])?)) }
     vm.stack[c.at + 1] = vm.heap.err
     vm.stack[c.at] = .Nil

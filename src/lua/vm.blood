@@ -131,6 +131,8 @@ pub struct Vm {
     pub threads: Vec<Thread>
     pub current: u32
     pub globals: u32
+    /// The metatable that makes reading a missing field an error.
+    pub no_global: u32
     /// The metatable of all strings.
     pub string_meta: u32
     pub names: Names
@@ -148,9 +150,15 @@ pub struct Vm {
     stack_bytes: u64
     pub jobs: Vec<Job>
     pub json: Json
+    /// Where the last error came up.
+    pub failed: Place
     /// The seconds `os.clock` returns. The host sets it.
     pub clock: f64
 }
+
+/// A line of a chunk.
+@derive(Copy)
+pub struct Place { pub chunk: u32, pub line: u32 }
 
 /// Steps between two times that the host is asked.
 pub const SLICE: i64 = 20_000
@@ -192,9 +200,9 @@ pub fn Vm.new(seed: u64) -> Vm fails { Raise } {
     let string_meta = heap.table(0, 0)?
     let vm = Vm {
         heap: move heap, protos: Protos.new(), stack: [], frames: [], top: 0,
-        threads: [blank_thread(.Running)], current: MAIN, globals, string_meta, names,
+        threads: [blank_thread(.Running)], current: MAIN, globals, no_global: NONE, string_meta, names,
         roots: [], free_roots: [], nested: 0, strings: NONE, next: .Nil, inext: .Nil, random: 0x1234_abcd_330e, stack_bytes: 0,
-        jobs: [], json: Json {}, clock: 0.0,
+        jobs: [], json: Json {}, clock: 0.0, failed: Place { chunk: NONE, line: 0 },
     }
     vm.room(0)?
     vm.open_libs()?
@@ -294,6 +302,7 @@ fn Vm.mark_proto(mut vm: Vm, first: u32) {
         if id == 0 || vm.protos.at[id].mark != .White { continue }
         vm.protos.at[id].mark = .Black
         vm.mark_string(vm.protos.at[id].source)
+        vm.mark_string(vm.protos.at[id].chunk)
         for i in 0..vm.protos.at[id].consts.len() { if vm.protos.at[id].consts[i] is .Str(s) { vm.mark_string(s) } }
         for i in 0..vm.protos.at[id].hints.len() { vm.mark_string(vm.protos.at[id].hints[i].name) }
         for i in 0..vm.protos.at[id].ups.len() { vm.mark_string(vm.protos.at[id].ups[i].name) }
@@ -321,6 +330,7 @@ pub fn Vm.collect(mut vm: Vm) {
     vm.mark(.Table(vm.globals), mut todo)
     vm.mark(.Table(vm.string_meta), mut todo)
     vm.mark(vm.heap.err, mut todo)
+    if vm.failed.chunk != NONE { vm.mark_string(vm.failed.chunk) }
     vm.mark(vm.next, mut todo)
     vm.mark(vm.inext, mut todo)
     for i in 0..vm.jobs.len() {
@@ -1103,6 +1113,7 @@ pub fn Vm.position(vm: Vm, level: u64) -> Vec<u8> {
 /// Takes the error in `heap.err` to the function that catches it. Returns if there is none.
 fn Vm.unwind(mut vm: Vm) -> Option<Exit> {
     loop {
+        vm.failed = vm.place()
         if vm.heap.err_at {
             vm.heap.err_at = false
             if vm.heap.err is .Str(id) {
@@ -1506,7 +1517,8 @@ fn Vm.slow(mut vm: Vm, i: Instr, base: u64) -> Option<Exit> fails { Raise } {
 /// Compiles a chunk into a function. The name is how messages call it.
 pub fn Vm.load(mut vm: Vm, src: [u8], name: str) -> Value fails { Raise } {
     let source = vm.heap.intern(name)
-    let proto = compile(mut vm.heap, mut vm.protos, src, source)?
+    let chunk = vm.heap.intern("@$name")
+    let proto = compile(mut vm.heap, mut vm.protos, src, source, chunk)?
     .Func(vm.heap.closure(proto, [])?)
 }
 
