@@ -1,14 +1,14 @@
-/// What commands do with files. A command itself can't reach any: it leaves a wish, which the server
-/// fulfils right after it.
+/// What commands do with files and listening sockets. A command itself can't reach any: it leaves a wish,
+/// which the server fulfils right after it.
 namespace pulse.files
 
 /// What a command wants done.
 @derive(Copy, Eq)
-pub enum Task { LoadUsers, SaveUsers, RewriteConfig }
+pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen }
 
 /// `back` is how far before the end of the output the reply `+OK` starts, in case it goes wrong, and 0 if
-/// the client gets none. `text` is what to save.
-pub struct Wish { pub task: Task, pub back: u64, pub text: Vec<u8> = [] }
+/// the client gets none. `text` is what to save, and `before` the settings to go back to if it goes wrong.
+pub struct Wish { pub task: Task, pub back: u64, pub text: Vec<u8> = [], pub before: Vec<(str, str)> = [] }
 
 pub const OK_LEN: u64 = 5
 
@@ -21,8 +21,15 @@ pub fn wish(mut ctx: pulse.ctx.Ctx, task: Task, mut out: std.bytes.Bytes) {
     ctx.db.news = true
 }
 
+/// Leaves the wish to listen where the settings say now. `before` has what they were.
+pub fn wish_listen(mut ctx: pulse.ctx.Ctx, move before: Vec<(str, str)>, mut out: std.bytes.Bytes) {
+    ctx.wishes.push(Wish { task: .Listen, back: OK_LEN, before: move before })
+    pulse.resp.simple(mut out, "OK")
+    ctx.db.news = true
+}
+
 /// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
-pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.ears.Sockets } {
     let gone = false
     for w in std.mem.take(mut ctx.wishes) {
         let why: Option<str> = match w.task {
@@ -35,6 +42,7 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
             },
             .SaveUsers => if replace(in_dir(ctx, ctx.config_get(b"aclfile") ?? ""), w.text, ctx.process.id) is .None { .None } else { .Some("ERR There was an error trying to save the ACLs. Please check the server logs for more information") },
             .RewriteConfig => rewrite_config(ctx),
+            .Listen => listen(mut ctx, w.before),
         }
         let .Some(text) = why else { continue }
         // Without a reply, as after CLIENT REPLY OFF, there is nothing to correct.
@@ -56,6 +64,18 @@ pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs 
     let name = ctx.config_get(b"aclfile") ?? ""
     let text = try { std.sys.Fs.read(in_dir(ctx, name))? } catch { err => return .Err("Error loading ACLs, opening file '$name': ${err.kind}") }
     pulse.cmd_acl.parse(text, name, pulse.cmd_acl.open_channels(ctx))
+}
+
+fn listen(mut ctx: pulse.ctx.Ctx, before: Vec<(str, str)>) -> Option<str> needs { pulse.ears.Sockets } {
+    let port = (pulse.cmd.parse_int(std.bytes.of_str(ctx.config_get(b"port") ?? "")) ?? 0).to_u16()
+    let .Err(_) = pulse.ears.listen(mut ctx, pulse.ears.words(ctx.config_get(b"bind") ?? ""), port, false) else { return .None }
+    // Redis blames the first of the two.
+    let blamed = ""
+    for (name, old) in before {
+        let _ = ctx.config_set(std.bytes.of_str(name), old.clone())
+        if blamed == "" && (name == "bind" || name == "port") { blamed = name.clone() }
+    }
+    .Some("ERR CONFIG SET failed (possibly related to argument '$blamed') - ${if blamed == "bind" { "Failed to bind to specified addresses." } else { "Unable to listen on this port. Check server logs." }}")
 }
 
 /// Writes the settings to the configuration file. Gives the error, if any.

@@ -1,0 +1,178 @@
+/// The sockets that wait for clients: one for each address of the setting `bind`, and one for `unixsocket`.
+/// `CONFIG SET` can change the first kind while the server runs. The loops of the server then find out
+/// from the marks on them which to begin with and which to close.
+namespace pulse.ears
+
+pub struct Ear {
+    /// Never used again for another, unlike `fd`.
+    pub id: u64
+    pub fd: i32
+    /// The word of `bind` that it came from, or the path of a Unix socket.
+    pub word: str
+    /// `127.0.0.1:6379`, or the path again.
+    pub place: str
+    pub unix: bool = false
+    /// A loop waits for clients on it.
+    pub on: bool = false
+    /// Accepting went wrong, for example because too many files are open. The next sweep tries again.
+    pub failed: bool = false
+    /// It has stopped, and only has to be closed.
+    pub gone: bool = false
+}
+
+/// What the module needs of the system.
+pub service Sockets {
+    /// Listens on `ip` and `port`, and returns the socket with the port that it got.
+    fn tcp(ip: std.sys.IpAddr, port: u16, backlog: i32) -> (i32, u16) fails { std.sys.IoError };
+    /// Lets go of the address of a socket at once. A wait that the kernel does for us can keep the socket.
+    fn stop(fd: i32);
+}
+
+const IPPROTO_IPV6: i32 = 41
+const IPV6_V6ONLY: i32 = 26
+
+pub layer Host: Sockets needs { std.os.Libc } {
+    fn tcp(ip: std.sys.IpAddr, port: u16, backlog: i32) -> (i32, u16) fails { std.sys.IoError } {
+        try {
+            let kind = std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK
+            let raw = std.os.Libc.socket(if ip is .V6(_) { std.os.AF_INET6 } else { std.os.AF_INET }, kind, 0)?
+            let fd = std.os.from_raw(raw)
+            errdefer std.os.close_quiet(move fd)
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+            // Otherwise `::` would take every IPv4 address too.
+            if ip is .V6(_) { std.os.set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)? }
+            let (at, len) = std.os.sockaddr_encode(std.sys.SocketAddr.from_ip(ip, port))
+            let _ = std.os.Libc.bind(raw, at, len)?
+            let _ = std.os.Libc.listen(raw, backlog)?
+            let got = std.os.sockaddr_in(0, 0)
+            let room = std.os.SockLen { len: 128 }
+            let _ = std.os.Libc.getsockname(raw, mut got, mut room)?
+            let _ = std.os.into_raw(move fd)
+            (raw, std.os.htons(got.port))
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "")
+        }
+    }
+    fn stop(fd: i32) {
+        let _ = std.os.Libc.shutdown(fd, 2) ?? 0
+    }
+}
+
+/// The address that a word of `bind` names. A `-` before it says that it may be missing.
+pub fn address(word: str) -> Option<std.sys.IpAddr> {
+    let name = if word.starts_with("-") { word[1..word.len] } else { word }
+    if name == "localhost" { return .Some(.V4(std.sys.Ipv4Addr.LOCALHOST)) }
+    if name == "*" { return .Some(.V4(std.sys.Ipv4Addr.UNSPECIFIED)) }
+    if name == "::*" { return .Some(.V6(std.sys.Ipv6Addr.from_octets([0; 16]))) }
+    try { .Some(std.sys.IpAddr.parse(name)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Makes the TCP sockets those of `words`, or none with port 0. With `any`, port 0 is one that is free.
+/// If one can't be had, everything stays as it was. Gives the word that failed, and why.
+pub fn listen(mut ctx: pulse.ctx.Ctx, words: Vec<str>, port: u16, any: bool) -> Result<(), (str, str)> needs { Sockets } {
+    let wanted: Vec<(str, std.sys.IpAddr)> = []
+    if port > 0 || any {
+        for w in words {
+            let ip = address(w) ?? return .Err((w.clone(), "this is no address"))
+            wanted.push((w.clone(), ip))
+        }
+    }
+    // The old ones go first, because a new one can cover their address.
+    let kept: Vec<bool> = Vec.filled(wanted.len(), false)
+    let stopped: Vec<u64> = []
+    for i in 0..ctx.ears.len() {
+        if ctx.ears[i].unix || ctx.ears[i].gone { continue }
+        let stays = false
+        for j in 0..wanted.len() {
+            if !kept[j] && ctx.ears[i].place == place(wanted[j].1, port) {
+                kept[j] = true
+                stays = true
+                ctx.ears[i].word = wanted[j].0.clone()
+                break
+            }
+        }
+        if !stays { stop(mut ctx, i); stopped.push(i) }
+    }
+    let made: Vec<u64> = []
+    let actual = port
+    let wrong: Option<(str, str)> = .None
+    for j in 0..wanted.len() {
+        if kept[j] { continue }
+        let (word, ip) = wanted[j]
+        let failed: Option<std.sys.IoError> = try {
+            made.push(open(mut ctx, word, ip, mut actual)?)
+            .None
+        } catch {
+            err => .Some(err)
+        }
+        let .Some(err) = failed else { continue }
+        if word.starts_with("-") && may_miss(err.kind) { continue }
+        wrong = .Some((word.clone(), "${err.kind}"))
+        break
+    }
+    ctx.ears_news = true
+    let .Some(why) = wrong else { ctx.port = actual; return .Ok(()) }
+    for i in made { stop(mut ctx, i) }
+    for i in stopped {
+        let again = ctx.port
+        let word = ctx.ears[i].word.clone()
+        if address(word) is .Some(ip) { let _ = open(mut ctx, word, ip, mut again) ?? 0 }
+    }
+    .Err(why)
+}
+
+fn place(ip: std.sys.IpAddr, port: u16) -> str { std.sys.SocketAddr.from_ip(ip, port).text() }
+
+fn stop(mut ctx: pulse.ctx.Ctx, i: u64) needs { Sockets } {
+    Sockets.stop(ctx.ears[i].fd)
+    ctx.ears[i].gone = true
+}
+
+fn open(mut ctx: pulse.ctx.Ctx, word: str, ip: std.sys.IpAddr, mut port: u16) -> u64 needs { Sockets } fails { std.sys.IoError } {
+    let (fd, got) = Sockets.tcp(ip, port, backlog(ctx))?
+    port = got
+    add(mut ctx, Ear { id: 0, fd, word: word.clone(), place: place(ip, got) })
+}
+
+/// Adds one that listens. Returns its place in the list.
+pub fn add(mut ctx: pulse.ctx.Ctx, move e: Ear) -> u64 {
+    ctx.last_ear += 1
+    e.id = ctx.last_ear
+    ctx.ears.push(move e)
+    ctx.ears_news = true
+    ctx.ears.len() - 1
+}
+
+pub fn backlog(ctx: pulse.ctx.Ctx) -> i32 { (pulse.cmd.parse_int(std.bytes.of_str(ctx.config_get(b"tcp-backlog") ?? "511")) ?? 511).to_i32() }
+
+/// Whether an address that may be missing is.
+fn may_miss(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == 99 || code == 97 || code == 93 || code == 94 || code == 96,
+        _ => false,
+    }
+}
+
+/// The words of a value of `bind`.
+pub fn words(value: str) -> Vec<str> {
+    let r: Vec<str> = []
+    for w in value.split(" ") { if w.len > 0 { r.push(w.clone()) } }
+    r
+}
+
+/// The one with this `id`.
+pub fn find(ctx: pulse.ctx.Ctx, id: u64) -> Option<u64> {
+    for i in 0..ctx.ears.len() { if ctx.ears[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Where clients can go, for people to read.
+pub fn places(ctx: pulse.ctx.Ctx) -> str {
+    let b = std.bytes.Bytes.new()
+    for e in ctx.ears {
+        if e.gone { continue }
+        if b.len() > 0 { b.push_str(", ") }
+        b.push_str(e.place)
+    }
+    b.to_str() ?? ""
+}

@@ -86,7 +86,19 @@ fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("os:${ctx.process.system}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:${ctx.network}\r\natomicvar_api:c11-builtin\r\ngcc_version:0.0.0\r\n")
     b.push_str("process_id:${ctx.process.id}\r\nprocess_supervised:no\r\nrun_id:${ctx.run_id}\r\ntcp_port:${ctx.port}\r\nserver_time_usec:${ctx.now_us}\r\n")
     b.push_str("uptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:$hz\r\nconfigured_hz:$hz\r\nlru_clock:${pulse.cmd_debug.lru_clock(ctx.now_ms)}\r\n")
-    b.push_str("executable:${ctx.process.executable}\r\nconfig_file:${ctx.config_file}\r\nio_threads_active:0\r\nlistener0:name=tcp,bind=${ctx.host},port=${ctx.port}\r\n")
+    b.push_str("executable:${ctx.process.executable}\r\nconfig_file:${ctx.config_file}\r\nio_threads_active:0\r\n")
+    listeners(mut b, ctx)
+}
+
+fn listeners(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("listener0:name=tcp")
+    // In the order of `bind`, without those that are missing.
+    for word in pulse.ears.words(ctx.config_get(b"bind") ?? "") {
+        for e in ctx.ears { if !e.unix && !e.gone && e.word == word { b.push_str(",bind=$word"); break } }
+    }
+    if ctx.port != 0 { b.push_str(",port=${ctx.port}") }
+    b.push_str("\r\n")
+    for e in ctx.ears { if e.unix { b.push_str("listener2:name=unix,bind=${e.word}\r\n") } }
 }
 
 fn clients(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {

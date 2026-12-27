@@ -23,7 +23,7 @@ fn refused(text: str) -> str needs { std.sys.Fs } { if started(text) is .Err(why
 test "options: defaults" {
     provide { std.sys.SystemFs } {
         let .Ok(s) = started("") else { assert false; return }
-        assert s.host == std.sys.Ipv4Addr.LOCALHOST
+        assert s.hosts == ["127.0.0.1"]
         assert s.port == 6379
         assert s.databases == 16
         assert s.aof is .None
@@ -35,7 +35,7 @@ test "options: defaults" {
 test "options: what Pulse adds and what Redis has" {
     provide { std.sys.SystemFs } {
         let .Ok(s) = started("--host 0.0.0.0 --port 0 --epoll --aof /tmp/pulse.aof --databases 3 --maxmemory 1mb --save 1 2") else { assert false; return }
-        assert s.host == std.sys.Ipv4Addr.UNSPECIFIED
+        assert s.hosts == ["0.0.0.0"]
         assert s.port == 0
         assert s.epoll
         assert s.databases == 3
@@ -48,7 +48,7 @@ test "options: what Pulse adds and what Redis has" {
         }
         assert found
         let .Ok(local) = started("--bind 127.0.0.1 -::1 --port 65535") else { assert false; return }
-        assert local.host == std.sys.Ipv4Addr.LOCALHOST && local.port == 65535
+        assert local.hosts == ["127.0.0.1", "-::1"] && local.port == 65535
         assert parse_args(["--help"]) is .Help
         assert parse_args(["--version"]) is .Version
     }
@@ -69,7 +69,7 @@ test "options: what is wrong" {
         assert refused("--port") == "$head'port'\nwrong number of arguments"
         assert refused("--bogus") == "$head'bogus'\nBad directive or wrong number of arguments"
         assert refused("--appendonly yes") == "$head'appendonly \"yes\"'\nPulse can't do this yet. Use '--aof <path>'"
-        assert refused("--bind 10.0.0.1 10.0.0.2").len > 0
+        assert refused("--bind 10.0.0.1 nowhere").len > 0
         assert refused("--aof") == "missing value for --aof"
         assert refused("--host 300.1.1.1") == "invalid host: 300.1.1.1"
     }

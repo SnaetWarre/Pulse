@@ -1782,6 +1782,94 @@ def hotkeys(ctx):
             c.close()
 
 
+@test("ways_in", checks=("steps", "socket file"), timeout=60)
+def ways_in(ctx):
+    """Unix sockets, IPv6, several addresses, and CONFIG SET of port and bind, compared with Redis."""
+    def run(binary, home, extra):
+        os.mkdir(home)
+        path = os.path.join(home, "s")
+        with open(path, "w") as f:
+            f.write("left over")
+        ports = [free_port() for _ in range(3)]
+        got = []
+
+        def tidy(x):
+            text = x.decode("latin1") if isinstance(x, bytes) else str(x)
+            for i, port in enumerate(ports):
+                text = text.replace(str(port), f"P{i}")
+            return re.sub(r"id=\d+|\bfd=\d+", "", text.replace(path, "PATH").replace(str(taken), "TAKEN"))
+
+        def ask(*args):
+            got.append((tidy(args), tidy(admin.command(*args))))
+
+        def reach():
+            r = []
+            for port in ports:
+                for host, family in (("127.0.0.1", socket.AF_INET), ("127.0.0.2", socket.AF_INET), ("::1", socket.AF_INET6)):
+                    with socket.socket(family, socket.SOCK_STREAM) as c:
+                        c.settimeout(5)
+                        try:
+                            c.connect((host, port))
+                            c.sendall(b"CLIENT INFO\r\n")
+                            text = c.recv(4096).decode()
+                            r.append((tidy(port), host, re.search(r" laddr=\S+", tidy(text))[0], " flags=N " in text))
+                        except OSError:
+                            pass
+            got.append(r)
+            info = admin.command("INFO", "server")[0]
+            text = info.decode() if isinstance(info, bytes) else str(info)
+            got.append([tidy(line) for line in text.replace("\\r\\n", "\n").splitlines() if line.startswith(("listener", "tcp_port"))])
+
+        proc = subprocess.Popen([binary, "--port", str(ports[0]), "--bind", "127.0.0.1", "--unixsocket", path, "--unixsocketperm", "750", "--save", "", *extra],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=home)
+        try:
+            wait_until(lambda: raw_answers("127.0.0.1", ports[0]))
+            got.append(oct(os.stat(path).st_mode))
+            admin = Conn("127.0.0.1", ports[0])
+            admin.sock.close()
+            admin.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            admin.sock.settimeout(5)
+            admin.sock.connect(path)
+            info = tidy(admin.command("CLIENT", "INFO")[0])
+            got.append([word for word in info.split() if word.startswith(("addr", "laddr", "flags"))])
+            admin.command("CLIENT", "NO-EVICT", "ON")
+            admin.command("CLIENT", "TRACKING", "ON")
+            got.append([word for word in tidy(admin.command("CLIENT", "INFO")[0]).split() if word.startswith("flags")])
+            reach()
+            old = socket.create_connection(("127.0.0.1", ports[0]))
+            old.settimeout(5)
+            # A connection that Redis hasn't accepted yet ends when `bind` changes.
+            old.sendall(b"PING\r\n")
+            got.append(old.recv(100))
+            for args in (("bind", "127.0.0.1 ::1"), ("bind", "127.0.0.1"), ("port", ports[1]), ("port", taken), ("port", ports[2], "timeout", "7", "bind", "1.2.3.4"),
+                         ("bind", "::1 127.0.0.1 -1.2.3.4"), ("bind", "nowhere.invalid"), ("bind", "127.0.0.1 127.0.0.1"), ("port", ports[2], "bind", "127.0.0.2"), ("bind", "*"),
+                         ("bind", "* -::*"), ("bind", "127.0.0.1"), ("port", 0), ("port", ports[0], "timeout", 9), ("bind", ""), ("bind", "localhost"), ("unixsocket", "x"), ("port", 70000)):
+                ask("CONFIG", "SET", *args)
+                for name in ("bind", "port", "timeout"):
+                    ask("CONFIG", "GET", name)
+                reach()
+            old.sendall(b"PING\r\n")
+            got.append(old.recv(100))
+            old.close()
+            got.append(tidy(admin.command("CLIENT", "KILL", "ADDR", path + ":0")))
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(10)
+            ctx.check("socket file", not os.path.exists(path))
+        finally:
+            proc.kill()
+            proc.wait()
+        return got
+
+    with socket.create_server(("127.0.0.1", 0)) as busy:
+        taken = busy.getsockname()[1]
+        extra = ["--epoll"] if PULSE_BIN and NETWORK == "epoll" else []
+        ours = run(PULSE_BIN or REDIS_SERVER, os.path.join(ctx.tmpdir, "ours"), extra)
+        theirs = run(REDIS_SERVER, os.path.join(ctx.tmpdir, "theirs"), [])
+    wrong = [f"pulse {a} redis {b}" for a, b in zip(ours, theirs) if a != b]
+    assert not wrong, "\n".join(wrong)
+    ctx.check("steps", len(ours) == len(theirs))
+
+
 @test("files_of_commands", checks=("steps",) + tuple(f"step {i}" for i in range(25)), timeout=60)
 def files_of_commands(ctx):
     """ACL SAVE, ACL LOAD and CONFIG REWRITE, compared with Redis."""
