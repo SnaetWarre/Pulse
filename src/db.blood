@@ -790,6 +790,7 @@ priv fn size_place(db: Db, e: Entry) -> u64 {
 }
 
 /// Adds an entry for a key that has none. `blob` starts with the key.
+@inline(always)
 priv fn add(mut db: Db, move e: Entry) {
     if db.tell_new { note_expired(mut db, e.blob.view_of()[0..e.klen.to_u64()], .New, false, []) }
     insert(mut db, move e)
@@ -1016,22 +1017,26 @@ pub fn Db.warm(mut db: Db, buf: [u8], from: u64) -> u64 {
 fn late(db: Db, i: u64) -> bool { db.entries[i].expire_ms != 0 && db.entries[i].expire_ms <= db.at_ms }
 
 /// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
+@inline(always)
 pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
-    if db.tell_new && seek(db, k, hash_of(db, k)) is .Some(i) {
-        if !late(db, i) { note_over(mut db, k, db.entries[i].kind != .Str) }
-    }
+    if db.tell_new { note_set(mut db, k) }
     db.set_changed(k, v, expire_ms)
+}
+
+@cold
+priv fn note_set(mut db: Db, k: [u8]) {
+    let .Some(i) = seek(db, k, hash_of(db, k)) else { return }
+    if !late(db, i) { note_over(mut db, k, db.entries[i].kind != .Str) }
 }
 
 /// `set` for a command that changes the string at `k`, and doesn't replace it.
 pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let hash = hash_of(db, k)
-    let .Some(i) = seek(db, k, hash) else {
-        add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
-        return
+    let found = seek(db, k, hash)
+    if found is .Some(old) {
+        if late(db, old) { drop_expired(mut db, k, old); found = .None }
     }
-    if late(db, i) {
-        drop_expired(mut db, k, i)
+    let .Some(i) = found else {
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
         return
     }
