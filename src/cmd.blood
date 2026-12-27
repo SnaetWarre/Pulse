@@ -518,7 +518,11 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     // CLIENT CACHING lasts until a command that isn't about the client itself, or the end of a MULTI.
     if ses.tracking && !ses.multi && !ses.blocked && !about_client(ses.last_cmd) { ctx.clients[ses.slot].tracking.caching = false }
     if silent {
-        if !shown { out.truncate(before) }
+        if !shown {
+            out.truncate(before)
+            // EXEC has seen to those of its commands.
+            if top != .Some(pulse.table.C_EXEC) { for i in 0..ctx.wishes.len() { ctx.wishes[i].back = 0 } }
+        }
         if ses.loud.len() > 0 {
             out.push_bytes(ses.loud.view_of())
             ses.loud = std.bytes.Bytes.new()

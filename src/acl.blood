@@ -99,7 +99,7 @@ fn first_names() -> Map<Vec<u8>, u64> {
     m
 }
 
-fn first_user() -> User {
+pub fn first_user() -> User {
     let u = User { name: b"default".to_vec(), on: true, nopass: true }
     u.permits[0].all_commands(true)
     u.permits[0].all_keys = true
@@ -177,7 +177,7 @@ pub fn push_hex(mut b: std.bytes.Bytes, bytes: [u8]) {
 
 /// Why a rule was not accepted.
 pub const SYNTAX: str = "Syntax error"
-const UNKNOWN: str = "Unknown command or category name in ACL"
+pub const UNKNOWN: str = "Unknown command or category name in ACL"
 const BAD_HASH: str = "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters"
 const NO_PASSWORD: str = "The password you are trying to remove from the user does not exist"
 const NO_SUB_ARG: str = "Allowing first-arg of a subcommand is not supported"
@@ -363,12 +363,8 @@ pub fn User.rule(mut u: User, rule: [u8], open_channels: bool) -> Option<str> {
             if rule[rule.len() - 1] != ')' { return .Some(SYNTAX) }
             let p = Permits { all_channels: open_channels }
             let inside = rule[1..rule.len() - 1]
-            let from: u64 = 0
-            while from < inside.len() {
-                let end = std.bytes.find_byte(inside, from, inside.len(), ' ')
-                if end > from { if p.rule(inside[from..end]) is .Some(why) { return .Some(why) } }
-                from = end + 1
-            }
+            // With a quote that stays open, Redis takes no rule at all.
+            for one in pulse.config.words(inside) ?? [] { if p.rule(one.view_of()) is .Some(why) { return .Some(why) } }
             u.permits.push(move p)
             .None
         },
