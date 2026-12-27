@@ -13,27 +13,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def bstr(s):
-    if s is None:
-        s = ""
-    out = ['"']
-    for ch in s:
-        o = ord(ch)
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch == '"':
-            out.append('\\"')
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif 32 <= o <= 126:
-            out.append(ch)
-        else:
-            out.append("\\x00")
-    out.append('"')
-    return "".join(out)
+    assert s.isascii() and s.isprintable() and '"' not in s and "\\" not in s, s
+    return f'"{s}"'
 
 
 def fnv1a(name):
@@ -230,7 +211,6 @@ def main():
     hist_count = []
     doc_first = []
     doc_count = []
-    doc_flags_all = []
 
     for e in entries:
         d = docs_by_name.get(e[0], {})
@@ -247,10 +227,6 @@ def main():
         for item in h:
             history.append((item[0], item[1]))
         hist_count.append(len(h))
-        df = d.get("doc_flags", [])
-        # store doc flags as bits in CmdInfo? just flatten into string list with first/count
-        # reuse tips-like separate flatten
-        doc_flags_all.append(df)
 
     dflags = []
     dfirst = []
@@ -547,7 +523,8 @@ def main():
     w('    lookup(buf[at..at + n])')
     w('}')
     w('')
-    w('/// Case-insensitive command lookup: position in `COMMANDS`, or None.')
+    w('/// Case-insensitive command lookup: position in `COMMANDS`, or None for a subcommand such as')
+    w('/// `client|id`, which no request can name like that.')
     w('pub fn lookup(name: [u8]) -> Option<u64> {')
     w("    if name.len() == 0 { return .None }")
     w("    let h = fnv_name(name)")
@@ -558,7 +535,7 @@ def main():
     w("        let w = LOOKUP[(s + probes) & mask]")
     w("        if w == 0 { return .None }")
     w("        let idx = (w - 1).to_u64()")
-    w("        if name_eq(COMMANDS[idx].name, name) { return .Some(idx) }")
+    w("        if COMMANDS[idx].parent < 0 && name_eq(COMMANDS[idx].name, name) { return .Some(idx) }")
     w("        probes += 1")
     w("    }")
     w("    .None")

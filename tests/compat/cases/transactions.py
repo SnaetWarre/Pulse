@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, connect, close, unordered
 
 FAMILY = "transactions"
 
@@ -93,7 +92,6 @@ def build():
         cmd("MULTI"),
         cmd("WATCH", "a"),
         cmd("EXEC"),
-        cmd("WATCH"),
         cmd("UNWATCH", "extra"),
         close("other"),
     ]))

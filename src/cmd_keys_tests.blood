@@ -5,51 +5,10 @@ priv fn new_db() -> pulse.db.Db {
     pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
 }
 
-priv fn rq(args: [str]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for a in args {
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_bytes(a)
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for i in 0..args.len() {
-        let a = args[i].view_of()
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_bytes(a)
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
-    let p = pulse.resp.Parser.new()
-    let step = p.next(req)
-    assert step is .Ready
-    let out = std.bytes.Bytes.new()
-    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
-    p.finish()
-    out.into_vec()
-}
-
-priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
-    let got = feed(mut db, req, now)
-    assert std.bytes.eq(got.view_of(), want)
-}
+priv fn rq(args: [str]) -> Vec<u8> { pulse.cmd.rq(args) }
+priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> { pulse.cmd.rqb(args) }
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } { pulse.cmd.run(mut db, req, now) }
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } { pulse.cmd.expect(mut db, req, now, want) }
 
 priv fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
     let p = pulse.resp.Parser.new()
@@ -60,11 +19,6 @@ priv fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now:
     let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, now, mut out)
     p.finish()
     out.into_vec()
-}
-
-priv fn expect_s(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, args: [str], now: i64, want: [u8]) needs { std.test.Asserts } {
-    let got = send(mut ctx, mut ses, rq(args), now)
-    assert std.bytes.eq(got.view_of(), want)
 }
 
 test "keys matches glob classes ranges escapes and avoids exponential backtracking" {
@@ -106,7 +60,7 @@ test "keys matches glob classes ranges escapes and avoids exponential backtracki
     req.push_str("\r\n")
     req.push_bytes(pat.view_of())
     req.push_str("\r\n")
-    let got = feed(mut db, req.into_vec(), 1000)
+    let got = run(mut db, req.into_vec(), 1000)
     let want = std.bytes.Bytes.new()
     want.push_str("*1\r\n$4001\r\n")
     want.push_bytes(t.view_of())
@@ -137,12 +91,12 @@ test "scan parsing, filters and cursor walk" {
     // COUNT is a hint over examined entries; walking from 0 to 0 sees every key.
     let req = std.bytes.Bytes.new()
     req.push_str("*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n1\r\n")
-    let r0 = feed(mut db, req.view_of(), 1000)
+    let r0 = run(mut db, req.view_of(), 1000)
     assert std.bytes.eq(r0.view_of(), b"*2\r\n$1\r\n3\r\n*1\r\n$1\r\nl\r\n")
     // Cursor parsing accepts signs, spaces and huge values.
-    let huge = feed(mut db, rq(["SCAN", "-9223372036854775809"]), 1000)
+    let huge = run(mut db, rq(["SCAN", "-9223372036854775809"]), 1000)
     assert std.bytes.eq(huge.view_of(), b"*2\r\n$1\r\n0\r\n*4\r\n$1\r\nl\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n")
-    let spaced = feed(mut db, rq(["SCAN", " 0"]), 1000)
+    let spaced = run(mut db, rq(["SCAN", " 0"]), 1000)
     assert spaced.len() > 0u64
 }
 
@@ -176,7 +130,7 @@ test "touch, unlink, expiry and type" {
     expect(mut db, rq(["TTL", "missing"]), 1000, b":-2\r\n")
     expect(mut db, rq(["TYPE", "t"]), 1000, b"+string\r\n")
     expect(mut db, rq(["TYPE", "missing"]), 1000, b"+none\r\n")
-    let help = feed(mut db, rq(["OBJECT", "HELP"]), 1000)
+    let help = run(mut db, rq(["OBJECT", "HELP"]), 1000)
     let prefix = std.bytes.Bytes.new()
     prefix.push_str("*15\r\n+OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n")
     assert help.len() > prefix.len() && std.bytes.eq(help.view_of()[0..prefix.len()], prefix.view_of())
@@ -205,9 +159,9 @@ test "rename and renamenx keep values, expiry and flags" {
     expect(mut db, rq(["BLESS", "GET", "e2"]), 1000, b"*1\r\n$8\r\nNO-EVICT\r\n")
     // Renaming a list moves its pool slot unchanged.
     expect(mut db, rq(["RPUSH", "l", "a", "b"]), 1000, b":2\r\n")
-    let f = db.look(b"l", .List, 1000)? ?? return
+    let .Some(f) = db.look(b"l", .List, 1000)? else { assert false; return }
     expect(mut db, rq(["RENAME", "l", "l2"]), 1000, b"+OK\r\n")
-    let g = db.look(b"l2", .List, 1000)? ?? return
+    let .Some(g) = db.look(b"l2", .List, 1000)? else { assert false; return }
     assert g.id == f.id
     expect(mut db, rq(["LRANGE", "l2", "0", "-1"]), 1000, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
 }
@@ -217,7 +171,7 @@ test "copy duplicates values across databases and keeps expiry" {
     let ctx = pulse.cmd.lend(mut db, 1000)
     let ses = pulse.ctx.Session.new()
     ses.db = ctx.db.active
-    expect_s(mut ctx, mut ses, ["SET", "src", "v", "EX", "100"], 1000, b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SET", "src", "v", "EX", "100"]), 1000).view_of(), b"+OK\r\n")
     let _ = send(mut ctx, mut ses, rq(["BLESS", "SET", "src", "NO-EVICT"]), 1000)
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "dst"]), 1000).view_of(), b":1\r\n")
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "dst"]), 1000).view_of(), b":0\r\n")
@@ -238,9 +192,9 @@ test "copy duplicates values across databases and keeps expiry" {
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "0"]), 1000).view_of(), b"+OK\r\n")
     // A copied list is independent from its source.
     let _ = send(mut ctx, mut ses, rq(["RPUSH", "l", "a", "b"]), 1000)
-    let id1 = ctx.db.look(b"l", .List, 1000)? ?? return
+    let .Some(id1) = ctx.db.look(b"l", .List, 1000)? else { assert false; return }
     let _ = send(mut ctx, mut ses, rq(["COPY", "l", "l2"]), 1000)
-    let id2 = ctx.db.look(b"l2", .List, 1000)? ?? return
+    let .Some(id2) = ctx.db.look(b"l2", .List, 1000)? else { assert false; return }
     assert id1.id != id2.id
     let _ = send(mut ctx, mut ses, rq(["LPUSH", "l", "c"]), 1000)
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["LRANGE", "l2", "0", "-1"]), 1000).view_of(), b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
@@ -370,7 +324,7 @@ test "randomkey picks a live key" {
     expect(mut db, rq(["SET", "only", "v"]), 1000, b"+OK\r\n")
     expect(mut db, rq(["RANDOMKEY"]), 1000, b"$4\r\nonly\r\n")
     expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
-    let got = feed(mut db, rq(["RANDOMKEY"]), 1000)
+    let got = run(mut db, rq(["RANDOMKEY"]), 1000)
     assert std.bytes.eq(got.view_of(), b"$1\r\na\r\n") || std.bytes.eq(got.view_of(), b"$4\r\nonly\r\n")
     expect(mut db, rq(["RANDOMKEY", "extra"]), 1000, b"-ERR wrong number of arguments for 'randomkey' command\r\n")
     // An expired key is skipped.
@@ -469,25 +423,9 @@ test "keyspace commands emit events and journal replayable forms" {
 
 /// Runs `line`, whose words are the arguments (`""` is an empty one), and checks the raw reply.
 priv fn says(mut db: pulse.db.Db, line: str, want: [u8]) needs { std.test.Asserts } {
-    let req = std.bytes.Bytes.new()
     let words: Vec<str> = []
     for w in line.split(" ") { words.push(if w == "\"\"" { "" } else { w.clone() }) }
-    req.push_byte('*')
-    req.push_u64(words.len())
-    req.push_str("\r\n")
-    for w in words {
-        req.push_byte('$')
-        req.push_u64(w.len())
-        req.push_str("\r\n")
-        req.push_str(w)
-        req.push_str("\r\n")
-    }
-    let p = pulse.resp.Parser.new()
-    assert p.next(req.view_of()) is .Ready
-    let out = std.bytes.Bytes.new()
-    let _ = pulse.cmd.exec(mut db, p, req.view_of(), 1000, mut out)
-    p.finish()
-    assert std.bytes.eq(out.view_of(), want)
+    expect(mut db, rq(words), 1000, want)
 }
 
 test "sort orders by number, by text and by other keys" {
@@ -634,4 +572,100 @@ test "database arguments" {
     says(mut db, "EXISTS k", b":1\r\n")
     says(mut db, "SELECT 1", b"+OK\r\n")
     says(mut db, "EXISTS k", b":1\r\n")
+}
+
+/// The hits and misses that `line` counts, a second after `setup`.
+priv fn reads_of(setup: [str], line: [str]) -> (u64, u64) needs { std.test.Asserts } {
+    let db = new_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    for s in setup {
+        let _ = send(mut ctx, mut ses, words(s), 1000)
+    }
+    let (hits, misses) = (ctx.db.hits, ctx.db.misses)
+    let _ = send(mut ctx, mut ses, rq(line), 2000)
+    let seen = (ctx.db.hits - hits, ctx.db.misses - misses)
+    pulse.cmd.give_back(mut ctx, mut db)
+    seen
+}
+
+test "a command that removes expired fields counts one read of the key" {
+    let gone = ["HSET h f v", "HPEXPIRE h 1 FIELDS 1 f", "SADD s m", "SPEXPIRE s 1 MEMBERS 1 m"]
+    let some = ["HSET h f v g w", "HPEXPIRE h 1 FIELDS 1 f", "SADD s m n", "SPEXPIRE s 1 MEMBERS 1 m"]
+    for setup in [gone, some] {
+        assert reads_of(setup, ["HGET", "h", "f"]) == (1, 0)
+        assert reads_of(setup, ["HGETALL", "h"]) == (1, 0)
+        assert reads_of(setup, ["HLEN", "h"]) == (1, 0)
+        assert reads_of(setup, ["SMEMBERS", "s"]) == (1, 0)
+        assert reads_of(setup, ["SINTER", "s"]) == (1, 0)
+        assert reads_of(setup, ["SORT", "s", "ALPHA"]) == (1, 0)
+        assert reads_of(setup, ["SORT_RO", "s", "ALPHA"]) == (1, 0)
+    }
+}
+
+test "sort counts one read of each kind of key" {
+    let setup = ["SADD s 1 2", "RPUSH l 1 2", "ZADD z 1 1"]
+    for k in ["s", "l", "z"] {
+        assert reads_of(setup, ["SORT", k.clone()]) == (1, 0)
+        assert reads_of(setup, ["SORT_RO", k.clone()]) == (1, 0)
+    }
+    assert reads_of(setup, ["SORT", "no"]) == (0, 1)
+}
+
+test "access times of commands that replace or only look at a key" {
+    let db = new_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let later = 1000i64 + 100 * 1024
+    let setup = ["SET str x", "SADD a 1 2", "ZADD z 1 m", "RPUSH l 2 1", "GEOADD g 1 1 m"]
+    // SMOVE looks at both keys, also when the source is no set.
+    for src in ["str", "none"] {
+        for s in setup { let _ = send(mut ctx, mut ses, words(s), 1000) }
+        let _ = send(mut ctx, mut ses, rq(["SMOVE", src.clone(), "a", "1"]), later)
+        assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "a"]), later), b":0\r\n")
+    }
+    let _ = send(mut ctx, mut ses, words("FLUSHALL"), 1000)
+    // With NO-TOUCH a store command leaves the time of the key it replaces.
+    let stores = ["SINTERSTORE a a", "SUNIONSTORE d a", "SDIFFSTORE d a", "ZUNIONSTORE d 1 z", "ZRANGESTORE d z 0 -1", "SORT l STORE d", "GEOSEARCHSTORE d g FROMMEMBER m BYRADIUS 1 km"]
+    for line in stores {
+        for quiet in [true, false] {
+            for s in setup { let _ = send(mut ctx, mut ses, words(s), 1000) }
+            let _ = send(mut ctx, mut ses, words("SET d old"), 1000)
+            ctx.db.set_quiet(quiet)
+            let _ = send(mut ctx, mut ses, words(line), later)
+            ctx.db.set_quiet(false)
+            let key = if line == stores[0] { "a" } else { "d" }
+            assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", key]), later), std.bytes.of_str(if quiet { ":102\r\n" } else { ":0\r\n" }))
+        }
+    }
+    // RESTORE makes a new key, so it always starts the time again.
+    let body = send(mut ctx, mut ses, words("DUMP str"), 1000)
+    let from = (body.index_of('\n') ?? 0) + 1
+    let restore = rqb([b"RESTORE".to_vec(), b"d".to_vec(), b"0".to_vec(), body[from..body.len() - 2].to_vec(), b"REPLACE".to_vec()])
+    let _ = send(mut ctx, mut ses, words("SET d old"), 1000)
+    ctx.db.set_quiet(true)
+    assert std.bytes.eq(send(mut ctx, mut ses, restore, later), b"+OK\r\n")
+    ctx.db.set_quiet(false)
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "d"]), later), b":0\r\n")
+    // Under LFU the counter goes on from the old one, and one command counts once.
+    let _ = ctx.config_set(b"maxmemory-policy", "allkeys-lfu")
+    let _ = ctx.config_set(b"lfu-log-factor", "0")
+    for s in setup { let _ = send(mut ctx, mut ses, words(s), later) }
+    for line in ["SET d old", "TOUCH d", "SUNIONSTORE d a"] { let _ = send(mut ctx, mut ses, words(line), later) }
+    let before = ctx.db.access_freq(b"d", later) ?? 0
+    let _ = send(mut ctx, mut ses, words("SMOVE a d 7"), later)
+    let _ = send(mut ctx, mut ses, words("SADD a 9"), later)
+    let mid = ctx.db.access_freq(b"d", later) ?? 0
+    assert before >= 7 && mid == before + 1
+    let _ = send(mut ctx, mut ses, words("SMOVE a d 9"), later)
+    assert ctx.db.access_freq(b"d", later) == .Some(mid + 1)
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+priv fn words(line: str) -> Vec<u8> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { out.push(w.clone()) }
+    rq(out)
 }

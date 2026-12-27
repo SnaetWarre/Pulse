@@ -212,14 +212,17 @@ fn drop_library(mut ctx: pulse.ctx.Ctx, mut e: Engine, at: u64) {
 @derive(Copy, Eq)
 pub enum Policy { Append, Replace, Flush }
 
-/// Loads libraries, all of them or none. Returns why it can't.
-fn add_libraries(mut ctx: pulse.ctx.Ctx, mut e: Engine, codes: [Vec<u8>], policy: Policy) -> Option<Vec<u8>> {
+/// Loads libraries, all of them or none. Returns why it can't. `after` is what is wrong with the rest
+/// of a payload that they come from.
+fn add_libraries(mut ctx: pulse.ctx.Ctx, mut e: Engine, codes: [Vec<u8>], after: Option<str>, policy: Policy) -> Option<Vec<u8>> {
     let made: Vec<Library> = []
     let wrong: Option<Vec<u8>> = .None
     for code in codes {
-        wrong = add_one(mut ctx, mut e, code, policy, mut made)
+        wrong = add_one(mut ctx, mut e, code, mut made)
         if wrong is .Some(_) { break }
     }
+    if wrong is .None && after is .Some(text) { wrong = .Some(std.bytes.of_str(text)) }
+    if wrong is .None && policy != .Flush { wrong = clash(ctx, made, policy) }
     if wrong is .Some(_) {
         for l in made { for f in l.functions { e.vm.unpin(f.handle) } }
         return wrong
@@ -234,34 +237,51 @@ fn add_libraries(mut ctx: pulse.ctx.Ctx, mut e: Engine, codes: [Vec<u8>], policy
     .None
 }
 
-/// Builds one library and checks that its names are free, also among those in `made`.
-fn add_one(mut ctx: pulse.ctx.Ctx, mut e: Engine, code: [u8], policy: Policy, mut made: Vec<Library>) -> Option<Vec<u8>> {
+/// Builds one library and checks that its names are not in `made` yet.
+fn add_one(mut ctx: pulse.ctx.Ctx, mut e: Engine, code: [u8], mut made: Vec<Library>) -> Option<Vec<u8>> {
     let (name, end) = match library_name(code) { .Ok(x) => x, .Err(text) => return .Some(text) }
-    let taken = policy == .Append && ctx.scripts.library(name) is .Some(_)
-    for l in made { if l.name == name { taken = true } }
-    if taken {
-        let b = with("ERR Library '", name)
-        b.push_bytes("' already exists")
-        return .Some(move b)
-    }
+    for l in made { if l.name == name { return .Some(exists(name)) } }
     let lib = match build(mut ctx, mut e, move name, code, end) { .Ok(x) => x, .Err(text) => return .Some(text) }
-    let clash: Option<Vec<u8>> = .None
-    for f in lib.functions {
-        if policy != .Flush && ctx.scripts.function(f.name) is .Some((i, _)) {
-            // The old library of the same name goes, and so may one that another in `made` replaces.
-            let gone = ctx.scripts.libs[i].name == lib.name
-            for l in made { if l.name == ctx.scripts.libs[i].name { gone = true } }
-            if !gone { clash = .Some(f.name.clone()) }
-        }
-        for l in made { for g in l.functions { if same_name(g.name, f.name) { clash = .Some(f.name.clone()) } } }
-    }
-    if clash is .Some(n) {
+    let twice: Option<Vec<u8>> = .None
+    for l in made { for g in l.functions { for f in lib.functions { if same_name(g.name, f.name) { twice = .Some(f.name.clone()) } } } }
+    if twice is .Some(n) {
         for f in lib.functions { e.vm.unpin(f.handle) }
-        let b = with("ERR Function ", n)
-        b.push_bytes(" already exists")
-        return .Some(move b)
+        return .Some(function_exists(n))
     }
     made.push(move lib)
+    .None
+}
+
+fn exists(name: [u8]) -> Vec<u8> {
+    let b = with("ERR Library '", name)
+    b.push_bytes("' already exists")
+    b
+}
+
+fn function_exists(name: [u8]) -> Vec<u8> {
+    let b = with("ERR Function ", name)
+    b.push_bytes(" already exists")
+    b
+}
+
+/// Why new libraries can't join those that are there, if so.
+fn clash(ctx: pulse.ctx.Ctx, made: Vec<Library>, policy: Policy) -> Option<Vec<u8>> {
+    for l in made {
+        if policy == .Append && ctx.scripts.library(l.name) is .Some(_) {
+            let b = with("ERR Library ", l.name)
+            b.push_bytes(" already exists")
+            return .Some(move b)
+        }
+    }
+    for l in made {
+        for f in l.functions {
+            let .Some((i, _)) = ctx.scripts.function(f.name) else { continue }
+            // The library that has it now may be one of those that go.
+            let goes = false
+            for other in made { if other.name == ctx.scripts.libs[i].name { goes = true } }
+            if !goes { return .Some(function_exists(f.name)) }
+        }
+    }
     .None
 }
 
@@ -301,19 +321,19 @@ fn dump(ctx: pulse.ctx.Ctx) -> Vec<u8> {
     b
 }
 
-/// The code of the libraries in what `dump` made, or what is wrong with that.
-fn undump(data: [u8]) -> std.Result<Vec<Vec<u8>>, str> {
-    if !pulse.rdb.sealed(data) { return .Err("ERR DUMP payload version or checksum are wrong") }
+/// The code of the libraries in what `dump` made, as far as it is sound, and what is wrong with the rest.
+fn undump(data: [u8]) -> (Vec<Vec<u8>>, Option<str>) {
+    let all: Vec<Vec<u8>> = []
+    if !pulse.rdb.sealed(data) { return (all, .Some("ERR DUMP payload version or checksum are wrong")) }
     let r = pulse.rdb.Rd { d: data[0..data.len() - 10] }
     r.start()
-    let all: Vec<Vec<u8>> = []
     try {
         while r.i < r.d.len() {
             let kind = r.u8()?
-            if kind == OLD_LIBRARY { return .Err("ERR Pre-GA function format not supported") }
-            if kind != LIBRARY { return .Err("ERR given type is not a function") }
+            if kind == OLD_LIBRARY { return (all, .Some("ERR Pre-GA function format not supported")) }
+            if kind != LIBRARY { return (all, .Some("ERR given type is not a function")) }
             all.push(pulse.rdb.rd_string(mut r)?)
         }
-    } catch { pulse.rdb.Bad {} => return .Err("ERR Failed loading library payload") }
-    .Ok(all)
+    } catch { pulse.rdb.Bad {} => return (all, .Some("ERR Failed loading library payload")) }
+    (all, .None)
 }

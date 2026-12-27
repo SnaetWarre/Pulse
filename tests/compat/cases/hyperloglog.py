@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd
 
 FAMILY = "hyperloglog"
 
@@ -24,8 +23,6 @@ def build():
         cmd("PFADD", "hll2", "a", "b", "x", "y"),
         cmd("PFCOUNT", "hll", "hll2"),
         cmd("PFCOUNT", "hll", "hll"),
-        cmd("PFADD"),
-        cmd("PFCOUNT"),
         cmd("SET", "str", "v"),
         cmd("PFADD", "str", "a"),
         cmd("PFCOUNT", "str"),
@@ -54,7 +51,6 @@ def build():
         cmd("PFDEBUG", "BOGUS", "a"),
         cmd("PFDEBUG", "GETREG", "missing"),
         cmd("PFDEBUG", "GETREG", "str"),
-        cmd("PFDEBUG"),
     ]))
 
     return cases

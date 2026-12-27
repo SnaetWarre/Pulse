@@ -94,7 +94,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_FUNCTION_FLUSH => {
             if p.argc() > 3 { return .Some(pulse.cmd.reply_sub_shape(mut out, p, buf)) }
             if p.argc() == 3 && !is_mode(p.arg(buf, 2)) { return .Some(pulse.cmd.fail_with(mut out, "ERR FUNCTION FLUSH only supports SYNC|ASYNC option")) }
-            change(mut ctx, mut out, [], .Flush)
+            change(mut ctx, mut out, [], .None, .Flush)
         },
         pulse.table.C_FUNCTION_LIST => function_list(ctx, ses, p, buf, mut out),
         pulse.table.C_FUNCTION_STATS => function_stats(ctx, ses, mut out),
@@ -307,10 +307,10 @@ fn kill(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, function: bool) -> pul
 // FUNCTION
 
 /// Loads libraries in the way of `policy`.
-fn change(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, codes: [Vec<u8>], policy: Policy) -> pulse.cmd.Action {
+fn change(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, codes: [Vec<u8>], after: Option<str>, policy: Policy) -> pulse.cmd.Action {
     let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
     let eng = move e
-    let wrong = add_libraries(mut ctx, mut eng, codes, policy)
+    let wrong = add_libraries(mut ctx, mut eng, codes, after, policy)
     if policy != .Append || eng.vm.heap.wants_gc() { eng.vm.collect() }
     put(mut ctx, move eng)
     if wrong is .Some(text) { return pulse.cmd.fail_with(mut out, text) }
@@ -325,8 +325,9 @@ fn function_load(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut ou
         if !pulse.cmd.name_is(p.arg(buf, i), "REPLACE") { return pulse.cmd.fail_with(mut out, with("ERR Unknown option given: ", p.arg(buf, i))) }
         policy = .Replace
     }
+    if policy == .Append && library_name(p.arg(buf, last)) is .Ok((name, _)) && ctx.scripts.library(name) is .Some(_) { return pulse.cmd.fail_with(mut out, exists(name)) }
     let before = out.len()
-    let act = change(mut ctx, mut out, [p.arg(buf, last).to_vec()], policy)
+    let act = change(mut ctx, mut out, [p.arg(buf, last).to_vec()], .None, policy)
     if out.view_of()[before] == '+' {
         out.truncate(before)
         pulse.resp.bulk(mut out, ctx.scripts.libs[ctx.scripts.libs.len() - 1].name)
@@ -354,8 +355,8 @@ fn function_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut
         policy = if pulse.cmd.name_is(word, "FLUSH") { .Flush } else if pulse.cmd.name_is(word, "REPLACE") { .Replace } else if pulse.cmd.name_is(word, "APPEND") { .Append }
             else { return pulse.cmd.fail_with(mut out, "ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE.") }
     }
-    let codes = match undump(p.arg(buf, 2)) { .Ok(x) => x, .Err(text) => return pulse.cmd.fail_with(mut out, text) }
-    change(mut ctx, mut out, codes, policy)
+    let (codes, wrong) = undump(p.arg(buf, 2))
+    change(mut ctx, mut out, codes, wrong, policy)
 }
 
 fn function_list(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
