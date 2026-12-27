@@ -152,6 +152,8 @@ pub struct Vm {
     pub json: Json
     /// Where the last error came up.
     pub failed: Place
+    /// The field with the message in an error that is a table, `NONE` when they have no such field.
+    pub err: u32
     /// The seconds `os.clock` returns. The host sets it.
     pub clock: f64
 }
@@ -202,7 +204,7 @@ pub fn Vm.new(seed: u64) -> Vm fails { Raise } {
         heap: move heap, protos: Protos.new(), stack: [], frames: [], top: 0,
         threads: [blank_thread(.Running)], current: MAIN, globals, no_global: NONE, string_meta, names,
         roots: [], free_roots: [], nested: 0, strings: NONE, next: .Nil, inext: .Nil, random: 0x1234_abcd_330e, stack_bytes: 0,
-        jobs: [], json: Json {}, clock: 0.0, failed: Place { chunk: NONE, line: 0 },
+        jobs: [], err: NONE, json: Json {}, clock: 0.0, failed: Place { chunk: NONE, line: 0 },
     }
     vm.room(0)?
     vm.open_libs()?
@@ -400,10 +402,14 @@ pub fn Vm.collect(mut vm: Vm) {
 
 /// Runs until the script is done or needs the server.
 pub fn Vm.run(mut vm: Vm) -> Exit {
-    if vm.heap.fuel <= 0 { vm.heap.fuel = SLICE }
+    // The host may have used it up.
+    if vm.heap.fuel <= 0 { vm.heap.fuel = SLICE; return .Tick }
     loop {
         let r: Option<Exit> = try { .Some(vm.exec()?) } catch { Raise {} => .None }
-        if r is .Some(e) { return e }
+        if r is .Some(e) {
+            if e is .Tick { vm.heap.fuel = SLICE }
+            return e
+        }
         if vm.unwind() is .Some(e) { return e }
     }
 }
@@ -1144,7 +1150,8 @@ fn Vm.unwind(mut vm: Vm) -> Option<Exit> {
     }
 }
 
-fn Vm.catch_error(mut vm: Vm, caught: Option<Frame>, err: Value) -> Option<Exit> fails { Raise } {
+fn Vm.catch_error(mut vm: Vm, caught: Option<Frame>, thrown: Value) -> Option<Exit> fails { Raise } {
+    let err = thrown
     if caught is .Some(f) {
         let base = f.base.to_u64()
         if f.kind == .Xpcall {
@@ -1153,6 +1160,11 @@ fn Vm.catch_error(mut vm: Vm, caught: Option<Frame>, err: Value) -> Option<Exit>
             vm.stack[base + 1] = handler
             vm.stack[base + 2] = err
             return vm.call(Args { at: base + 1, n: 1, want: 2 }, false)?
+        }
+        // `pcall` gets the message of an error with fields.
+        if f.kind == .Pcall && vm.err != NONE && err is .Table(t) {
+            let text = vm.field(t, vm.err)
+            if text is .Str(_) || text is .Num(_) { err = text }
         }
         vm.stack[base] = if f.kind == .Load { .Nil } else { .Bool(false) }
         vm.stack[base + 1] = if f.kind == .Handler { .Str(vm.heap.intern("error in error handling")) } else { err }

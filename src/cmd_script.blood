@@ -1,6 +1,437 @@
-/// Scripting commands. None exists yet.
-namespace pulse.cmd_script
+/// The commands that run scripts and functions, and those that manage them.
+namespace pulse.script
 
-pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
-    .None
+const SCRIPT_HELP: [str; 17] = [
+    "SCRIPT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "DEBUG (YES|SYNC|NO)",
+    "    Set the debug mode for subsequent scripts executed.",
+    "EXISTS <sha1> [<sha1> ...]",
+    "    Return information about the existence of the scripts in the script cache.",
+    "FLUSH [ASYNC|SYNC]",
+    "    Flush the Lua scripts cache. Very dangerous on replicas.",
+    "    When called without the optional mode argument, the behavior is determined by the",
+    "    lazyfree-lazy-user-flush configuration directive. Valid modes are:",
+    "    * ASYNC: Asynchronously flush the scripts cache.",
+    "    * SYNC: Synchronously flush the scripts cache.",
+    "KILL",
+    "    Kill the currently executing Lua script.",
+    "LOAD <script>",
+    "    Load a script into the scripts cache without executing it.",
+    "HELP",
+    "    Print this help.",
+]
+
+const FUNCTION_HELP: [str; 39] = [
+    "FUNCTION <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "LOAD [REPLACE] <FUNCTION CODE>",
+    "    Create a new library with the given library name and code.",
+    "DELETE <LIBRARY NAME>",
+    "    Delete the given library.",
+    "LIST [LIBRARYNAME PATTERN] [WITHCODE]",
+    "    Return general information on all the libraries:",
+    "    * Library name",
+    "    * The engine used to run the Library",
+    "    * Functions list",
+    "    * Library code (if WITHCODE is given)",
+    "    It also possible to get only function that matches a pattern using LIBRARYNAME argument.",
+    "STATS",
+    "    Return information about the current function running:",
+    "    * Function name",
+    "    * Command used to run the function",
+    "    * Duration in MS that the function is running",
+    "    If no function is running, return nil",
+    "    In addition, returns a list of available engines.",
+    "KILL",
+    "    Kill the current running function.",
+    "FLUSH [ASYNC|SYNC]",
+    "    Delete all the libraries.",
+    "    When called without the optional mode argument, the behavior is determined by the",
+    "    lazyfree-lazy-user-flush configuration directive. Valid modes are:",
+    "    * ASYNC: Asynchronously flush the libraries.",
+    "    * SYNC: Synchronously flush the libraries.",
+    "DUMP",
+    "    Return a serialized payload representing the current libraries, can be restored using FUNCTION RESTORE command",
+    "RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]",
+    "    Restore the libraries represented by the given payload, it is possible to give a restore policy to",
+    "    control how to handle existing libraries (default APPEND):",
+    "    * FLUSH: delete all existing libraries.",
+    "    * APPEND: appends the restored libraries to the existing libraries. On collision, abort.",
+    "    * REPLACE: appends the restored libraries to the existing libraries, On collision, replace the old",
+    "      libraries with the new libraries (notice that even on this option there is a chance of failure",
+    "      in case of functions name collision with another library).",
+    "HELP",
+    "    Print this help.",
+]
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> {
+    .Some(match id {
+        pulse.table.C_EVAL | pulse.table.C_EVAL_RO => eval(mut ctx, mut ses, p, buf, now, mut out, false, id == pulse.table.C_EVAL_RO),
+        pulse.table.C_EVALSHA | pulse.table.C_EVALSHA_RO => eval(mut ctx, mut ses, p, buf, now, mut out, true, id == pulse.table.C_EVALSHA_RO),
+        pulse.table.C_FCALL | pulse.table.C_FCALL_RO => fcall(mut ctx, mut ses, p, buf, now, mut out, id == pulse.table.C_FCALL_RO),
+        pulse.table.C_SCRIPT_LOAD => script_load(mut ctx, p, buf, mut out),
+        pulse.table.C_SCRIPT_EXISTS => {
+            pulse.resp.array(mut out, p.argc() - 2)
+            for i in 2..p.argc() { pulse.resp.integer(mut out, if ctx.scripts.with_sha(p.arg(buf, i)) is .Some(_) { 1 } else { 0 }) }
+            .Continue
+        },
+        pulse.table.C_SCRIPT_FLUSH => {
+            if p.argc() > 3 || p.argc() == 3 && !is_mode(p.arg(buf, 2)) { return .Some(pulse.cmd.fail_with(mut out, "ERR SCRIPT FLUSH only support SYNC|ASYNC option")) }
+            flush_scripts(mut ctx)
+            ok(mut out)
+        },
+        pulse.table.C_SCRIPT_KILL => kill(mut ctx, mut out, false),
+        pulse.table.C_FUNCTION_KILL => kill(mut ctx, mut out, true),
+        pulse.table.C_SCRIPT_DEBUG => {
+            let mode = p.arg(buf, 2)
+            if pulse.cmd.name_is(mode, "NO") { ok(mut out) }
+            else if pulse.cmd.name_is(mode, "YES") || pulse.cmd.name_is(mode, "SYNC") { pulse.cmd.fail_with(mut out, "ERR Pulse has no debugger for scripts") }
+            else { pulse.cmd.fail_with(mut out, "ERR Use SCRIPT DEBUG YES/SYNC/NO") }
+        },
+        pulse.table.C_SCRIPT_HELP => pulse.cmd.reply_lines(mut out, SCRIPT_HELP[..]),
+        pulse.table.C_FUNCTION_HELP => pulse.cmd.reply_lines(mut out, FUNCTION_HELP[..]),
+        pulse.table.C_FUNCTION_LOAD => function_load(mut ctx, p, buf, mut out),
+        pulse.table.C_FUNCTION_DELETE => function_delete(mut ctx, p, buf, mut out),
+        pulse.table.C_FUNCTION_FLUSH => {
+            if p.argc() > 3 { return .Some(pulse.cmd.reply_sub_shape(mut out, p, buf)) }
+            if p.argc() == 3 && !is_mode(p.arg(buf, 2)) { return .Some(pulse.cmd.fail_with(mut out, "ERR FUNCTION FLUSH only supports SYNC|ASYNC option")) }
+            change(mut ctx, mut out, [], .Flush)
+        },
+        pulse.table.C_FUNCTION_LIST => function_list(ctx, ses, p, buf, mut out),
+        pulse.table.C_FUNCTION_STATS => function_stats(ctx, ses, mut out),
+        pulse.table.C_FUNCTION_DUMP => {
+            pulse.resp.bulk(mut out, dump(ctx))
+            .Continue
+        },
+        pulse.table.C_FUNCTION_RESTORE => function_restore(mut ctx, p, buf, mut out),
+        _ => return .None,
+    })
+}
+
+fn ok(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn is_mode(word: [u8]) -> bool { pulse.cmd.name_is(word, "SYNC") || pulse.cmd.name_is(word, "ASYNC") }
+
+const NO_ENGINE: str = "ERR not enough memory"
+
+// ---------------------------------------------------------------------------
+// The cache of scripts
+
+/// The place of the script with this SHA1.
+fn Scripts.with_sha(s: Scripts, sha: [u8]) -> Option<u64> {
+    if sha.len() != 40 || s.by_sha.len() == 0 { return .None }
+    let i = s.by_sha[0].index_of_slice_opt(sha) ?? s.by_sha[0].index_of_slice_opt(lower(sha)) ?? return .None
+    .Some(s.by_sha[0].values_view()[i])
+}
+
+/// Where `recent` may know a script from. It takes a few bytes of it only.
+fn spot(body: [u8]) -> u64 {
+    let n = body.len()
+    let x = n
+    for i in 0..pulse.cmd.least(n, 8) { x = x.wrapping_mul(31).wrapping_add(body[i].to_u64() * 7 + body[n - 1 - i].to_u64()) }
+    (x ^ (x >> 11)) % RECENT
+}
+
+/// The flags in the first line of a script, and where its code begins.
+fn script_flags(body: [u8]) -> std.Result<(u32, u64), Vec<u8>> {
+    if !body.starts_with(b"#!") { return .Ok((PLAIN, 0)) }
+    let end = std.bytes.find_byte(body, 0, body.len(), '\n')
+    if end == body.len() { return .Err(b"ERR Invalid script shebang".to_vec()) }
+    let .Some(head) = head_of(body) else { return .Err(b"ERR Invalid engine in script shebang".to_vec()) }
+    if head.words[0].view_of() != b"#!lua" { return .Err(with("ERR Unexpected engine in script shebang: ", head.words[0])) }
+    let flags: u32 = 0
+    for i in 1..head.words.len() {
+        let w: [u8] = head.words[i]
+        if !w.starts_with(b"flags=") { return .Err(with("ERR Unknown lua shebang option: ", w)) }
+        let at: u64 = 6
+        while at < w.len() {
+            let to = std.bytes.find_byte(w, at, w.len(), ',')
+            let .Some(bit) = flag_of(w[at..to]) else { return .Err(with("ERR Unexpected flag in script shebang: ", w[at..to])) }
+            flags = flags | bit
+            // Nothing behind a comma is an empty flag.
+            if to + 1 == w.len() { return .Err(b"ERR Unexpected flag in script shebang: ".to_vec()) }
+            at = to + 1
+        }
+    }
+    .Ok((flags, end))
+}
+
+/// The place of a script in the cache, which gets it if it is new. Else what is wrong with it.
+fn cached(mut ctx: pulse.ctx.Ctx, mut e: Engine, body: [u8], fleeting: bool) -> std.Result<u64, Vec<u8>> {
+    if ctx.scripts.recent.len() == 0 {
+        ctx.scripts.recent = std.Vec.filled(RECENT, 0u32)
+        ctx.scripts.by_sha = [std.SecureMap.with_key<Vec<u8>, u64>(ctx.db.key)]
+    }
+    let near = spot(body)
+    let known = ctx.scripts.recent[near]
+    if known > 0 && ctx.scripts.cached[known.to_u64() - 1].body.view_of() == body { return .Ok(known.to_u64() - 1) }
+    let sha = std.bytes.of_str(pulse.sha1.hex(body))
+    if ctx.scripts.with_sha(sha) is .Some(at) {
+        ctx.scripts.recent[near] = at.to_u32() + 1
+        return .Ok(at)
+    }
+    let (flags, start) = match script_flags(body) { .Ok(x) => x, .Err(text) => return .Err(text) }
+    let made: Option<u32> = try {
+        e.vm.heap.reserve(256)?
+        .Some(e.vm.pin(e.vm.load(body[start..body.len()], "user_script")?))
+    } catch { pulse.lua.Raise {} => .None }
+    let .Some(handle) = made else { return .Err(with("ERR Error compiling script (new function): ", why(e))) }
+    if fleeting {
+        if ctx.scripts.fleeting.len() >= MAX_CACHED { evict(mut ctx, mut e) }
+        ctx.scripts.fleeting.push(ctx.scripts.cached.len())
+    }
+    let at = ctx.scripts.cached.len()
+    ctx.scripts.weigh(mut ctx.db, body.len(), 0)
+    ctx.scripts.by_sha[0].insert(sha.clone(), at)
+    ctx.scripts.cached.push(Cached { sha: move sha, body: body.to_vec(), handle, flags, used: 0 })
+    ctx.scripts.recent[near] = at.to_u32() + 1
+    .Ok(at)
+}
+
+/// Removes the script from EVAL that was used least recently.
+fn evict(mut ctx: pulse.ctx.Ctx, mut e: Engine) {
+    let i: u64 = 0
+    for j in 1..ctx.scripts.fleeting.len() {
+        if ctx.scripts.cached[ctx.scripts.fleeting[j]].used < ctx.scripts.cached[ctx.scripts.fleeting[i]].used { i = j }
+    }
+    let .Some(at) = ctx.scripts.fleeting.try_remove(i) else { return }
+    let last = ctx.scripts.cached.len() - 1
+    ctx.scripts.cached.swap(at, last)
+    let .Some(gone) = ctx.scripts.cached.try_pop() else { return }
+    e.vm.unpin(gone.handle)
+    ctx.scripts.weigh(mut ctx.db, 0, gone.body.len())
+    let _ = ctx.scripts.by_sha[0].remove(gone.sha)
+    if at != last {
+        let _ = ctx.scripts.by_sha[0].insert(ctx.scripts.cached[at].sha.clone(), at)
+        for j in 0..ctx.scripts.fleeting.len() { if ctx.scripts.fleeting[j] == last { ctx.scripts.fleeting[j] = at } }
+    }
+    for j in 0..RECENT { ctx.scripts.recent[j] = 0 }
+    ctx.scripts.evicted += 1
+}
+
+fn flush_scripts(mut ctx: pulse.ctx.Ctx) {
+    if ctx.scripts.engine.len() == 0 { return }
+    let all = std.mem.take(mut ctx.scripts.cached)
+    let size: u64 = 0
+    for c in all {
+        ctx.scripts.engine[0].vm.unpin(c.handle)
+        size += c.body.len()
+    }
+    ctx.scripts.weigh(mut ctx.db, 0, size)
+    ctx.scripts.by_sha = []
+    ctx.scripts.recent = []
+    ctx.scripts.fleeting = []
+    ctx.scripts.engine[0].vm.collect()
+}
+
+fn script_load(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
+    let eng = move e
+    match cached(mut ctx, mut eng, p.arg(buf, 2), false) {
+        .Ok(at) => pulse.resp.bulk(mut out, ctx.scripts.cached[at].sha),
+        .Err(text) => pulse.resp.error(mut out, text),
+    }
+    put(mut ctx, move eng)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Running
+
+/// The number of keys, which `text` says. `bad` is the error when it is no number.
+fn key_count(p: pulse.resp.Parser, buf: [u8], bad: str) -> std.Result<u64, str> {
+    let n = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return .Err(bad.clone())
+    if n > (p.argc() - 3).to_i64() { return .Err("ERR Number of keys can't be greater than number of args") }
+    if n < 0 { return .Err("ERR Number of keys can't be negative") }
+    .Ok(n.to_u64())
+}
+
+const NOT_READ_ONLY: str = "ERR Can not execute a script with write flag using *_ro command."
+
+fn eval(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, by_sha: bool, ro: bool) -> pulse.cmd.Action {
+    let known: Option<u64> = .None
+    if by_sha {
+        known = ctx.scripts.with_sha(p.arg(buf, 1))
+        if known is .None { return pulse.cmd.fail_with(mut out, "NOSCRIPT No matching script. Please use EVAL.") }
+    }
+    let keys = match key_count(p, buf, "ERR value is not an integer or out of range") { .Ok(n) => n, .Err(text) => return pulse.cmd.fail_with(mut out, text) }
+    let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
+    let eng = move e
+    let at = known ?? match cached(mut ctx, mut eng, p.arg(buf, 1), true) {
+        .Ok(i) => i,
+        .Err(text) => {
+            put(mut ctx, move eng)
+            return pulse.cmd.fail_with(mut out, text)
+        },
+    }
+    ctx.scripts.uses += 1
+    ctx.scripts.cached[at].used = ctx.scripts.uses
+    let flags = ctx.scripts.cached[at].flags
+    if ro {
+        if flags & (PLAIN | NO_WRITES) == 0 {
+            put(mut ctx, move eng)
+            return pulse.cmd.fail_with(mut out, NOT_READ_ONLY)
+        }
+        flags = flags | NO_WRITES
+    }
+    eng.name.clear()
+    eng.name.push_bytes(ctx.scripts.cached[at].sha)
+    run(mut ctx, mut ses, move eng, Job { handle: ctx.scripts.cached[at].handle, flags, function: false }, keys, p, buf, now, mut out)
+}
+
+fn fcall(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, ro: bool) -> pulse.cmd.Action {
+    let .Some((i, j)) = ctx.scripts.function(p.arg(buf, 1)) else { return pulse.cmd.fail_with(mut out, "ERR Function not found") }
+    let keys = match key_count(p, buf, "ERR Bad number of keys provided") { .Ok(n) => n, .Err(text) => return pulse.cmd.fail_with(mut out, text) }
+    let flags = ctx.scripts.libs[i].functions[j].flags
+    if ro && flags & NO_WRITES == 0 { return pulse.cmd.fail_with(mut out, NOT_READ_ONLY) }
+    let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
+    let eng = move e
+    eng.name.clear()
+    eng.name.push_bytes(ctx.scripts.libs[i].functions[j].name)
+    run(mut ctx, mut ses, move eng, Job { handle: ctx.scripts.libs[i].functions[j].handle, flags, function: true }, keys, p, buf, now, mut out)
+}
+
+fn kill(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, function: bool) -> pulse.cmd.Action {
+    if !ctx.scripts.busy { return pulse.cmd.fail_with(mut out, "NOTBUSY No scripts in execution right now.") }
+    if ctx.scripts.engine[0].run.wrote {
+        return pulse.cmd.fail_with(mut out, "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command.")
+    }
+    if function != runs_function(ctx) { return pulse.cmd.fail_with(mut out, busy_text(ctx)) }
+    ctx.scripts.kill = true
+    ok(mut out)
+}
+
+// ---------------------------------------------------------------------------
+// FUNCTION
+
+/// Loads libraries in the way of `policy`.
+fn change(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, codes: [Vec<u8>], policy: Policy) -> pulse.cmd.Action {
+    let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
+    let eng = move e
+    let wrong = add_libraries(mut ctx, mut eng, codes, policy)
+    if policy != .Append || eng.vm.heap.wants_gc() { eng.vm.collect() }
+    put(mut ctx, move eng)
+    if wrong is .Some(text) { return pulse.cmd.fail_with(mut out, text) }
+    ctx.touched()
+    ok(mut out)
+}
+
+fn function_load(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let last = p.argc() - 1
+    let policy: Policy = .Append
+    for i in 2..last {
+        if !pulse.cmd.name_is(p.arg(buf, i), "REPLACE") { return pulse.cmd.fail_with(mut out, with("ERR Unknown option given: ", p.arg(buf, i))) }
+        policy = .Replace
+    }
+    let before = out.len()
+    let act = change(mut ctx, mut out, [p.arg(buf, last).to_vec()], policy)
+    if out.view_of()[before] == '+' {
+        out.truncate(before)
+        pulse.resp.bulk(mut out, ctx.scripts.libs[ctx.scripts.libs.len() - 1].name)
+    }
+    act
+}
+
+fn function_delete(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let .Some(at) = ctx.scripts.library(p.arg(buf, 2)) else { return pulse.cmd.fail_with(mut out, "ERR Library not found") }
+    let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
+    let eng = move e
+    drop_library(mut ctx, mut eng, at)
+    index_functions(mut ctx)
+    eng.vm.collect()
+    put(mut ctx, move eng)
+    ctx.touched()
+    ok(mut out)
+}
+
+fn function_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 4 { return pulse.cmd.reply_sub_shape(mut out, p, buf) }
+    let policy: Policy = .Append
+    if p.argc() == 4 {
+        let word = p.arg(buf, 3)
+        policy = if pulse.cmd.name_is(word, "FLUSH") { .Flush } else if pulse.cmd.name_is(word, "REPLACE") { .Replace } else if pulse.cmd.name_is(word, "APPEND") { .Append }
+            else { return pulse.cmd.fail_with(mut out, "ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE.") }
+    }
+    let codes = match undump(p.arg(buf, 2)) { .Ok(x) => x, .Err(text) => return pulse.cmd.fail_with(mut out, text) }
+    change(mut ctx, mut out, codes, policy)
+}
+
+fn function_list(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let code = false
+    let pattern: Option<[u8]> = .None
+    let i: u64 = 2
+    while i < p.argc() {
+        let word = p.arg(buf, i)
+        i += 1
+        if !code && pulse.cmd.name_is(word, "WITHCODE") { code = true; continue }
+        if pattern is .None && pulse.cmd.name_is(word, "LIBRARYNAME") {
+            if i == p.argc() { return pulse.cmd.fail_with(mut out, "ERR library name argument was not given") }
+            pattern = .Some(p.arg(buf, i))
+            i += 1
+            continue
+        }
+        return pulse.cmd.fail_with(mut out, with("ERR Unknown argument ", word))
+    }
+    let shown: Vec<u64> = []
+    for j in 0..ctx.scripts.libs.len() {
+        if pattern is .Some(t) && !pulse.glob.matches(t, ctx.scripts.libs[j].name, true) { continue }
+        shown.push(j)
+    }
+    pulse.resp.array(mut out, shown.len())
+    for j in shown {
+        let l = ctx.scripts.libs[j]
+        pulse.resp.map(mut out, ses.resp, if code { 4 } else { 3 })
+        pulse.resp.bulk(mut out, "library_name")
+        pulse.resp.bulk(mut out, l.name)
+        pulse.resp.bulk(mut out, "engine")
+        pulse.resp.bulk(mut out, "LUA")
+        pulse.resp.bulk(mut out, "functions")
+        pulse.resp.array(mut out, l.functions.len())
+        for f in l.functions {
+            pulse.resp.map(mut out, ses.resp, 3)
+            pulse.resp.bulk(mut out, "name")
+            pulse.resp.bulk(mut out, f.name)
+            pulse.resp.bulk(mut out, "description")
+            if f.about is .Some(text) { pulse.resp.bulk(mut out, text) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+            pulse.resp.bulk(mut out, "flags")
+            let n: u64 = 0
+            for k in 0..5 { if f.flags & (1u32 << k.to_u32()) != 0 { n += 1 } }
+            pulse.resp.set(mut out, ses.resp, n)
+            for k in 0..5 { if f.flags & (1u32 << k.to_u32()) != 0 { pulse.resp.simple(mut out, FLAG_NAMES[k]) } }
+        }
+        if code {
+            pulse.resp.bulk(mut out, "library_code")
+            pulse.resp.bulk(mut out, l.code)
+        }
+    }
+    .Continue
+}
+
+fn function_stats(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.scripts.busy && !runs_function(ctx) { return pulse.cmd.fail_with(mut out, busy_text(ctx)) }
+    pulse.resp.map(mut out, ses.resp, 2)
+    pulse.resp.bulk(mut out, "running_script")
+    if ctx.scripts.busy {
+        pulse.resp.map(mut out, ses.resp, 3)
+        pulse.resp.bulk(mut out, "name")
+        pulse.resp.bulk(mut out, ctx.scripts.engine[0].name)
+        pulse.resp.bulk(mut out, "command")
+        pulse.resp.array(mut out, ctx.scripts.command.len())
+        for a in ctx.scripts.command { pulse.resp.bulk(mut out, a) }
+        pulse.resp.bulk(mut out, "duration_ms")
+        pulse.resp.integer(mut out, ((std.perf.now_ns() - ctx.scripts.engine[0].run.began_ns) / 1_000_000).to_i64())
+    } else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+    }
+    pulse.resp.bulk(mut out, "engines")
+    pulse.resp.map(mut out, ses.resp, 1)
+    pulse.resp.bulk(mut out, "LUA")
+    pulse.resp.map(mut out, ses.resp, 2)
+    pulse.resp.bulk(mut out, "libraries_count")
+    pulse.resp.integer(mut out, ctx.scripts.libs.len().to_i64())
+    pulse.resp.bulk(mut out, "functions_count")
+    pulse.resp.integer(mut out, ctx.scripts.function_count().to_i64())
+    .Continue
 }

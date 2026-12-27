@@ -249,6 +249,8 @@ pub struct Db {
     /// Scratch for `warm`.
     peek: pulse.resp.Parser = pulse.resp.Parser.new()
     ahead: Vec<u64> = []
+    /// The scripts and libraries that loading the log made, for the server to take over.
+    pub loaded: Vec<pulse.script.Scripts> = []
     /// How many databases exist (SELECT index range).
     pub databases: u64 = 16
     /// Inactive databases, indexed by db number; `saved[active]` is empty.
@@ -589,6 +591,42 @@ priv fn journal_select(mut db: Db) {
     pulse.resp.array(mut db.journal, 2)
     pulse.resp.bulk(mut db.journal, "SELECT")
     pulse.resp.bulk(mut db.journal, n.view_of())
+}
+
+/// Makes what is in the journal from `mark` on one transaction, so that it is loaded whole or not at
+/// all. A single request is that already.
+pub fn Db.journal_group(mut db: Db, mark: u64) {
+    let all: [u8] = db.journal.view_of()
+    let at = mark
+    let n: u64 = 0
+    while at < all.len() && n < 2 {
+        // Every request here is an array of strings.
+        let left = 1 + 2 * header(all, mut at)
+        if !all[at..all.len()].starts_with(b"$6\r\nSELECT\r\n") { n += 1 }
+        while left > 1 {
+            let size = header(all, mut at)
+            at += size + 2
+            left -= 2
+        }
+    }
+    if n < 2 { return }
+    let tail = db.journal.view_of()[mark..db.journal.len()].to_vec()
+    db.journal.truncate(mark)
+    db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
+    db.journal.push_bytes(tail)
+    db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
+}
+
+/// The number in the line at `at`, which moves on to the next one.
+priv fn header(all: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    at += 1
+    while all[at] != '\r' {
+        if all[at] >= '0' && all[at] <= '9' { n = n * 10 + (all[at] - '0').to_u64() }
+        at += 1
+    }
+    at += 2
+    n
 }
 
 /// Appends `DEL k` to the journal when journaling is on.

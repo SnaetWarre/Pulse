@@ -127,7 +127,7 @@ pub fn show(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
     let us = (ctx.now_us % 1_000_000).to_u64()
     let unit: u64 = 100_000
     while unit > 0 { b.push_byte('0' + (us / unit % 10).to_u8()); unit /= 10 }
-    b.push_str(" [${ses.db} ${ctx.clients[ses.slot].addr}]")
+    b.push_str(" [${ses.db} ${if ses.script { "lua" } else { ctx.clients[ses.slot].addr.clone() }}]")
     let hidden = pulse.stats.secrets(id, p, buf)
     for i in 0..p.argc() {
         b.push_byte(' ')

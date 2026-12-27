@@ -201,10 +201,19 @@ priv fn finish(mut ctx: pulse.ctx.Ctx, mut run: Run, ses: pulse.ctx.Session, p: 
 
 /// Counts command `id`, which took `ns`. If it blocks it counts when its wait ends.
 pub fn ran_alone(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, ns: u64, reply: [u8]) {
+    if ses.in_exec {
+        // The time in `spent` is that of the EXEC, or of the script that this command is part of.
+        if ctx.scripts.busy { ctx.scripts.spent = ns; return }
+        return ran(mut ctx, ses, p, buf, id, ns, reply, false)
+    }
     let waited = ctx.clients[ses.slot].spent > 0
     let all = ns + ctx.clients[ses.slot].spent
     ctx.clients[ses.slot].spent = if ses.blocked { all } else { 0 }
     if ses.blocked { return }
+    ran(mut ctx, ses, p, buf, id, all, reply, waited)
+}
+
+priv fn ran(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, all: u64, reply: [u8], waited: bool) {
     count(mut ctx, id, 1, all)
     if reply.len() > 0 && reply[0] == '-' { count_failure(mut ctx, id, reply) }
     let us = all / 1000
@@ -233,7 +242,8 @@ priv fn count(mut ctx: pulse.ctx.Ctx, id: u64, n: u64, ns: u64) {
 /// Command `id` ran and replied with an error.
 pub fn count_failure(mut ctx: pulse.ctx.Ctx, id: u64, reply: [u8]) {
     ctx.stats.counts[id].failed += 1
-    note_error(mut ctx, reply)
+    // The command of a script that failed counted already.
+    if ctx.scripts.counted { ctx.scripts.counted = false } else { note_error(mut ctx, reply) }
 }
 
 /// Counts an error reply by its first word.
@@ -342,7 +352,8 @@ priv fn log_slow(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.P
         b.push_str(" more arguments)")
         args.push(b.into_vec())
     }
-    let c = ctx.clients[ses.slot]
+    // As in Redis, the client of a command in a script is nobody.
+    let c = ctx.clients[if ses.script { 0 } else { ses.slot }]
     ctx.stats.slow.push_front(Slow { id: ctx.stats.slow_id, at: ctx.now_ms / 1000, us, args: move args, argc, addr: c.addr.clone(), name: c.name.clone() })
     ctx.stats.slow_id += 1
     ctx.stats.logged.add(us)

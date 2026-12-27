@@ -50,3 +50,25 @@ pub fn Vm.field(vm: Vm, t: u32, key: u32) -> Value {
 /// Whether a table has nothing but a list in it, so that it has no named fields.
 @inline(always)
 pub fn Vm.is_list(vm: Vm, t: u32) -> bool { vm.heap.tables[t.to_u64()].nodes.len() == 0 && vm.heap.tables[t.to_u64()].meta == NONE }
+
+/// The number of a string, which the VM keeps from now on.
+pub fn Vm.keep(mut vm: Vm, text: str) -> u32 {
+    let id = vm.heap.intern(text)
+    let _ = vm.pin(.Str(id))
+    id
+}
+
+/// A value in the text of an error.
+pub fn Vm.text_of(vm: Vm, v: Value) -> Vec<u8> {
+    match v {
+        .Str(s) => vm.heap.bytes(s).to_vec(),
+        .Num(x) => {
+            let b: Vec<u8> = []
+            push_number(mut b, x)
+            b
+        },
+        .Nil => b"nil".to_vec(),
+        .Bool(b) => if b { b"true".to_vec() } else { b"false".to_vec() },
+        _ => std.bytes.of_str("${type_name(v)}: <opaque>"),
+    }
+}
