@@ -1,773 +1,484 @@
-/// Lua 5.1 string library: basics, format, pattern functions.
+/// The library `string`.
 namespace pulse.lua
 
-fn pat_search(mut m: PatternMatcher, init: u64) -> Option<PatMatch> fails { LuaError } {
-    let r: Result<Option<PatMatch>, PatternError> = try { .Ok(m.search(init)?) } catch { e => .Err(e) }
+fn Vm.string_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    // char is the only one that doesn't begin with a string.
+    if id == 1 {
+        let out: Vec<u8> = Vec.with_capacity(c.n)
+        for i in 1..c.n + 1 {
+            let n = vm.int_arg(c, i)?
+            if n < 0 || n > 255 { fail vm.bad_arg(c, i, "invalid value") }
+            out.push(n.to_u8())
+        }
+        return vm.ret(c, vm.heap.str_move(move out)?)
+    }
+    if id == 2 { fail vm.heap.fail("unable to dump given function") }
+    let s = vm.str_arg(c, 1)?
+    let len = vm.heap.bytes(s).len()
+    match id {
+        // byte
+        0 => {
+            let i = position_in(vm.opt_int(c, 2, 1)?, len)
+            let j = position_in(vm.opt_int(c, 3, i)?, len)
+            i = std.num.max(i, 1)
+            j = std.num.min(j, len.to_i64())
+            if i > j { return .Ret(0) }
+            let n = (j - i + 1).to_u64()
+            if n > 100_000 { fail vm.heap.fail("string slice too long") }
+            vm.room(c.at + n)?
+            for k in 0..n { vm.stack[c.at + k] = .Num(vm.heap.bytes(s)[i.to_u64() - 1 + k].to_f64()) }
+            .Ret(n)
+        },
+        3 => vm.string_find(c, s, true)?,
+        4 => vm.string_format(c, s)?,
+        // gfind, gmatch
+        5 | 6 => {
+            let p = vm.str_arg(c, 2)?
+            let f = vm.heap.native(NAT_GMATCH_NEXT, .Nil)?
+            let ups: Vec<u32> = [vm.heap.cell(.Str(s))?, vm.heap.cell(.Str(p))?, vm.heap.cell(.Num(0.0))?]
+            vm.heap.funcs[f.to_u64()].ups = move ups
+            vm.ret(c, .Func(f))
+        },
+        7 => vm.string_gsub(c, s)?,
+        // len
+        8 => vm.ret(c, .Num(len.to_f64())),
+        // lower, reverse, upper
+        9 | 12 | 14 => {
+            vm.heap.reserve(len)?
+            vm.heap.work(len / 64)
+            let out: Vec<u8> = Vec.with_capacity(len)
+            let b = vm.heap.bytes(s)
+            for i in 0..len {
+                let x = if id == 12 { b[len - 1 - i] } else { b[i] }
+                if id == 9 && x >= 'A' && x <= 'Z' { x += 32 } else if id == 14 && x >= 'a' && x <= 'z' { x -= 32 }
+                out.push(x)
+            }
+            vm.ret(c, vm.heap.str_move(move out)?)
+        },
+        10 => vm.string_find(c, s, false)?,
+        // rep
+        11 => {
+            let n = vm.int_arg(c, 2)?
+            if n <= 0 || len == 0 { return vm.ret(c, .Str(vm.heap.intern(""))) }
+            let size = len.saturating_mul(n.to_u64())
+            vm.heap.reserve(size)?
+            vm.heap.work(size / 64)
+            let out: Vec<u8> = Vec.with_capacity(size)
+            for _ in 0..n { out.push_bytes(vm.heap.bytes(s)) }
+            vm.ret(c, vm.heap.str_move(move out)?)
+        },
+        // sub
+        _ => {
+            let i = std.num.max(position_in(vm.int_arg(c, 2)?, len), 1)
+            let j = std.num.min(position_in(vm.opt_int(c, 3, -1)?, len), len.to_i64())
+            if i > j { return vm.ret(c, .Str(vm.heap.intern(""))) }
+            if i == 1 && j == len.to_i64() { return vm.ret(c, .Str(s)) }
+            let part = vm.heap.bytes(s)[i.to_u64() - 1..j.to_u64()].to_vec()
+            vm.ret(c, vm.heap.str_move(move part)?)
+        },
+    }
+}
+
+/// A position from the start for one that may count from the end.
+fn position_in(i: i64, len: u64) -> i64 {
+    if i >= 0 { return i }
+    std.num.max(i.saturating_add(len.to_i64() + 1), 0)
+}
+
+// ---------------------------------------------------------------------------
+// find, match, gmatch and gsub
+
+/// Capture `i` of a match from `a` to `b`. Without captures, the whole match is the first one.
+fn Vm.capture(mut vm: Vm, m: Match, s: u32, i: u64, a: u64, b: u64) -> Value fails { Raise } {
+    if i >= m.level {
+        if i > 0 { fail vm.heap.fail("invalid capture index") }
+        let whole = vm.heap.bytes(s)[a..b].to_vec()
+        return vm.heap.str_move(move whole)?
+    }
+    let cap = m.caps[i]
+    if cap.len == POSITION { return .Num((cap.from + 1).to_f64()) }
+    if cap.len == OPEN { fail vm.heap.fail("unfinished capture") }
+    let part = vm.heap.bytes(s)[cap.from..cap.from + cap.len].to_vec()
+    vm.heap.str_move(move part)?
+}
+
+/// Puts all captures in the slots from `at`. Returns how many.
+fn Vm.captures(mut vm: Vm, m: Match, s: u32, at: u64, a: u64, b: u64, whole: bool) -> u64 fails { Raise } {
+    let n = if m.level == 0 && whole { 1 } else { m.level }
+    for i in 0..n { vm.stack[at + i] = vm.capture(m, s, i, a, b)? }
+    n
+}
+
+/// Takes the steps of a match and raises its error.
+fn Vm.check_match(mut vm: Vm, mut m: Match) fails { Raise } {
+    vm.heap.work(m.steps / 4)
+    m.steps = 0
+    if !m.error.is_empty() { fail vm.heap.fail(m.error) }
+}
+
+fn has_specials(p: [u8]) -> bool {
+    for x in p { if x == '^' || x == '$' || x == '*' || x == '+' || x == '?' || x == '.' || x == '(' || x == '[' || x == '%' || x == '-' { return true } }
+    false
+}
+
+fn Vm.string_find(mut vm: Vm, c: Args, s: u32, find: bool) -> Did fails { Raise } {
+    let p = vm.str_arg(c, 2)?
+    let len = vm.heap.bytes(s).len()
+    let init = position_in(vm.opt_int(c, 3, 1)?, len) - 1
+    let from = std.num.min(std.num.max(init, 0).to_u64(), len)
+    if find && (truthy(vm.arg(c, 4)) || !has_specials(vm.heap.bytes(p))) {
+        let steps: u64 = 0
+        let r = find_text(vm.heap.bytes(s), from, vm.heap.bytes(p), mut steps)
+        vm.heap.work((steps + len - from) / 16)
+        let .Some(at) = r else { return vm.ret(c, .Nil) }
+        vm.stack[c.at] = .Num((at + 1).to_f64())
+        vm.stack[c.at + 1] = .Num((at + vm.heap.bytes(p).len()).to_f64())
+        return .Ret(2)
+    }
+    let m = Match.new()
+    let r = m.search(vm.heap.bytes(s), from, vm.heap.bytes(p))
+    vm.check_match(mut m)?
+    let .Some((a, b)) = r else { return vm.ret(c, .Nil) }
+    if !find { return .Ret(vm.captures(m, s, c.at, a, b, true)?) }
+    vm.stack[c.at] = .Num((a + 1).to_f64())
+    vm.stack[c.at + 1] = .Num(b.to_f64())
+    .Ret(vm.captures(m, s, c.at + 2, a, b, false)? + 2)
+}
+
+/// A step of the loop over `string.gmatch`.
+fn Vm.gmatch_next(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let .Func(f) = vm.stack[c.at] else { return .Ret(0) }
+    let ups: [u64; 3] = [0; 3]
+    for i in 0..3u64 { ups[i] = vm.heap.funcs[f.to_u64()].ups[i].to_u64() }
+    let .Str(s) = vm.heap.cells[ups[0]].value else { return .Ret(0) }
+    let .Str(p) = vm.heap.cells[ups[1]].value else { return .Ret(0) }
+    let .Num(at) = vm.heap.cells[ups[2]].value else { return .Ret(0) }
+    let i = at.to_u64()
+    let m = Match.new()
+    // Unlike the other functions, this one has no anchor.
+    while i <= vm.heap.bytes(s).len() {
+        m.level = 0
+        m.depth = 0
+        let e = m.run(vm.heap.bytes(s), i, vm.heap.bytes(p), 0)
+        if !m.error.is_empty() { break }
+        if e != FAILED {
+            vm.check_match(mut m)?
+            vm.heap.cells[ups[2]].value = .Num((if e == i { e + 1 } else { e }).to_f64())
+            return .Ret(vm.captures(m, s, c.at, i, e, true)?)
+        }
+        i += 1
+    }
+    vm.check_match(mut m)?
+    vm.ret(c, .Nil)
+}
+
+fn Vm.string_gsub(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
+    let p = vm.str_arg(c, 2)?
+    let r = vm.arg(c, 3)
+    let len = vm.heap.bytes(s).len()
     match r {
-        .Ok(v) => v,
-        .Err(PatternError.E { msg }) => fail LuaError.Fail { msg },
+        .Num(_) | .Str(_) => {},
+        .Func(_) | .Table(_) => {
+            let most = vm.opt_int(c, 4, len.to_i64() + 1)?
+            let f = vm.push_job(.Gsub, c, Job { limit: std.num.max(most, 0).to_u64() }, 0)?
+            return vm.after_first(vm.gsub_step(f, .Nil)?)
+        },
+        _ => fail vm.bad_arg(c, 3, "string/function/table expected"),
     }
-}
-
-fn get_str_id<H>(mut vm: Lua<H>, args: [Value], idx: u64, fname: str) -> u32 fails { LuaError } {
-    let v = check_string_value(mut vm, idx + 1u64, fname, arg_at(args, idx))?
-    match v {
-        .Str(id) => id,
-        _ => 0u32,
-    }
-}
-
-fn posrelat(pos: i64, len: u64) -> i64 {
-    if pos >= 0i64 { return pos }
-    let lp = len.to_i64()
-    if lp < 0i64 { return 0i64 }
-    if pos < -lp { return 0i64 }
-    lp + pos + 1i64
-}
-
-fn str_sub_impl<H>(mut vm: Lua<H>, args: [Value]) -> Vec<Value> fails { LuaError } {
-    let sid = get_str_id(mut vm, args, 0u64, "sub")?
-    let blen = vm.heap.strs[sid.to_u64()].bytes.len()
-    let i = posrelat(check_int(vm, 2u64, "sub", arg_at(args, 1u64))?, blen)
-    let j = posrelat(check_int(vm, 3u64, "sub", arg_at(args, 2u64))?, blen)
-    // Lua default j=-1; if args missing check_int fails (number expected got no value) - handle default
-    if i < 1i64 { i = 1i64 }
-    if j > blen.to_i64() { j = blen.to_i64() }
+    let with = vm.str_arg(c, 3)?
+    let most = vm.opt_int(c, 4, len.to_i64() + 1)?
     let out: Vec<u8> = []
-    if i <= j {
-        let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
-        out.push_bytes(bs[i.to_u64() - 1u64..j.to_u64()])
-    }
-    let res: Vec<Value> = []
-    res.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, out)?))
-    res
-}
-
-fn str_byte<H>(mut vm: Lua<H>, args: [Value]) -> Vec<Value> fails { LuaError } {
-    let sid = get_str_id(mut vm, args, 0u64, "byte")?
-    let blen = vm.heap.strs[sid.to_u64()].bytes.len()
-    let i = posrelat(opt_int(vm, args, 1u64, 1i64, "byte")?, blen)
-    let j: i64 = if args.len() > 2u64 && !(args[2] is .Nil) {
-        posrelat(check_int(vm, 3u64, "byte", args[2])?, blen)
-    } else {
-        i
-    }
-    if i < 1i64 { i = 1i64 }
-    if j > blen.to_i64() { j = blen.to_i64() }
-    let out: Vec<Value> = []
-    if i <= j {
-        let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
-        let k = i
-        while k <= j {
-            out.push(Value.Num(bs[k.to_u64() - 1u64].to_f64()))
-            k += 1i64
+    let anchor = peek(vm.heap.bytes(p), 0) == '^'
+    let m = Match.new()
+    let i: u64 = 0
+    let n: i64 = 0
+    while n < most {
+        m.level = 0
+        m.depth = 0
+        let e = m.run(vm.heap.bytes(s), i, vm.heap.bytes(p), if anchor { 1 } else { 0 })
+        if !m.error.is_empty() { break }
+        if e != FAILED {
+            n += 1
+            vm.put_replacement(mut out, m, s, with, i, e)?
         }
+        if e != FAILED && e > i { i = e } else if i < len {
+            out.push(vm.heap.bytes(s)[i])
+            i += 1
+        } else { break }
+        if anchor { break }
     }
-    out
+    vm.check_match(mut m)?
+    if i < len { out.push_bytes(vm.heap.bytes(s)[i..len]) }
+    vm.stack[c.at] = vm.heap.str_move(move out)?
+    vm.stack[c.at + 1] = .Num(n.to_f64())
+    .Ret(2)
 }
 
-fn str_rep<H>(mut vm: Lua<H>, args: [Value]) -> Vec<Value> fails { LuaError } {
-    let sid = get_str_id(mut vm, args, 0u64, "rep")?
-    let n = check_int(vm, 2u64, "rep", arg_at(args, 1u64))?
-    let out: Vec<Value> = []
-    if n <= 0i64 {
-        out.push(Value.Str(Heap.alloc_str(mut vm.heap, b"")?))
-        return out
-    }
-    let blen = vm.heap.strs[sid.to_u64()].bytes.len()
-    let un = n.to_u64()
-    let cap: u64 = if vm.heap.memory_limit != 0u64 { vm.heap.memory_limit } else { 536_870_912u64 }
-    let used: u64 = if vm.heap.total_bytes < cap { vm.heap.total_bytes } else { cap }
-    let avail: u64 = cap - used
-    if blen > 0u64 && un > (avail / blen) {
-        fail LuaError.Memory
-    }
-    let total = blen * un
-    let res: Vec<u8> = Vec.with_capacity(total)
-    let bytes = vm.heap.strs[sid.to_u64()].bytes.clone()
-    let k: i64 = 0i64
-    while k < n {
-        res.push_bytes(bytes.view_of())
-        k += 1i64
-    }
-    out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, res)?))
-    out
-}
-
-fn to_upper_vec(b: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(b.len())
-    let i: u64 = 0u64
-    while i < b.len() {
-        let c = b[i]
-        if c >= 97u8 && c <= 122u8 { out.push_byte(c - 32u8) } else { out.push_byte(c) }
-        i += 1u64
-    }
-    out
-}
-
-pub fn fmt_general(x: f64, prec: u64, upper: bool) -> Vec<u8> {
-    fmt_g_ties(x, prec, upper)
-}
-
-@overflow(wrap)
-fn push_i64_dec(mut out: Vec<u8>, x: i64) {
-    if x == 0i64 { out.push_byte(48u8); return }
-    let neg = x < 0i64
-    let mag: u64 = if neg { 0u64 - x.to_u64() } else { x.to_u64() }
-    let tmp: [u8; 24] = [0u8; 24]
-    let n: u64 = 0u64
-    while mag > 0u64 {
-        tmp[n] = 48u8 + (mag % 10u64).to_u8()
-        mag = mag / 10u64
-        n += 1u64
-    }
-    if neg { out.push_byte(45u8) }
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        out.push_byte(tmp[i])
-    }
-}
-
-priv fn push_u64_radix(mut out: Vec<u8>, x0: u64, base: u64, upper: bool, prefix: bool, width_zero: u64) {
-    let x = x0
-    let tmp: [u8; 70] = [0u8; 70]
-    let n: u64 = 0u64
-    if x == 0u64 { tmp[0] = 48u8; n = 1u64 }
-    while x > 0u64 {
-        let d = (x % base).to_u8()
-        tmp[n] = if d < 10u8 { 48u8 + d } else if upper { 55u8 + d } else { 87u8 + d }
-        x = x / base
-        n += 1u64
-    }
-    let prefix_len: u64 = if prefix { if base == 16u64 { 2u64 } else if base == 8u64 { 1u64 } else { 0u64 } } else { 0u64 }
-    let total = n + prefix_len
-    let zpad: u64 = if width_zero > total { width_zero - total } else { 0u64 }
-    if base == 8u64 && prefix && n >= width_zero { zpad = 0u64 }
-    if prefix {
-        if base == 16u64 { out.push_byte(48u8); out.push_byte(if upper { 88u8 } else { 120u8 }) }
-        else if base == 8u64 && zpad == 0u64 { out.push_byte(48u8) }
-    }
-    while zpad > 0u64 { out.push_byte(48u8); zpad -= 1u64 }
-    let i = n
-    while i > 0u64 { i -= 1u64; out.push_byte(tmp[i]) }
-}
-
-priv fn pad_apply(move core: Vec<u8>, width: u64, left: bool, zero: bool) -> Vec<u8> {
-    if core.len() >= width { return core }
-    let padn = width - core.len()
-    let out: Vec<u8> = Vec.with_capacity(width)
-    if left {
-        out.push_bytes(core.view_of())
-        let i: u64 = 0u64
-        while i < padn { out.push_byte(32u8); i += 1u64 }
-        return out
-    }
-    if zero {
-        // keep leading sign / 0x prefix before zeros
-        let pre: u64 = 0u64
-        if core.len() > 0u64 && (core[0] == 45u8 || core[0] == 43u8 || core[0] == 32u8) { pre = 1u64 }
-        else if core.len() > 1u64 && core[0] == 48u8 && (core[1] == 120u8 || core[1] == 88u8) { pre = 2u64 }
-        let i: u64 = 0u64
-        while i < pre { out.push_byte(core[i]); i += 1u64 }
-        let z: u64 = 0u64
-        while z < padn { out.push_byte(48u8); z += 1u64 }
-        while i < core.len() { out.push_byte(core[i]); i += 1u64 }
-        return out
-    }
-    let i: u64 = 0u64
-    while i < padn { out.push_byte(32u8); i += 1u64 }
-    out.push_bytes(core.view_of())
-    out
-}
-
-fn quote_lua_string(b: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(b.len() + 8u64)
-    out.push_byte(34u8)
-    let i: u64 = 0u64
-    while i < b.len() {
-        let c = b[i]
-        if c == 34u8 { out.push_byte(92u8); out.push_byte(34u8) }
-        else if c == 92u8 { out.push_byte(92u8); out.push_byte(92u8) }
-        else if c == 10u8 { out.push_byte(92u8); out.push_byte(10u8) }
-        else if c == 13u8 { out.push_byte(92u8); out.push_byte(114u8) }
-        else if c == 0u8 { out.push_byte(92u8); out.push_byte(48u8); out.push_byte(48u8); out.push_byte(48u8) }
-        else { out.push_byte(c) }
-        i += 1u64
-    }
-    out.push_byte(34u8)
-    out
-}
-
-@overflow(wrap)
-fn str_format<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    let _ = tid
-    let _ = line
-    let fid0 = get_str_id(mut vm, args, 0u64, "format")?
-    let fmt = vm.heap.strs[fid0.to_u64()].bytes.clone()
-    let out: Vec<u8> = Vec.with_capacity(fmt.len() + 16u64)
-    let i: u64 = 0u64
-    let argi: u64 = 1u64
-    while i < fmt.len() {
-        if vm.heap.memory_limit != 0u64 && out.len() > vm.heap.memory_limit { fail LuaError.Memory }
-        let c = fmt[i]
-        if c != 37u8 {
-            out.push_byte(c)
-            i += 1u64
+/// Adds the replacement text, where `%1` stands for a capture.
+fn Vm.put_replacement(mut vm: Vm, mut out: Vec<u8>, m: Match, s: u32, with: u32, a: u64, b: u64) fails { Raise } {
+    let n = vm.heap.bytes(with).len()
+    vm.heap.reserve(out.len() + n)?
+    let i: u64 = 0
+    while i < n {
+        let x = vm.heap.bytes(with)[i]
+        i += 1
+        if x != '%' {
+            out.push(x)
             continue
         }
-        i += 1u64
-        if i >= fmt.len() { fail LuaError.Fail { msg: "invalid option '%' to 'format'" } }
-        if fmt[i] == 37u8 {
-            out.push_byte(37u8)
-            i += 1u64
+        let d = peek(vm.heap.bytes(with), i)
+        i += 1
+        if !is_num(d) { out.push(d) } else if d == '0' { out.push_bytes(vm.heap.bytes(s)[a..b]) } else {
+            let v = vm.capture(m, s, (d - '1').to_u64(), a, b)?
+            match v {
+                .Str(t) => {
+                    vm.heap.reserve(out.len() + vm.heap.bytes(t).len())?
+                    out.push_bytes(vm.heap.bytes(t))
+                },
+                .Num(num) => push_number(mut out, num),
+                _ => {},
+            }
+        }
+    }
+}
+
+/// `gsub` with a function or a table: adds the last result, finds the next match and asks for its
+/// replacement. `at` is where the last match began and `end` where it ended.
+fn Vm.gsub_step(mut vm: Vm, f: Frame, first: Value) -> Did fails { Raise } {
+    let base = f.base.to_u64()
+    let j = vm.jobs.len() - 1
+    let .Str(s) = vm.stack[base + 1] else { return .Ret(0) }
+    let .Str(p) = vm.stack[base + 2] else { return .Ret(0) }
+    let with = vm.stack[base + 3]
+    let len = vm.heap.bytes(s).len()
+    let anchor = peek(vm.heap.bytes(p), 0) == '^'
+    let m = Match.new()
+    let i = vm.jobs[j].at
+    let v = first
+    let waiting = vm.jobs[j].begun
+    vm.jobs[j].begun = true
+    loop {
+        if waiting {
+            waiting = false
+            let e = vm.jobs[j].end
+            match v {
+                .Nil => vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..e]),
+                .Bool(b) if !b => vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..e]),
+                .Str(t) => {
+                    vm.heap.reserve(vm.jobs[j].text.len() + vm.heap.bytes(t).len())?
+                    vm.jobs[j].text.push_bytes(vm.heap.bytes(t))
+                },
+                .Num(x) => push_number(mut vm.jobs[j].text, x),
+                _ => {
+                    let kind = type_name(v)
+                    fail vm.heap.fail("invalid replacement value (a $kind)")
+                },
+            }
+            if e > i { i = e } else if i < len {
+                vm.jobs[j].text.push(vm.heap.bytes(s)[i])
+                i += 1
+            } else { break }
+            if anchor { break }
+        }
+        if vm.jobs[j].count >= vm.jobs[j].limit { break }
+        m.level = 0
+        m.depth = 0
+        let e = m.run(vm.heap.bytes(s), i, vm.heap.bytes(p), if anchor { 1 } else { 0 })
+        vm.check_match(mut m)?
+        if e == FAILED {
+            if i >= len { break }
+            vm.jobs[j].text.push(vm.heap.bytes(s)[i])
+            i += 1
+            if anchor { break }
             continue
         }
-        let left = false
-        let plus = false
-        let space = false
-        let zero = false
-        let alt = false
+        vm.jobs[j].count += 1
+        vm.jobs[j].at = i
+        vm.jobs[j].end = e
+        if with is .Func(_) {
+            vm.stack[base + 5] = with
+            let n = vm.captures(m, s, base + 6, i, e, true)?
+            return .Call(Args { at: base + 5, n, want: 2 })
+        }
+        let key = vm.capture(m, s, 0, i, e)?
+        // `__index` can be a chain of tables with a function at the end.
+        let object = with
+        v = .Nil
+        for _ in 0..100 {
+            let handler = vm.meta_of(object, vm.names.index)
+            if object is .Table(t) {
+                v = vm.heap.get(t, key)
+                if !(v is .Nil) || handler is .Nil { break }
+            }
+            if handler is .Func(_) {
+                vm.stack[base + 5] = handler
+                vm.stack[base + 6] = object
+                vm.stack[base + 7] = key
+                return .Call(Args { at: base + 5, n: 2, want: 2 })
+            }
+            if handler is .Nil { break }
+            object = handler
+        }
+        waiting = true
+    }
+    if i < len { vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..len]) }
+    let text = std.mem.take(mut vm.jobs[j].text)
+    vm.stack[base] = vm.heap.str_move(move text)?
+    vm.stack[base + 1] = .Num(vm.jobs[j].count.to_f64())
+    .Ret(2)
+}
+
+// ---------------------------------------------------------------------------
+// format
+
+@derive(Copy)
+struct Spec { left: bool = false, plus: bool = false, space: bool = false, alt: bool = false, zero: bool = false, width: u64 = 0, prec: i64 = -1 }
+
+/// Adds `body` with its sign or prefix, filled up to the width.
+fn put_padded(mut out: Vec<u8>, sp: Spec, prefix: [u8], body: [u8], zeros: bool) {
+    let n = prefix.len() + body.len()
+    let fill: u64 = if sp.width > n { sp.width - n } else { 0 }
+    if !sp.left && !zeros { for _ in 0..fill { out.push(' ') } }
+    out.push_bytes(prefix)
+    if !sp.left && zeros { for _ in 0..fill { out.push('0') } }
+    out.push_bytes(body)
+    if sp.left { for _ in 0..fill { out.push(' ') } }
+}
+
+fn sign_of(neg: bool, sp: Spec) -> str { if neg { "-" } else if sp.plus { "+" } else if sp.space { " " } else { "" } }
+
+/// Digits of a whole number, at least `prec` of them.
+fn int_digits(v: u64, base: u64, upper: bool, prec: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let u = v
+    while u > 0 {
+        let d = (u % base).to_u8()
+        out.push(if d < 10 { '0' + d } else if upper { 'A' + (d - 10) } else { 'a' + (d - 10) })
+        u = u / base
+    }
+    let least: u64 = if prec < 0 { 1 } else { prec.to_u64() }
+    while out.len() < least { out.push('0') }
+    out.reverse()
+    out
+}
+
+fn Vm.string_format(mut vm: Vm, c: Args, f: u32) -> Did fails { Raise } {
+    let out: Vec<u8> = []
+    let n = vm.heap.bytes(f).len()
+    let i: u64 = 0
+    let next: u64 = 1
+    while i < n {
+        let x = vm.heap.bytes(f)[i]
+        i += 1
+        if x != '%' {
+            out.push(x)
+            continue
+        }
+        if peek(vm.heap.bytes(f), i) == '%' {
+            out.push('%')
+            i += 1
+            continue
+        }
+        next += 1
+        if next > c.n { fail vm.bad_arg(c, next, "no value") }
+        let from = i
+        let sp = Spec {}
         loop {
-            if i >= fmt.len() { break }
-            let f = fmt[i]
-            if f == 45u8 { left = true; i += 1u64 }
-            else if f == 43u8 { plus = true; i += 1u64 }
-            else if f == 32u8 { space = true; i += 1u64 }
-            else if f == 48u8 { zero = true; i += 1u64 }
-            else if f == 35u8 { alt = true; i += 1u64 }
-            else { break }
+            match peek(vm.heap.bytes(f), i) {
+                '-' => sp.left = true,
+                '+' => sp.plus = true,
+                ' ' => sp.space = true,
+                '#' => sp.alt = true,
+                '0' => sp.zero = true,
+                _ => break,
+            }
+            i += 1
         }
-        let width: u64 = 0u64
-        while i < fmt.len() && fmt[i] >= 48u8 && fmt[i] <= 57u8 {
-            width = width * 10u64 + (fmt[i] - 48u8).to_u64()
-            if width > 1000000u64 { width = 1000000u64 }
-            i += 1u64
-        }
-        let has_prec = false
-        let prec: u64 = 0u64
-        if i < fmt.len() && fmt[i] == 46u8 {
-            has_prec = true
-            i += 1u64
-            while i < fmt.len() && fmt[i] >= 48u8 && fmt[i] <= 57u8 {
-                prec = prec * 10u64 + (fmt[i] - 48u8).to_u64()
-                if prec > 1000000u64 { prec = 1000000u64 }
-                i += 1u64
+        if i - from > 5 { fail vm.heap.fail("invalid format (repeated flags)") }
+        for _ in 0..2u64 {
+            let d = peek(vm.heap.bytes(f), i)
+            if is_num(d) {
+                sp.width = sp.width * 10 + (d - '0').to_u64()
+                i += 1
             }
         }
-        if i >= fmt.len() { fail LuaError.Fail { msg: "invalid option '%' to 'format'" } }
-        let spec = fmt[i]
-        i += 1u64
-        if spec == 37u8 { out.push_byte(37u8); continue }
-        if argi >= args.len() {
-            let detail = "no value"
-            fail LuaError.Fail { msg: "bad argument #$argi to 'format' ($detail)" }
-        }
-        let arg = args[argi]
-        argi += 1u64
-        if spec == 99u8 { // c
-            let n = check_int(vm, argi, "format", arg)?
-            let core: Vec<u8> = []
-            core.push_byte(n.to_u8())
-            let padded = pad_apply(move core, width, left, false)
-            out.push_bytes(padded.view_of())
-            continue
-        }
-        if spec == 100u8 || spec == 105u8 { // d i
-            let n = check_int(vm, argi, "format", arg)?
-            let core: Vec<u8> = []
-            if n >= 0i64 {
-                if plus { core.push_byte(43u8) } else if space { core.push_byte(32u8) }
-            }
-            push_i64_dec(mut core, n)
-            let padded = pad_apply(move core, width, left, zero && !has_prec)
-            out.push_bytes(padded.view_of())
-            continue
-        }
-        if spec == 117u8 || spec == 111u8 || spec == 120u8 || spec == 88u8 { // u o x X
-            let n = check_int(vm, argi, "format", arg)?
-            let u = n.to_u64()
-            let base: u64 = if spec == 111u8 { 8u64 } else if spec == 117u8 { 10u64 } else { 16u64 }
-            let upper = spec == 88u8
-            let core: Vec<u8> = []
-            push_u64_radix(mut core, u, base, upper, alt && (spec == 120u8 || spec == 88u8 || spec == 111u8), if zero && !has_prec { width } else { 0u64 })
-            let padded = pad_apply(move core, width, left, zero && !has_prec)
-            out.push_bytes(padded.view_of())
-            continue
-        }
-        if spec == 101u8 || spec == 69u8 || spec == 102u8 || spec == 103u8 || spec == 71u8 { // e E f g G
-            let x = check_number(vm, argi, "format", arg)?
-            let p: u64 = if has_prec { prec } else { 6u64 }
-            let core: Vec<u8> = []
-            if spec == 102u8 {
-                let phys = if x < 0.0 || std.f64.copysign(1.0, x) < 0.0 { -x } else { x }
-                let neg = x < 0.0 || std.f64.copysign(1.0, x) < 0.0
-                if neg { core.push_byte(45u8) } else if plus { core.push_byte(43u8) } else if space { core.push_byte(32u8) }
-                if std.f64.is_nan(x) {
-                    let _ = phys
-                    core.push_byte(110u8); core.push_byte(97u8); core.push_byte(110u8)
-                } else if std.f64.is_infinite(x) {
-                    let _ = phys
-                    core.push_byte(105u8); core.push_byte(110u8); core.push_byte(102u8)
-                } else {
-                    let s = std.text.fmt_f64_fixed_ties_even(phys, p)
-                    let bs: [u8] = s
-                    core.push_bytes(bs)
+        if peek(vm.heap.bytes(f), i) == '.' {
+            i += 1
+            sp.prec = 0
+            for _ in 0..2u64 {
+                let d = peek(vm.heap.bytes(f), i)
+                if is_num(d) {
+                    sp.prec = sp.prec * 10 + (d - '0').to_i64()
+                    i += 1
                 }
-            } else if spec == 101u8 || spec == 69u8 {
-                let neg = x < 0.0 || std.f64.copysign(1.0, x) < 0.0
-                if neg { core.push_byte(45u8) } else if plus { core.push_byte(43u8) } else if space { core.push_byte(32u8) }
-                if std.f64.is_nan(x) {
-                    core.push_byte(110u8); core.push_byte(97u8); core.push_byte(110u8)
-                } else if std.f64.is_infinite(x) {
-                    core.push_byte(105u8); core.push_byte(110u8); core.push_byte(102u8)
-                } else {
-                    let ax = if neg { -x } else { x }
-                    let s = std.text.fmt_f64_sci(ax, p)
-                    let bs: [u8] = s
-                    let k: u64 = 0u64
-                    while k < bs.len() {
-                        let ch = bs[k]
-                        if spec == 69u8 && ch == 101u8 { core.push_byte(69u8) } else { core.push_byte(ch) }
-                        k += 1u64
+            }
+        }
+        if is_num(peek(vm.heap.bytes(f), i)) { fail vm.heap.fail("invalid format (width or precision too long)") }
+        let kind = peek(vm.heap.bytes(f), i)
+        i += 1
+        vm.heap.reserve(out.len() + 512)?
+        match kind {
+            'c' => {
+                let b: [u8; 1] = [vm.int_arg(c, next)?.to_u8()]
+                put_padded(mut out, sp, "", b, false)
+            },
+            'd' | 'i' => {
+                let v = vm.int_arg(c, next)?
+                let digits = int_digits(if v < 0 { v.to_u64().wrapping_neg() } else { v.to_u64() }, 10, false, sp.prec)
+                put_padded(mut out, sp, sign_of(v < 0, sp), digits, sp.zero && sp.prec < 0)
+            },
+            'o' | 'u' | 'x' | 'X' => {
+                let v = vm.int_arg(c, next)?.to_u64()
+                let base: u64 = if kind == 'o' { 8 } else if kind == 'u' { 10 } else { 16 }
+                let digits = int_digits(v, base, kind == 'X', sp.prec)
+                let prefix = ""
+                if sp.alt && v != 0 && base == 16 { prefix = if kind == 'X' { "0X" } else { "0x" } }
+                if sp.alt && base == 8 && peek(digits, 0) != '0' { digits.insert(0, '0') ?? () }
+                put_padded(mut out, sp, prefix, digits, sp.zero && sp.prec < 0)
+            },
+            'e' | 'E' | 'f' | 'g' | 'G' => {
+                let v = vm.num_arg(c, next)?
+                let prec: u64 = if sp.prec < 0 { 6 } else { sp.prec.to_u64() }
+                let body: Vec<u8> = []
+                let a = v.abs()
+                match kind {
+                    'f' => push_f(mut body, a, prec, false),
+                    'g' | 'G' => push_g(mut body, a, prec, kind == 'G', sp.alt),
+                    _ => push_e(mut body, a, prec, kind == 'E'),
+                }
+                let neg = std.f64.copysign(1.0, v) < 0.0
+                put_padded(mut out, sp, sign_of(neg, sp), body, sp.zero && v - v == 0.0)
+            },
+            'q' => {
+                let s = vm.str_arg(c, next)?
+                vm.heap.reserve(out.len() + vm.heap.bytes(s).len() * 4)?
+                out.push('"')
+                for b in vm.heap.bytes(s) {
+                    match b {
+                        '"' | '\\' | '\n' => {
+                            out.push('\\')
+                            out.push(b)
+                        },
+                        '\r' => out.push_bytes("\\r"),
+                        0 => out.push_bytes("\\000"),
+                        _ => out.push(b),
                     }
                 }
-            } else {
-                let gb = fmt_general(x, p, spec == 71u8)
-                core.push_bytes(gb.view_of())
-            }
-            let padded = pad_apply(move core, width, left, zero && !has_prec)
-            out.push_bytes(padded.view_of())
-            continue
-        }
-        if spec == 113u8 { // q
-            let sv = check_string_value(mut vm, argi, "format", arg)?
-            let sid = match sv { .Str(x) => x, _ => 0u32 }
-            let bs = vm.heap.strs[sid.to_u64()].bytes.clone()
-            let q = quote_lua_string(bs.view_of())
-            out.push_bytes(q.view_of())
-            continue
-        }
-        if spec == 115u8 { // s
-            let sv = check_string_value(mut vm, argi, "format", arg)?
-            let sid = match sv { .Str(x) => x, _ => 0u32 }
-            let bs = vm.heap.strs[sid.to_u64()].bytes.clone()
-            let maxn: u64 = if has_prec && prec < bs.len() { prec } else { bs.len() }
-            let core: Vec<u8> = bs[0..maxn].to_vec()
-            let padded = pad_apply(move core, width, left, false)
-            out.push_bytes(padded.view_of())
-            continue
-        }
-        let sc = fmt[i - 1u64]
-        let cs: [u8; 1] = [sc]
-        let csv: [u8] = cs
-        let near = display_bytes(csv, 1u64)
-        fail LuaError.Fail { msg: "invalid option '%$near' to 'format'" }
-    }
-    let res: Vec<Value> = []
-    res.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, out)?))
-    res
-}
-
-fn opt_int<H>(vm: Lua<H>, args: [Value], i: u64, default: i64, fname: str) -> i64 fails { LuaError } {
-    if args.len() > i && !(args[i] is .Nil) {
-        check_int(vm, i + 1u64, fname, args[i])?
-    } else {
-        default
-    }
-}
-
-fn capture_value<H>(mut vm: Lua<H>, sid: u32, pm: PatMatch, idx: u64) -> Value fails { LuaError } {
-    let cp = pm.caps[idx]
-    if cp.len == -2i64 {
-        return Value.Num((cp.start + 1u64).to_f64())
-    }
-    let len = cp.len.to_u64()
-    let bytes: Vec<u8> = if len == 0u64 {
-        []
-    } else {
-        let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
-        let st = cp.start
-        bs[st..st + len].to_vec()
-    }
-    Value.Str(Heap.alloc_str_vec(mut vm.heap, bytes)?)
-}
-
-fn whole_match_value<H>(mut vm: Lua<H>, sid: u32, pm: PatMatch) -> Value fails { LuaError } {
-    let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
-    let bytes = bs[pm.start..pm.end].to_vec()
-    Value.Str(Heap.alloc_str_vec(mut vm.heap, bytes)?)
-}
-
-fn match_result_values<H>(mut vm: Lua<H>, sid: u32, pm: PatMatch, whole_if_none: bool) -> Vec<Value> fails { LuaError } {
-    let out: Vec<Value> = []
-    if pm.caps.len() == 0u64 {
-        if whole_if_none {
-            out.push(whole_match_value(mut vm, sid, pm)?)
-        }
-        return out
-    }
-    let i: u64 = 0u64
-    while i < pm.caps.len() {
-        let v = capture_value(mut vm, sid, pm, i)?
-        out.push(v)
-        i += 1u64
-    }
-    out
-}
-
-fn initial_offset<H>(vm: Lua<H>, args: [Value], i: u64, slen: u64, fname: str) -> u64 fails { LuaError } {
-    let init = opt_int(vm, args, i, 1i64, fname)?
-    if init < 0i64 { init = slen.to_i64() + init + 1i64 }
-    if init < 1i64 { init = 1i64 }
-    if init > slen.to_i64() + 1i64 { init = slen.to_i64() + 2i64 }
-    (init - 1i64).to_u64()
-}
-
-fn plain_find(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
-    if needle.len() == 0u64 { return .Some(from) }
-    if from > hay.len() { return .None }
-    if needle.len() > hay.len() - from { return .None }
-    let last = hay.len() - needle.len()
-    let i = from
-    while i <= last {
-        let j: u64 = 0u64
-        while j < needle.len() && hay[i + j] == needle[j] { j += 1u64 }
-        if j == needle.len() { return .Some(i) }
-        i += 1u64
-    }
-    .None
-}
-
-fn str_find<H>(mut vm: Lua<H>, args: [Value], find_mode: bool, line: u32) -> Vec<Value> fails { LuaError } {
-    let _ = line
-    let fname = if find_mode { "find" } else { "match" }
-    let sid = get_str_id(mut vm, args, 0u64, fname)?
-    let pid = get_str_id(mut vm, args, 1u64, fname)?
-    let blen = vm.heap.strs[sid.to_u64()].bytes.len()
-    let init0 = initial_offset(vm, args, 2u64, blen, fname)?
-    let out: Vec<Value> = []
-    if init0 > blen {
-        out.push(Value.Nil)
-        return out
-    }
-    let plain = find_mode && args.len() > 3u64 && value_truthy(args[3])
-    let sbytes = vm.heap.strs[sid.to_u64()].bytes.clone()
-    let pbytes = vm.heap.strs[pid.to_u64()].bytes.clone()
-    if plain {
-        match plain_find(sbytes.view_of(), pbytes.view_of(), init0) {
-            .None => out.push(Value.Nil),
-            .Some(at) => {
-                out.push(Value.Num((at + 1u64).to_f64()))
-                out.push(Value.Num((at + pbytes.len()).to_f64()))
+                out.push('"')
             },
-        }
-        return out
-    }
-    let matcher = PatternMatcher.new(sbytes.view_of(), pbytes.view_of())
-    match pat_search(mut matcher, init0)? {
-        .None => out.push(Value.Nil),
-        .Some(pm) => {
-            if find_mode {
-                out.push(Value.Num((pm.start + 1u64).to_f64()))
-                out.push(Value.Num(pm.end.to_f64()))
-                let i: u64 = 0u64
-                while i < pm.caps.len() {
-                    let v = capture_value(mut vm, sid, pm, i)?
-                    out.push(v)
-                    i += 1u64
-                }
-            } else {
-                let vals = match_result_values(mut vm, sid, pm, true)?
-                let k: u64 = 0u64
-                while k < vals.len() { out.push(vals[k]); k += 1u64 }
-            }
-        },
-    }
-    out
-}
-
-fn str_gmatch<H>(mut vm: Lua<H>, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    let _ = line
-    let sid = get_str_id(mut vm, args, 0u64, "gmatch")?
-    let pid = get_str_id(mut vm, args, 1u64, "gmatch")?
-    let sbytes = vm.heap.strs[sid.to_u64()].bytes.clone()
-    let pbytes = vm.heap.strs[pid.to_u64()].bytes.clone()
-    let slen = sbytes.len()
-    let matcher = PatternMatcher.new(sbytes.view_of(), pbytes.view_of())
-    let recs = Heap.alloc_table(mut vm.heap)?
-    let count: u64 = 0u64
-    let pos: u64 = 0u64
-    loop {
-        match pat_search(mut matcher, pos)? {
-            .None => break,
-            .Some(pm) => {
-                let rec = Heap.alloc_table(mut vm.heap)?
-                let vals = match_result_values(mut vm, sid, pm, true)?
-                let j: u64 = 0u64
-                while j < vals.len() {
-                    table_set_raw(mut vm.heap, rec, Value.Num((j + 1u64).to_f64()), vals[j])?
-                    j += 1u64
-                }
-                count += 1u64
-                table_set_raw(mut vm.heap, recs, Value.Num(count.to_f64()), Value.Table(rec))?
-                if pm.end == pm.start { pos = pm.end + 1u64 } else { pos = pm.end }
-                if pos > slen { break }
+            's' => {
+                let s = vm.str_arg(c, next)?
+                let len = vm.heap.bytes(s).len()
+                vm.heap.reserve(out.len() + len + 100)?
+                let m = if sp.prec < 0 { len } else { std.num.min(len, sp.prec.to_u64()) }
+                put_padded(mut out, sp, "", vm.heap.bytes(s)[0..m], false)
+            },
+            _ => {
+                let what = std.text.from_utf8_lossy([kind].to_vec())
+                if kind == 0 { what = "" }
+                fail vm.heap.fail("invalid option '%$what' to 'format'")
             },
         }
     }
-    let state = Heap.alloc_table(mut vm.heap)?
-    table_set_raw(mut vm.heap, state, Value.Num(1.0), Value.Num(1.0))?
-    table_set_raw(mut vm.heap, state, Value.Num(2.0), Value.Table(recs))?
-    let fid = Heap.alloc_bound_native(mut vm.heap, NID_STR_GMATCH_ITER, Value.Table(state))?
-    let out: Vec<Value> = []
-    out.push(Value.Func(fid))
-    out
-}
-
-fn gmatch_iter<H>(mut vm: Lua<H>, fid: u32) -> Vec<Value> fails { LuaError } {
-    let bound = vm.heap.funcs[fid.to_u64()].bound
-    let state = match bound {
-        .Table(t) => t,
-        _ => fail LuaError.Fail { msg: "invalid gmatch iterator" },
-    }
-    let posv = table_get(vm.heap, state, Value.Num(1.0))
-    let pos: u64 = match posv { .Num(x) => x.to_u64(), _ => 1u64 }
-    let recs = match table_get(vm.heap, state, Value.Num(2.0)) {
-        .Table(t) => t,
-        _ => fail LuaError.Fail { msg: "invalid gmatch iterator" },
-    }
-    let recv = table_get(vm.heap, recs, Value.Num(pos.to_f64()))
-    let rec = match recv {
-        .Table(t) => t,
-        _ => return [],
-    }
-    table_set_raw(mut vm.heap, state, Value.Num(1.0), Value.Num((pos + 1u64).to_f64()))?
-    pos = 0u64
-    let out: Vec<Value> = []
-    let n = table_length(vm.heap, rec)
-    let i: u64 = 1u64
-    while i <= n {
-        out.push(table_get(vm.heap, rec, Value.Num(i.to_f64())))
-        i += 1u64
-    }
-    out
-}
-
-fn capture_bytes_value<H>(mut vm: Lua<H>, sid: u32, pm: PatMatch, ci: u64, mut out: Vec<u8>) {
-    let cp = pm.caps[ci]
-    if cp.len == -2i64 {
-        let nb = fmt_number((cp.start + 1u64).to_f64())
-        out.push_bytes(nb.view_of())
-        return
-    }
-    let len = cp.len.to_u64()
-    let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
-    let st = cp.start
-    out.push_bytes(bs[st..st + len])
-}
-
-fn original_bytes<H>(vm: Lua<H>, sid: u32, pm: PatMatch, mut out: Vec<u8>) {
-    let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
-    out.push_bytes(bs[pm.start..pm.end])
-}
-
-fn apply_replacement_string<H>(mut vm: Lua<H>, sid: u32, pm: PatMatch, repl_sid: u32, mut out: Vec<u8>) fails { LuaError } {
-    let repl = vm.heap.strs[repl_sid.to_u64()].bytes.clone()
-    let i: u64 = 0u64
-    while i < repl.len() {
-        let c = repl[i]
-        if c != 37u8 {
-            out.push_byte(c)
-            i += 1u64
-            continue
-        }
-        i += 1u64
-        if i >= repl.len() { fail LuaError.Fail { msg: "invalid use of '%' in replacement string" } }
-        let d = repl[i]
-        i += 1u64
-        if d == 37u8 { out.push_byte(37u8); continue }
-        if d >= 48u8 && d <= 57u8 {
-            let idx = (d - 48u8).to_u64()
-            if idx == 0u64 {
-                original_bytes(vm, sid, pm, mut out)
-            } else {
-                if idx > pm.caps.len() { fail LuaError.Fail { msg: "invalid capture index" } }
-                capture_bytes_value(mut vm, sid, pm, idx - 1u64, mut out)
-            }
-            continue
-        }
-        fail LuaError.Fail { msg: "invalid use of '%' in replacement string" }
-    }
-}
-
-fn append_repl_value<H>(mut vm: Lua<H>, sid: u32, pm: PatMatch, rv: Value, mut out: Vec<u8>) fails { LuaError } {
-    match rv {
-        .Nil => original_bytes(vm, sid, pm, mut out),
-        .Bool(b) => { if b { fail LuaError.Fail { msg: "invalid replacement value (a boolean)" } } else { original_bytes(vm, sid, pm, mut out) } },
-        .Str(id) => { let bs = vm.heap.strs[id.to_u64()].bytes.view_of(); out.push_bytes(bs) },
-        .Num(x) => { let nb = fmt_number(x); out.push_bytes(nb.view_of()) },
-        other => {
-            let tn = value_type_name(other)
-            fail LuaError.Fail { msg: "invalid replacement value (a $tn)" }
-        },
-    }
-}
-
-fn str_gsub<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    let sid = get_str_id(mut vm, args, 0u64, "gsub")?
-    let pid = get_str_id(mut vm, args, 1u64, "gsub")?
-    let repl = arg_at(args, 2u64)
-    match repl {
-        .Str(_) => {},
-        .Table(_) => {},
-        .Func(_) => {},
-        _ => fail LuaError.Fail { msg: "bad argument #3 to 'gsub' (string/function/table expected)" },
-    }
-    let maxn: u64 = if args.len() > 3u64 && !(args[3] is .Nil) {
-        let m = check_int(vm, 4u64, "gsub", args[3])?
-        if m < 0i64 { 0u64 } else { m.to_u64() }
-    } else {
-        0xffff_ffff_ffff_ffffu64
-    }
-    let sbytes = vm.heap.strs[sid.to_u64()].bytes.clone()
-    let pbytes = vm.heap.strs[pid.to_u64()].bytes.clone()
-    let slen = sbytes.len()
-    let matcher = PatternMatcher.new(sbytes.view_of(), pbytes.view_of())
-    let out: Vec<u8> = Vec.with_capacity(slen + 16u64)
-    let last: u64 = 0u64
-    let pos: u64 = 0u64
-    let count: u64 = 0u64
-    while count < maxn {
-        if vm.heap.memory_limit != 0u64 && out.len() > vm.heap.memory_limit { fail LuaError.Memory }
-        match pat_search(mut matcher, pos)? {
-            .None => break,
-            .Some(pm) => {
-                out.push_bytes(sbytes.view_of()[last..pm.start])
-                match repl {
-                    .Str(rid) => apply_replacement_string(mut vm, sid, pm, rid, mut out)?,
-                    .Table(t) => {
-                        let key = if pm.caps.len() > 0u64 {
-                            capture_value(mut vm, sid, pm, 0u64)?
-                        } else {
-                            whole_match_value(mut vm, sid, pm)?
-                        }
-                        let rv = get_index(mut vm, tid, Value.Table(t), key, line)?
-                        append_repl_value(mut vm, sid, pm, rv, mut out)?
-                    },
-                    .Func(ffid) => {
-                        let cargs: Vec<Value> = match_result_values(mut vm, sid, pm, true)?
-                        let r = call_sync(mut vm, tid, Value.Func(ffid), cargs.view_of(), 1u64, line)?
-                        let rv = if r.len() > 0u64 { r[0] } else { Value.Nil }
-                        append_repl_value(mut vm, sid, pm, rv, mut out)?
-                    },
-                    _ => {},
-                }
-                count += 1u64
-                last = pm.end
-                if pm.end == pm.start { pos = pm.end + 1u64 } else { pos = pm.end }
-                if pos > slen { break }
-            },
-        }
-    }
-    if last <= slen { out.push_bytes(sbytes.view_of()[last..slen]) }
-    let res: Vec<Value> = []
-    res.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, out)?))
-    res.push(Value.Num(count.to_f64()))
-    res
-}
-
-pub fn string_call<H>(mut vm: Lua<H>, tid: u32, nid: u32, fid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    if nid == NID_STR_GMATCH_ITER { return gmatch_iter(mut vm, fid)? }
-    let out: Vec<Value> = []
-    if nid == NID_STR_LEN {
-        let sid = get_str_id(mut vm, args, 0u64, "len")?
-        out.push(Value.Num(vm.heap.strs[sid.to_u64()].bytes.len().to_f64()))
-        return out
-    }
-    if nid == NID_STR_LOWER || nid == NID_STR_UPPER || nid == NID_STR_REVERSE {
-        let fname = if nid == NID_STR_LOWER { "lower" } else if nid == NID_STR_UPPER { "upper" } else { "reverse" }
-        let sid = get_str_id(mut vm, args, 0u64, fname)?
-        let bs = vm.heap.strs[sid.to_u64()].bytes.clone()
-        let res: Vec<u8> = Vec.with_capacity(bs.len())
-        if nid == NID_STR_UPPER {
-            let u = to_upper_vec(bs.view_of())
-            out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, u)?))
-            return out
-        }
-        if nid == NID_STR_LOWER {
-            let i: u64 = 0u64
-            while i < bs.len() {
-                let c = bs[i]
-                if c >= 65u8 && c <= 90u8 { res.push_byte(c + 32u8) } else { res.push_byte(c) }
-                i += 1u64
-            }
-            out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, res)?))
-            return out
-        }
-        let i = bs.len()
-        while i > 0u64 {
-            i -= 1u64
-            res.push_byte(bs[i])
-        }
-        out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, res)?))
-        return out
-    }
-    if nid == NID_STR_SUB {
-        let sid = get_str_id(mut vm, args, 0u64, "sub")?
-        let blen = vm.heap.strs[sid.to_u64()].bytes.len()
-        let i = posrelat(check_int(vm, 2u64, "sub", arg_at(args, 1u64))?, blen)
-        let j = posrelat(opt_int(vm, args, 2u64, -1i64, "sub")?, blen)
-        if i < 1i64 { i = 1i64 }
-        if j > blen.to_i64() { j = blen.to_i64() }
-        let resbytes: Vec<u8> = if i <= j {
-            let bs = vm.heap.strs[sid.to_u64()].bytes.view_of()
-            bs[i.to_u64() - 1u64..j.to_u64()].to_vec()
-        } else {
-            []
-        }
-        out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, resbytes)?))
-        return out
-    }
-    if nid == NID_STR_BYTE {
-        return str_byte(mut vm, args)?
-    }
-    if nid == NID_STR_CHAR {
-        let res: Vec<u8> = Vec.with_capacity(args.len())
-        let i: u64 = 0u64
-        while i < args.len() {
-            let n = check_int(vm, i + 1u64, "char", args[i])?
-            if n < 0i64 || n > 255i64 { fail bad_arg(i + 1u64, "char", "invalid value") }
-            res.push_byte(n.to_u8())
-            i += 1u64
-        }
-        out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, res)?))
-        return out
-    }
-    if nid == NID_STR_REP { return str_rep(mut vm, args)? }
-    if nid == NID_STR_FORMAT { return str_format(mut vm, tid, args, line)? }
-    if nid == NID_STR_FIND { return str_find(mut vm, args, true, line)? }
-    if nid == NID_STR_MATCH { return str_find(mut vm, args, false, line)? }
-    if nid == NID_STR_GFIND || nid == NID_STR_GMATCH { return str_gmatch(mut vm, args, line)? }
-    if nid == NID_STR_GSUB { return str_gsub(mut vm, tid, args, line)? }
-    if nid == NID_STR_DUMP {
-        if args.len() == 0u64 { fail bad_arg(1u64, "dump", "function expected, got no value") }
-        match args[0] {
-            .Func(ffid) => {
-                if vm.heap.funcs[ffid.to_u64()].lua {
-                    let pid = vm.heap.funcs[ffid.to_u64()].proto
-                    let buf: Vec<u8> = Vec.with_capacity(32u64)
-                    buf.push_bytes(b"\x1bLuaQ")
-                    buf.push_u32_le(pid)
-                    buf.push_u32_le(0x51u32)
-                    buf.push_bytes(b"pulse-lua-dump")
-                    out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, buf)?))
-                    return out
-                }
-                fail LuaError.Fail { msg: "unable to dump given function" }
-            },
-            _ => fail bad_type(1u64, "dump", "function", args[0]),
-        }
-    }
-    out
+    vm.ret(c, vm.heap.str_move(move out)?)
 }

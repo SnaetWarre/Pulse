@@ -1,557 +1,517 @@
-/// cjson library with Redis cjson settings functions.
+/// The library `cjson`. Nesting is kept in lists, so deep data can't use up the stack.
 namespace pulse.lua
 
-fn cjson_esc_string(bytes: [u8], mut out: Vec<u8>) {
-    out.push_byte(34u8)
-    let i: u64 = 0u64
-    while i < bytes.len() {
-        let c = bytes[i]
-        if c == 34u8 { out.push_byte(92u8); out.push_byte(34u8) }
-        else if c == 92u8 { out.push_byte(92u8); out.push_byte(92u8) }
-        else if c == 8u8 { out.push_byte(92u8); out.push_byte(98u8) }
-        else if c == 9u8 { out.push_byte(92u8); out.push_byte(116u8) }
-        else if c == 10u8 { out.push_byte(92u8); out.push_byte(110u8) }
-        else if c == 12u8 { out.push_byte(92u8); out.push_byte(102u8) }
-        else if c == 13u8 { out.push_byte(92u8); out.push_byte(114u8) }
-        else if c < 32u8 || c == 127u8 {
-            out.push_byte(92u8); out.push_byte(117u8); out.push_byte(48u8); out.push_byte(48u8)
-            let hi = c >> 4u8
-            let lo = c & 15u8
-            out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
-            out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
-        } else {
-            out.push_byte(c)
-        }
-        i += 1u64
-    }
-    out.push_byte(34u8)
+@derive(Copy, Eq)
+pub enum Invalid { No, Yes, Null }
+
+/// The settings. They stay until a script changes them.
+pub struct Json {
+    sparse: bool = false
+    ratio: i64 = 2
+    safe: i64 = 10
+    encode_depth: i64 = 1000
+    decode_depth: i64 = 1000
+    precision: i64 = 14
+    keep: bool = true
+    encode_invalid: Invalid = .No
+    decode_invalid: Invalid = .Yes
+    array_meta: bool = false
+    /// The metatable of arrays that `decode` made while `array_meta` was on.
+    meta: u32 = NONE
 }
 
-fn cjson_encode_value<H>(mut vm: Lua<H>, v: Value, mut out: Vec<u8>, depth: u32) fails { LuaError } {
-    if vm.heap.memory_limit != 0u64 && out.len() > vm.heap.memory_limit { fail LuaError.Memory }
-    match v {
-        .Nil => out.push_bytes(b"null"),
-        .Bool(b) => { if b { out.push_bytes(b"true") } else { out.push_bytes(b"false") } },
-        .Num(x) => {
-            if std.f64.is_nan(x) {
-                if !vm.cjson_encode_invalid {
-                    fail LuaError.Fail { msg: "Cannot serialise number: must not be NaN or Inf" }
-                }
-                out.push_bytes(b"nan")
-            } else if std.f64.is_infinite(x) {
-                if !vm.cjson_encode_invalid {
-                    fail LuaError.Fail { msg: "Cannot serialise number: must not be NaN or Inf" }
-                }
-                if x < 0.0 { out.push_bytes(b"-inf") } else { out.push_bytes(b"inf") }
-            } else {
-                let p = if vm.cjson_number_precision == 0u64 { 14u64 } else { vm.cjson_number_precision }
-                let nb = fmt_general(x, p, false)
-                out.push_bytes(nb.view_of())
-            }
+fn Vm.fill_json(mut vm: Vm, t: u32) fails { Raise } {
+    vm.heap.set_str(t, "null", .Null)?
+    vm.heap.set_str(t, "_NAME", vm.heap.str("cjson")?)?
+    vm.heap.set_str(t, "_VERSION", vm.heap.str("2.1.0")?)?
+    if vm.json.meta == NONE {
+        vm.json.meta = vm.heap.table(0, 0)?
+        let _ = vm.pin(.Table(vm.json.meta))
+    }
+}
+
+fn Vm.json_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    match id {
+        0 => {
+            if c.n != 1 { fail vm.bad_arg(c, 1, "expected 1 argument") }
+            let out: Vec<u8> = []
+            vm.encode(mut out, vm.arg(c, 1))?
+            vm.heap.work(out.len() / 8)
+            vm.ret(c, vm.heap.str_move(move out)?)
         },
-        .Str(id) => {
-            let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
-            cjson_esc_string(bs, mut out)
+        1 => {
+            if c.n != 1 { fail vm.bad_arg(c, 1, "expected 1 argument") }
+            let s = vm.str_arg(c, 1)?
+            vm.heap.work(vm.heap.bytes(s).len() / 8)
+            vm.ret(c, vm.decode(s)?)
         },
-        .Userdata(_) => out.push_bytes(b"null"),
-        .Func(_) => { fail LuaError.Fail { msg: "Cannot serialise function: type not supported" } },
-        .Thread(_) => { fail LuaError.Fail { msg: "Cannot serialise thread: type not supported" } },
-        .Table(t) => {
-            let d = depth + 1u32
-            let maxd = if vm.cjson_encode_max_depth > 1000u64 { 1000u64 } else { vm.cjson_encode_max_depth }
-            if d.to_u64() > maxd {
-                fail LuaError.Fail { msg: "Cannot serialise, excessive nesting ($d)" }
-            }
-            let count: u64 = 0u64
-            let maxk: u64 = 0u64
-            let all_int = true
-            let invalid_key = false
-            let key = Value.Nil
-            loop {
-                match table_next(vm.heap, t, key)? {
-                    .None => break,
-                    .Some((k, _val)) => {
-                        count += 1u64
-                        match k {
-                            .Num(x) => {
-                                let ti = std.f64.trunc(x)
-                                if ti != x || ti < 1.0 || ti > 4294967296.0 {
-                                    all_int = false
-                                } else {
-                                    let ku = ti.to_u64()
-                                    if ku > maxk { maxk = ku }
-                                }
-                            },
-                            .Str(_) => { all_int = false },
-                            _ => { all_int = false; invalid_key = true },
-                        }
-                        key = k
-                    },
+        // new
+        2 => {
+            let t = vm.heap.table(0, 0)?
+            vm.add_library(t, CJSON_NAMES, CJSON)?
+            vm.fill_json(t)?
+            vm.ret(c, .Table(t))
+        },
+        // encode_sparse_array
+        3 => {
+            vm.json.sparse = vm.json_switch(c, if vm.json.sparse { .Yes } else { .No }, false)? == .Yes
+            vm.json.ratio = vm.json_int(c, 2, vm.json.ratio, 0, 2_147_483_647)?
+            vm.json.safe = vm.json_int(c, 3, vm.json.safe, 0, 2_147_483_647)?
+            vm.stack[c.at] = .Bool(vm.json.sparse)
+            vm.stack[c.at + 1] = .Num(vm.json.ratio.to_f64())
+            vm.stack[c.at + 2] = .Num(vm.json.safe.to_f64())
+            .Ret(3)
+        },
+        4 => {
+            vm.json.encode_depth = vm.json_int(c, 1, vm.json.encode_depth, 1, 2_147_483_647)?
+            vm.ret(c, .Num(vm.json.encode_depth.to_f64()))
+        },
+        5 => {
+            vm.json.decode_depth = vm.json_int(c, 1, vm.json.decode_depth, 1, 2_147_483_647)?
+            vm.ret(c, .Num(vm.json.decode_depth.to_f64()))
+        },
+        6 => {
+            vm.json.precision = vm.json_int(c, 1, vm.json.precision, 1, 14)?
+            vm.ret(c, .Num(vm.json.precision.to_f64()))
+        },
+        7 => {
+            vm.json.keep = vm.json_switch(c, if vm.json.keep { .Yes } else { .No }, false)? == .Yes
+            vm.ret(c, .Bool(vm.json.keep))
+        },
+        8 => {
+            vm.json.encode_invalid = vm.json_switch(c, vm.json.encode_invalid, true)?
+            vm.ret(c, if vm.json.encode_invalid == .Null { .Str(vm.heap.intern("null")) } else { .Bool(vm.json.encode_invalid == .Yes) })
+        },
+        9 => {
+            vm.json.decode_invalid = vm.json_switch(c, vm.json.decode_invalid, false)?
+            vm.ret(c, .Bool(vm.json.decode_invalid == .Yes))
+        },
+        _ => {
+            vm.json.array_meta = vm.json_switch(c, if vm.json.array_meta { .Yes } else { .No }, false)? == .Yes
+            vm.ret(c, .Bool(vm.json.array_meta))
+        },
+    }
+}
+
+/// A setting that is on, off or sometimes "null". Without an argument it stays as it is.
+fn Vm.json_switch(mut vm: Vm, c: Args, now: Invalid, null: bool) -> Invalid fails { Raise } {
+    match vm.arg(c, 1) {
+        .Nil => return now,
+        .Bool(b) => return if b { .Yes } else { .No },
+        _ => {},
+    }
+    let s = vm.heap.bytes(vm.str_arg(c, 1)?)
+    if s.eq("on") { return .Yes }
+    if s.eq("off") { return .No }
+    if null && s.eq("null") { return .Null }
+    let what = std.text.from_utf8_lossy(s)
+    fail vm.bad_arg(c, 1, "invalid option '$what'")
+}
+
+fn Vm.json_int(mut vm: Vm, c: Args, i: u64, now: i64, least: i64, most: i64) -> i64 fails { Raise } {
+    if vm.arg(c, i) is .Nil { return now }
+    let n = vm.int_arg(c, i)?
+    if n < least || n > most { fail vm.bad_arg(c, i, "expected integer between $least and $most") }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// encode
+
+fn push_json_text(mut out: Vec<u8>, b: [u8]) {
+    out.push('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        i += 1
+        if x >= 32 && x != '"' && x != '\\' && x != '/' && x != 127 { continue }
+        out.push_bytes(b[from..i - 1])
+        from = i
+        out.push('\\')
+        match x {
+            '"' | '\\' | '/' => out.push(x),
+            8 => out.push('b'),
+            9 => out.push('t'),
+            10 => out.push('n'),
+            12 => out.push('f'),
+            13 => out.push('r'),
+            _ => {
+                out.push_bytes("u00")
+                out.push('0' + (x >> 4))
+                let d = x & 15
+                out.push(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+            },
+        }
+    }
+    out.push_bytes(b[from..b.len()])
+    out.push('"')
+}
+
+/// The length of the array a table stands for, or -1 for an object.
+fn Vm.array_size(mut vm: Vm, t: u32) -> i64 fails { Raise } {
+    let most: f64 = 0.0
+    let items: i64 = 0
+    let at: u64 = 0
+    while vm.heap.entry_from(t, at) is .Some((next, k, _)) {
+        at = next
+        let .Num(x) = k else { return -1 }
+        if !(x > 0.0 && std.f64.floor(x) == x) { return -1 }
+        if x > most { most = x }
+        items += 1
+    }
+    vm.heap.work(at / 8)
+    let size = most.to_i64()
+    if vm.json.ratio > 0 && size > items.saturating_mul(vm.json.ratio) && size > vm.json.safe {
+        if !vm.json.sparse { fail vm.heap.fail("Cannot serialise table: excessively sparse array") }
+        return -1
+    }
+    size
+}
+
+/// A table that is being written.
+@derive(Copy)
+struct Level { table: u32, at: u64, size: i64 }
+
+fn Vm.encode(mut vm: Vm, mut out: Vec<u8>, first: Value) fails { Raise } {
+    let levels: Vec<Level> = []
+    let v = first
+    loop {
+        // Write `v`, or open it if it is a table.
+        match v {
+            .Str(s) => push_json_text(mut out, vm.heap.bytes(s)),
+            .Num(x) => vm.encode_number(mut out, x)?,
+            .Bool(b) => out.push_bytes(if b { "true" } else { "false" }),
+            .Nil | .Null => out.push_bytes("null"),
+            .Table(t) => {
+                let depth = levels.len() + 1
+                if depth.to_i64() > vm.json.encode_depth { fail vm.heap.fail("Cannot serialise, excessive nesting ($depth)") }
+                let array = vm.heap.tables[t.to_u64()].meta == vm.json.meta
+                let size = if array { vm.heap.length(t).to_i64() } else { vm.array_size(t)? }
+                if size > 0 || array {
+                    out.push('[')
+                    levels.push(Level { table: t, at: 0, size })
+                } else {
+                    out.push('{')
+                    levels.push(Level { table: t, at: 0, size: -1 })
                 }
-            }
-            let is_array = all_int && count > 0u64
-            let sparse = if is_array && vm.cjson_encode_sparse {
-                let thresh = vm.cjson_sparse_ratio * count + vm.cjson_sparse_safe
-                maxk >= thresh
-            } else { false }
-            if is_array && !sparse {
-                out.push_byte(91u8) // [
-                let i: u64 = 1u64
-                while i <= maxk {
-                    if i > 1u64 { out.push_byte(44u8) }
-                    let item = table_get(vm.heap, t, Value.Num(i.to_f64()))
-                    cjson_encode_value(mut vm, item, mut out, d)?
-                    i += 1u64
+            },
+            _ => {
+                let kind = type_name(v)
+                fail vm.heap.fail("Cannot serialise $kind: type not supported")
+            },
+        }
+        vm.heap.reserve(out.len() + levels.len() * 24)?
+        // Find the next value, and close what is done.
+        loop {
+            if levels.len() == 0 { return }
+            let l = levels.len() - 1
+            let at = levels[l].at
+            let t = levels[l].table
+            if levels[l].size >= 0 {
+                if at.to_i64() < levels[l].size {
+                    if at > 0 { out.push(',') }
+                    levels[l].at += 1
+                    v = vm.heap.get_int(t, at + 1)
+                    break
                 }
-                out.push_byte(93u8)
+                out.push(']')
             } else {
-                if count == 0u64 { out.push_bytes(b"{}"); return }
-                out.push_byte(123u8) // {
-                let kk = Value.Nil
-                let first = true
-                loop {
-                    match table_next(vm.heap, t, kk)? {
-                        .None => break,
-                        .Some((k, val)) => {
-                            if !first { out.push_byte(44u8) }
-                            first = false
-                            match k {
-                                .Str(id) => {
-                                    let bs = vm.heap.strs[id.to_u64()].bytes.view_of()
-                                    cjson_esc_string(bs, mut out)
-                                },
-                                .Num(x) => {
-                                    let p = if vm.cjson_number_precision == 0u64 { 14u64 } else { vm.cjson_number_precision }
-                                    let kb = fmt_general(x, p, false)
-                                    out.push_byte(34u8)
-                                    out.push_bytes(kb.view_of())
-                                    out.push_byte(34u8)
-                                },
-                                _ => {
-                                    let tn = value_type_name(k)
-                                    fail LuaError.Fail { msg: "Cannot serialise $tn: table key must be a number or string" }
-                                },
-                            }
-                            out.push_byte(58u8) // :
-                            cjson_encode_value(mut vm, val, mut out, d)?
-                            kk = k
+                if vm.heap.entry_from(t, at) is .Some((next, k, x)) {
+                    if out[out.len() - 1] != '{' || at > 0 { out.push(',') }
+                    levels[l].at = next
+                    match k {
+                        .Str(s) => push_json_text(mut out, vm.heap.bytes(s)),
+                        .Num(n) => {
+                            out.push('"')
+                            vm.encode_number(mut out, n)?
+                            out.push('"')
+                        },
+                        _ => {
+                            let kind = type_name(k)
+                            fail vm.heap.fail("Cannot serialise $kind: table key must be a number or string")
                         },
                     }
+                    out.push(':')
+                    v = x
+                    break
                 }
-                out.push_byte(125u8)
+                out.push('}')
             }
-            let _ = invalid_key
-        },
+            levels.truncate(l)
+        }
     }
 }
 
-struct JsonParser {
-    data: Vec<u8>
-    pos: u64
-}
-
-fn jp_skip(mut p: JsonParser) {
-    while p.pos < p.data.len() {
-        let c = p.data[p.pos]
-        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.pos += 1u64 } else { break }
+fn Vm.encode_number(mut vm: Vm, mut out: Vec<u8>, x: f64) fails { Raise } {
+    if x - x != 0.0 {
+        if vm.json.encode_invalid == .No { fail vm.heap.fail("Cannot serialise number: must not be NaN or Inf") }
+        out.push_bytes(if vm.json.encode_invalid == .Null { "null" } else if x != x { "nan" } else if x < 0.0 { "-inf" } else { "inf" })
+        return
     }
+    if vm.json.precision == 14 { push_number(mut out, x) } else { push_g(mut out, x, vm.json.precision.to_u64(), false, false) }
 }
 
-fn jp_err(p: JsonParser, msg: str) -> LuaError {
-    LuaError.Fail { msg: "$msg at character ${p.pos + 1u64}" }
-}
+// ---------------------------------------------------------------------------
+// decode
 
-fn jp_tok_name(p: JsonParser) -> str {
-    if p.pos >= p.data.len() { return "T_END" }
-    let c = p.data[p.pos]
-    if c == 93u8 { return "T_ARR_END" }
-    if c == 125u8 { return "T_OBJ_END" }
-    if c == 44u8 { return "T_COMMA" }
-    if c == 58u8 { return "T_COLON" }
-    if c == 34u8 { return "T_STRING" }
-    if c == 91u8 { return "T_ARR" }
-    if c == 123u8 { return "T_OBJ" }
-    if (c >= 48u8 && c <= 57u8) || c == 45u8 { return "T_NUMBER" }
-    if c == 116u8 { return "T_TRUE" }
-    if c == 102u8 { return "T_FALSE" }
-    if c == 110u8 { return "T_NULL" }
-    "T_INVALID"
-}
+@derive(Copy, Eq)
+enum J { ObjBegin, ObjEnd, ArrBegin, ArrEnd, Text, Number, Bool, Null, Colon, Comma, End, Bad }
 
-fn hex_nib(c: u8) -> i32 {
-    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
-    if c >= 97u8 && c <= 102u8 { return (c - 97u8).to_i32() + 10i32 }
-    if c >= 65u8 && c <= 70u8 { return (c - 65u8).to_i32() + 10i32 }
-    -1i32
-}
+/// A token: its value, or in `text` what is wrong. `at` is where it begins.
+struct JsonToken { kind: J, at: u64, value: Value, text: str }
 
-fn push_utf8(mut out: Vec<u8>, cp: u32) {
-    if cp <= 0x7fu32 {
-        out.push_byte(cp.to_u8())
-    } else if cp <= 0x7ffu32 {
-        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
-    } else if cp <= 0xffffu32 {
-        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
-    } else {
-        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+struct JsonReader { at: u64 }
+
+fn json_name(t: JsonToken) -> str {
+    match t.kind {
+        .ObjBegin => "T_OBJ_BEGIN",
+        .ObjEnd => "T_OBJ_END",
+        .ArrBegin => "T_ARR_BEGIN",
+        .ArrEnd => "T_ARR_END",
+        .Text => "T_STRING",
+        .Number => "T_NUMBER",
+        .Bool => "T_BOOLEAN",
+        .Null => "T_NULL",
+        .Colon => "T_COLON",
+        .Comma => "T_COMMA",
+        .End => "T_END",
+        .Bad => t.text.clone(),
     }
 }
 
-fn jp_parse_string<H>(mut vm: Lua<H>, mut p: JsonParser) -> Vec<u8> fails { LuaError } {
-    p.pos += 1u64
-    let out: Vec<u8> = []
-    while p.pos < p.data.len() {
-        let c = p.data[p.pos]
-        if c == 34u8 {
-            p.pos += 1u64
-            return out
-        }
-        if c == 92u8 {
-            p.pos += 1u64
-            if p.pos >= p.data.len() {
-                fail LuaError.Fail { msg: "Expected value but found unexpected end of string at character ${p.data.len() + 1u64}" }
-            }
-            let e = p.data[p.pos]
-            p.pos += 1u64
-            if e == 34u8 { out.push_byte(34u8) }
-            else if e == 92u8 { out.push_byte(92u8) }
-            else if e == 47u8 { out.push_byte(47u8) }
-            else if e == 98u8 { out.push_byte(8u8) }
-            else if e == 102u8 { out.push_byte(12u8) }
-            else if e == 110u8 { out.push_byte(10u8) }
-            else if e == 114u8 { out.push_byte(13u8) }
-            else if e == 116u8 { out.push_byte(9u8) }
-            else if e == 117u8 {
-                if p.pos + 4u64 > p.data.len() {
-                    fail LuaError.Fail { msg: "Expected value but found invalid unicode escape at character ${p.pos + 1u64}" }
-                }
-                let cp: u32 = 0u32
-                let k: u64 = 0u64
-                while k < 4u64 {
-                    let d = hex_nib(p.data[p.pos + k])
-                    if d < 0i32 {
-                        fail LuaError.Fail { msg: "Expected value but found invalid unicode escape at character ${p.pos + 1u64}" }
-                    }
-                    cp = cp * 16u32 + d.to_u32()
-                    k += 1u64
-                }
-                p.pos += 4u64
-                let cpv: u32 = cp
-                if cpv >= 0xd800u32 && cpv <= 0xdbffu32 {
-                    if p.pos + 6u64 <= p.data.len() && p.data[p.pos] == 92u8 && p.data[p.pos + 1u64] == 117u8 {
-                        let lo: u32 = 0u32
-                        let kk: u64 = 0u64
-                        let ok = true
-                        while kk < 4u64 {
-                            let d = hex_nib(p.data[p.pos + 2u64 + kk])
-                            if d < 0i32 { ok = false; break }
-                            lo = lo * 16u32 + d.to_u32()
-                            kk += 1u64
-                        }
-                        if ok && lo >= 0xdc00u32 && lo <= 0xdfffu32 {
-                            let full = 0x10000u32 + ((cpv - 0xd800u32) << 10u32) + (lo - 0xdc00u32)
-                            push_utf8(mut out, full)
-                            p.pos += 6u64
-                            let _ = vm
-                            continue
-                        }
-                    }
-                }
-                push_utf8(mut out, cpv)
-            } else {
-                fail LuaError.Fail { msg: "Expected value but found invalid escape at character ${p.pos}" }
-            }
-            let _ = vm
-            continue
-        }
-        if c < 32u8 {
-            fail LuaError.Fail { msg: "Expected value but found invalid token at character ${p.pos + 1u64}" }
-        }
-        out.push_byte(c)
-        p.pos += 1u64
-    }
-    fail LuaError.Fail { msg: "Expected value but found unexpected end of string at character ${p.data.len() + 1u64}" }
+fn Vm.json_error(mut vm: Vm, want: str, t: JsonToken) -> Raise {
+    let found = json_name(t)
+    let at = t.at + 1
+    vm.heap.fail("Expected $want but found $found at character $at")
 }
 
-fn jp_parse_number<H>(mut vm: Lua<H>, mut p: JsonParser) -> Value fails { LuaError } {
-    let start = p.pos
-    let neg = p.data[p.pos] == 45u8
-    if neg { p.pos += 1u64 }
-    if p.pos >= p.data.len() || !(p.data[p.pos] >= 48u8 && p.data[p.pos] <= 57u8) {
-        fail LuaError.Fail { msg: "Expected value but found invalid number at character ${start + 1u64}" }
-    }
-    while p.pos < p.data.len() && p.data[p.pos] >= 48u8 && p.data[p.pos] <= 57u8 { p.pos += 1u64 }
-    if p.pos < p.data.len() && p.data[p.pos] == 46u8 {
-        p.pos += 1u64
-        while p.pos < p.data.len() && p.data[p.pos] >= 48u8 && p.data[p.pos] <= 57u8 { p.pos += 1u64 }
-    }
-    if p.pos < p.data.len() && (p.data[p.pos] == 101u8 || p.data[p.pos] == 69u8) {
-        p.pos += 1u64
-        if p.pos < p.data.len() && (p.data[p.pos] == 43u8 || p.data[p.pos] == 45u8) { p.pos += 1u64 }
-        if p.pos >= p.data.len() || !(p.data[p.pos] >= 48u8 && p.data[p.pos] <= 57u8) {
-            fail LuaError.Fail { msg: "Expected value but found invalid number at character ${start + 1u64}" }
-        }
-        while p.pos < p.data.len() && p.data[p.pos] >= 48u8 && p.data[p.pos] <= 57u8 { p.pos += 1u64 }
-    }
-    let text = p.data[start..p.pos].to_vec()
-    match str_to_num(text.view_of()) {
-        .Some(x) => Value.Num(x),
-        .None => {
-            let _ = vm
-            fail LuaError.Fail { msg: "Expected value but found invalid number at character ${start + 1u64}" }
-        },
-    }
-}
+fn json_bad(at: u64, why: str) -> JsonToken { JsonToken { kind: .Bad, at, value: .Nil, text: why.clone() } }
 
-fn jp_parse_value<H>(mut vm: Lua<H>, mut p: JsonParser, depth: u32) -> Value fails { LuaError } {
-    jp_skip(mut p)
-    if p.pos >= p.data.len() { fail jp_err(p, "Expected value but found T_END") }
-    let c = p.data[p.pos]
-    if c == 123u8 || c == 91u8 {
-        let d = depth + 1u32
-        let maxd = if vm.cjson_decode_max_depth > 1000u64 { 1000u64 } else { vm.cjson_decode_max_depth }
-        if d.to_u64() > maxd {
-            fail LuaError.Fail { msg: "Found too many nested data structures ($d) at character ${p.pos + 1u64}" }
-        }
-        if c == 91u8 {
-            p.pos += 1u64
-            let t = Heap.alloc_table(mut vm.heap)?
-            let idx: u64 = 1u64
-            jp_skip(mut p)
-            if p.pos < p.data.len() && p.data[p.pos] == 93u8 {
-                p.pos += 1u64
-                if vm.cjson_decode_array_mt {
-                    let mt = Heap.alloc_table(mut vm.heap)?
-                    table_set_meta(mut vm.heap, t, .Some(mt))
-                }
-                return Value.Table(t)
-            }
-            loop {
-                let v = jp_parse_value(mut vm, mut p, d)?
-                table_set_raw(mut vm.heap, t, Value.Num(idx.to_f64()), v)?
-                idx += 1u64
-                jp_skip(mut p)
-                if p.pos >= p.data.len() { fail jp_err(p, "Expected comma but found T_END") }
-                if p.data[p.pos] == 44u8 { p.pos += 1u64; continue }
-                if p.data[p.pos] == 93u8 { p.pos += 1u64; break }
-                fail jp_err(p, "Expected comma but found ${jp_tok_name(p)}")
-            }
-            if vm.cjson_decode_array_mt {
-                let mt = Heap.alloc_table(mut vm.heap)?
-                table_set_meta(mut vm.heap, t, .Some(mt))
-            }
-            return Value.Table(t)
-        }
-        p.pos += 1u64
-        let t = Heap.alloc_table(mut vm.heap)?
-        jp_skip(mut p)
-        if p.pos < p.data.len() && p.data[p.pos] == 125u8 {
-            p.pos += 1u64
-            return Value.Table(t)
-        }
-        loop {
-            jp_skip(mut p)
-            if p.pos >= p.data.len() || p.data[p.pos] != 34u8 {
-                fail jp_err(p, "Expected object key string but found ${jp_tok_name(p)}")
-            }
-            let kb = jp_parse_string(mut vm, mut p)?
-            jp_skip(mut p)
-            if p.pos >= p.data.len() || p.data[p.pos] != 58u8 {
-                fail jp_err(p, "Expected colon but found ${jp_tok_name(p)}")
-            }
-            p.pos += 1u64
-            let v = jp_parse_value(mut vm, mut p, d)?
-            let key = Value.Str(Heap.alloc_str_vec(mut vm.heap, kb)?)
-            table_set_raw(mut vm.heap, t, key, v)?
-            jp_skip(mut p)
-            if p.pos >= p.data.len() { fail jp_err(p, "Expected comma but found T_END") }
-            if p.data[p.pos] == 44u8 { p.pos += 1u64; continue }
-            if p.data[p.pos] == 125u8 { p.pos += 1u64; break }
-            fail jp_err(p, "Expected comma but found ${jp_tok_name(p)}")
-        }
-        return Value.Table(t)
-    }
-    if c == 34u8 {
-        let sb = jp_parse_string(mut vm, mut p)?
-        return Value.Str(Heap.alloc_str_vec(mut vm.heap, sb)?)
-    }
-    if c == 116u8 {
-        if p.pos + 4u64 <= p.data.len() && p.data[p.pos + 1u64] == 114u8 && p.data[p.pos + 2u64] == 117u8 && p.data[p.pos + 3u64] == 101u8 {
-            p.pos += 4u64
-            return Value.Bool(true)
-        }
-        fail jp_err(p, "Expected value but found invalid token")
-    }
-    if c == 102u8 {
-        if p.pos + 5u64 <= p.data.len() && p.data[p.pos + 1u64] == 97u8 && p.data[p.pos + 2u64] == 108u8 && p.data[p.pos + 3u64] == 115u8 && p.data[p.pos + 4u64] == 101u8 {
-            p.pos += 5u64
-            return Value.Bool(false)
-        }
-        fail jp_err(p, "Expected value but found invalid token")
-    }
-    if c == 110u8 {
-        if p.pos + 4u64 <= p.data.len() && p.data[p.pos + 1u64] == 117u8 && p.data[p.pos + 2u64] == 108u8 && p.data[p.pos + 3u64] == 108u8 {
-            p.pos += 4u64
-            return Value.Userdata(0u32)
-        }
-        fail jp_err(p, "Expected value but found invalid token")
-    }
-    if c == 73u8 {
-        if !vm.cjson_decode_invalid { fail jp_err(p, "Expected value but found invalid token") }
-        if p.pos + 8u64 <= p.data.len() && p.data[p.pos + 1u64] == 110u8 && p.data[p.pos + 2u64] == 102u8 && p.data[p.pos + 3u64] == 105u8 && p.data[p.pos + 4u64] == 110u8 && p.data[p.pos + 5u64] == 105u8 && p.data[p.pos + 6u64] == 116u8 && p.data[p.pos + 7u64] == 121u8 {
-            p.pos += 8u64
-            return Value.Num(1.0 / 0.0)
-        }
-        fail jp_err(p, "Expected value but found invalid token")
-    }
-    if c == 78u8 {
-        if !vm.cjson_decode_invalid { fail jp_err(p, "Expected value but found invalid token") }
-        if p.pos + 3u64 <= p.data.len() && p.data[p.pos + 1u64] == 97u8 && p.data[p.pos + 2u64] == 78u8 {
-            p.pos += 3u64
-            return Value.Num(0.0 / 0.0)
-        }
-        fail jp_err(p, "Expected value but found invalid token")
-    }
-    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
-        if c == 45u8 && vm.cjson_decode_invalid && p.pos + 9u64 <= p.data.len() && p.data[p.pos + 1u64] == 73u8 && p.data[p.pos + 2u64] == 110u8 && p.data[p.pos + 3u64] == 102u8 && p.data[p.pos + 4u64] == 105u8 && p.data[p.pos + 5u64] == 110u8 && p.data[p.pos + 6u64] == 105u8 && p.data[p.pos + 7u64] == 116u8 && p.data[p.pos + 8u64] == 121u8 {
-            p.pos += 9u64
-            return Value.Num(-1.0 / 0.0)
-        }
-        return jp_parse_number(mut vm, mut p)?
-    }
-    fail jp_err(p, "Expected value but found ${jp_tok_name(p)}")
-}
-
-fn cjson_decode_str<H>(mut vm: Lua<H>, bytes: [u8]) -> Value fails { LuaError } {
-    let p = JsonParser { data: bytes.to_vec(), pos: 0u64 }
-    let pp = p
-    let v = jp_parse_value(mut vm, mut pp, 0u32)?
-    jp_skip(mut pp)
-    if pp.pos < pp.data.len() {
-        fail LuaError.Fail { msg: "Expected the end but found ${jp_tok_name(pp)} at character ${pp.pos + 1u64}" }
+/// Reads four hexadecimal digits, or gives 0x10000.
+fn hex4(s: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..4u64 {
+        let d = hex_digit(peek(s, at + i))
+        if d == 16 { return 0x10000 }
+        v = v * 16 + d.to_u32()
     }
     v
 }
 
-pub fn cjson_setting<H>(mut vm: Lua<H>, nid: u32, args: [Value]) -> Vec<Value> fails { LuaError } {
-    let out: Vec<Value> = []
-    let has_arg = args.len() > 0u64 && !(args[0] is .Nil)
-    if nid == NID_CJSON_ENC_MAX_DEPTH {
-        if has_arg {
-            let n = check_int(vm, 1u64, "encode_max_depth", args[0])?
-            if n < 0i64 { fail bad_arg(1u64, "encode_max_depth", "number must be non-negative") }
-            vm.cjson_encode_max_depth = n.to_u64()
-        }
-        out.push(Value.Num(vm.cjson_encode_max_depth.to_f64()))
-        return out
+fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
     }
-    if nid == NID_CJSON_DEC_MAX_DEPTH {
-        if has_arg {
-            let n = check_int(vm, 1u64, "decode_max_depth", args[0])?
-            if n < 0i64 { fail bad_arg(1u64, "decode_max_depth", "number must be non-negative") }
-            vm.cjson_decode_max_depth = n.to_u64()
-        }
-        out.push(Value.Num(vm.cjson_decode_max_depth.to_f64()))
-        return out
-    }
-    if nid == NID_CJSON_ENC_PREC {
-        if has_arg {
-            let n = check_int(vm, 1u64, "encode_number_precision", args[0])?
-            if n < 1i64 || n > 17i64 { fail bad_arg(1u64, "encode_number_precision", "precision must be between 1 and 17") }
-            vm.cjson_number_precision = n.to_u64()
-        }
-        out.push(Value.Num(vm.cjson_number_precision.to_f64()))
-        return out
-    }
-    if nid == NID_CJSON_ENC_SPARSE {
-        if has_arg {
-            vm.cjson_encode_sparse = value_truthy(args[0])
-            if args.len() > 1u64 && !(args[1] is .Nil) {
-                let r = check_int(vm, 2u64, "encode_sparse_array", args[1])?
-                if r > 0i64 { vm.cjson_sparse_ratio = r.to_u64() }
-            }
-            if args.len() > 2u64 && !(args[2] is .Nil) {
-                let s = check_int(vm, 3u64, "encode_sparse_array", args[2])?
-                if s >= 0i64 { vm.cjson_sparse_safe = s.to_u64() }
-            }
-        }
-        out.push(Value.Bool(vm.cjson_encode_sparse))
-        return out
-    }
-    if nid == NID_CJSON_ENC_KEEP {
-        if has_arg { vm.cjson_keep_buffer = value_truthy(args[0]) }
-        out.push(Value.Bool(vm.cjson_keep_buffer))
-        return out
-    }
-    if nid == NID_CJSON_ENC_INVALID {
-        if has_arg { vm.cjson_encode_invalid = value_truthy(args[0]) }
-        out.push(Value.Bool(vm.cjson_encode_invalid))
-        return out
-    }
-    if nid == NID_CJSON_DEC_INVALID {
-        if has_arg { vm.cjson_decode_invalid = value_truthy(args[0]) }
-        out.push(Value.Bool(vm.cjson_decode_invalid))
-        return out
-    }
-    if nid == NID_CJSON_DEC_ARRAY_MT {
-        if has_arg { vm.cjson_decode_array_mt = value_truthy(args[0]) }
-        out.push(Value.Bool(vm.cjson_decode_array_mt))
-        return out
-    }
-    out
 }
 
-pub fn build_cjson_table<H>(mut vm: Lua<H>) -> u32 fails { LuaError } {
-    let t = Heap.alloc_table(mut vm.heap)?
-    add_lib_fn(mut vm, t, "encode", NID_CJSON_ENCODE)?
-    add_lib_fn(mut vm, t, "decode", NID_CJSON_DECODE)?
-    add_lib_fn(mut vm, t, "new", NID_CJSON_NEW)?
-    add_lib_fn(mut vm, t, "encode_max_depth", NID_CJSON_ENC_MAX_DEPTH)?
-    add_lib_fn(mut vm, t, "decode_max_depth", NID_CJSON_DEC_MAX_DEPTH)?
-    add_lib_fn(mut vm, t, "encode_sparse_array", NID_CJSON_ENC_SPARSE)?
-    add_lib_fn(mut vm, t, "encode_number_precision", NID_CJSON_ENC_PREC)?
-    add_lib_fn(mut vm, t, "encode_keep_buffer", NID_CJSON_ENC_KEEP)?
-    add_lib_fn(mut vm, t, "encode_invalid_numbers", NID_CJSON_ENC_INVALID)?
-    add_lib_fn(mut vm, t, "decode_invalid_numbers", NID_CJSON_DEC_INVALID)?
-    add_lib_fn(mut vm, t, "decode_array_with_array_mt", NID_CJSON_DEC_ARRAY_MT)?
-    add_lib_value(mut vm, t, "null", Value.Userdata(0u32))?
-    add_lib_value(mut vm, t, "_NAME", Value.Str(Heap.alloc_str(mut vm.heap, b"cjson")?))?
-    add_lib_value(mut vm, t, "_VERSION", Value.Str(Heap.alloc_str(mut vm.heap, b"2.1.0")?))?
-    t
+/// The end of a number that begins at `at`, as `strtod` finds it.
+fn number_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    if peek(s, i) == '-' || peek(s, i) == '+' { i += 1 }
+    if peek(s, i) == '0' && (peek(s, i + 1) | 32) == 'x' && hex_digit(peek(s, i + 2)) < 16 {
+        i += 2
+        while hex_digit(peek(s, i)) < 16 { i += 1 }
+        return i
+    }
+    if i + 8 <= s.len() && same_word(s[i..i + 8], "infinity") { return i + 8 }
+    if i + 3 <= s.len() && (same_word(s[i..i + 3], "inf") || same_word(s[i..i + 3], "nan")) { return i + 3 }
+    let digits: u64 = 0
+    while is_num(peek(s, i)) {
+        i += 1
+        digits += 1
+    }
+    if peek(s, i) == '.' {
+        i += 1
+        while is_num(peek(s, i)) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return at }
+    if (peek(s, i) | 32) == 'e' {
+        let j = i + 1
+        if peek(s, j) == '-' || peek(s, j) == '+' { j += 1 }
+        if is_num(peek(s, j)) {
+            while is_num(peek(s, j)) { j += 1 }
+            i = j
+        }
+    }
+    i
 }
 
-pub fn cjson_call<H>(mut vm: Lua<H>, tid: u32, nid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    let _ = tid
-    let _ = line
-    let out: Vec<Value> = []
-    if nid >= NID_CJSON_ENC_MAX_DEPTH && nid <= NID_CJSON_DEC_ARRAY_MT {
-        return cjson_setting(mut vm, nid, args)?
+/// Numbers that JSON itself doesn't have: hexadecimal, inf, nan, and a `+` or 0 in front.
+fn beyond_json(s: [u8], at: u64) -> bool {
+    let i = at
+    if peek(s, i) == '+' { return true }
+    if peek(s, i) == '-' { i += 1 }
+    if peek(s, i) == '0' { return is_num(peek(s, i + 1)) || (peek(s, i + 1) | 32) == 'x' }
+    !is_num(peek(s, i))
+}
+
+fn JsonReader.next(mut r: JsonReader, mut vm: Vm, id: u32) -> JsonToken fails { Raise } {
+    let s = vm.heap.bytes(id)
+    while r.at < s.len() && (s[r.at] == ' ' || s[r.at] == '\n' || s[r.at] == '\t' || s[r.at] == '\r') { r.at += 1 }
+    let at = r.at
+    if at >= s.len() { return JsonToken { kind: .End, at, value: .Nil, text: "" } }
+    let simple: J = match s[at] {
+        '{' => .ObjBegin,
+        '}' => .ObjEnd,
+        '[' => .ArrBegin,
+        ']' => .ArrEnd,
+        ':' => .Colon,
+        ',' => .Comma,
+        _ => .Bad,
     }
-    if nid == NID_CJSON_ENCODE {
-        let buf: Vec<u8> = Vec.with_capacity(32u64)
-        cjson_encode_value(mut vm, arg_at(args, 0u64), mut buf, 0u32)?
-        out.push(Value.Str(Heap.alloc_str_vec(mut vm.heap, buf)?))
-        return out
+    if simple != .Bad {
+        r.at += 1
+        return JsonToken { kind: simple, at, value: .Nil, text: "" }
     }
-    if nid == NID_CJSON_DECODE {
-        if args.len() == 0u64 { fail bad_arg(1u64, "decode", "string expected, got no value") }
-        let sv = check_string_value(mut vm, 1u64, "decode", args[0])?
-        let id = match sv { .Str(x) => x, _ => 0u32 }
-        let bytes = vm.heap.strs[id.to_u64()].bytes.clone()
-        let v = cjson_decode_str(mut vm, bytes.view_of())?
-        out.push(v)
-        return out
+    if s[at] == '"' { return r.text(mut vm, id)? }
+    let left: [u8] = s[at..s.len()]
+    if left.len() >= 4 && left[0..4].eq("true") {
+        r.at += 4
+        return JsonToken { kind: .Bool, at, value: .Bool(true), text: "" }
     }
-    if nid == NID_CJSON_NEW {
-        let t = build_cjson_table(mut vm)?
-        out.push(Value.Table(t))
-        return out
+    if left.len() >= 5 && left[0..5].eq("false") {
+        r.at += 5
+        return JsonToken { kind: .Bool, at, value: .Bool(false), text: "" }
     }
-    out
+    if left.len() >= 4 && left[0..4].eq("null") {
+        r.at += 4
+        return JsonToken { kind: .Null, at, value: .Null, text: "" }
+    }
+    let c = s[at]
+    if c == '-' || c == '+' || is_num(c) || (c | 32) == 'i' || (c | 32) == 'n' {
+        let end = number_end(s, at)
+        if end == at { return json_bad(at, if c == '-' || c == '+' { "invalid number" } else { "invalid token" }) }
+        if vm.json.decode_invalid != .Yes && beyond_json(s, at) { return json_bad(at, "invalid number") }
+        let .Some(x) = parse_number(s[at..end]) else { return json_bad(at, "invalid number") }
+        r.at = end
+        return JsonToken { kind: .Number, at, value: .Num(x), text: "" }
+    }
+    json_bad(at, "invalid token")
+}
+
+fn JsonReader.text(mut r: JsonReader, mut vm: Vm, id: u32) -> JsonToken fails { Raise } {
+    let s = vm.heap.bytes(id)
+    let from = r.at
+    let i = from + 1
+    while i < s.len() && s[i] != '"' && s[i] != '\\' { i += 1 }
+    if i < s.len() && s[i] == '"' {
+        // Without escapes the text is there already.
+        r.at = i + 1
+        let part = s[from + 1..i].to_vec()
+        return JsonToken { kind: .Text, at: from, value: vm.heap.str_move(move part)?, text: "" }
+    }
+    let out: Vec<u8> = s[from + 1..i].to_vec()
+    loop {
+        if i >= s.len() { return json_bad(s.len(), "unexpected end of string") }
+        let c = s[i]
+        if c == '"' { break }
+        if c != '\\' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let e = peek(s, i + 1)
+        if e == 'u' {
+            let v = hex4(s, i + 2)
+            let n: u64 = 6
+            if v >= 0xd800 && v < 0xdc00 {
+                let low: u32 = if peek(s, i + 6) == '\\' && peek(s, i + 7) == 'u' { hex4(s, i + 8) } else { 0 }
+                v = if low >= 0xdc00 && low < 0xe000 { 0x10000 + ((v - 0xd800) << 10) + (low - 0xdc00) } else { 0xffff_ffff }
+                n = 12
+            } else if v >= 0xdc00 && v < 0xe000 || v == 0x10000 { v = 0xffff_ffff }
+            if v == 0xffff_ffff { return json_bad(i, "invalid unicode escape code") }
+            push_utf8(mut out, v)
+            i += n
+            continue
+        }
+        let x: u8 = match e { '"' | '\\' | '/' => e, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, _ => 0 }
+        if x == 0 { return json_bad(i, "invalid escape code") }
+        out.push(x)
+        i += 2
+    }
+    r.at = i + 1
+    JsonToken { kind: .Text, at: from, value: vm.heap.str_move(move out)?, text: "" }
+}
+
+/// A table that is being read. `key` is where the next value goes in an object.
+@derive(Copy)
+struct Reading { table: u32, count: u64, object: bool, key: Value }
+
+fn Vm.decode(mut vm: Vm, s: u32) -> Value fails { Raise } {
+    let r = JsonReader { at: 0 }
+    let open: Vec<Reading> = []
+    let t = r.next(mut vm, s)?
+    loop {
+        // `t` begins a value.
+        let v = t.value
+        let begun = false
+        match t.kind {
+            .Text | .Number | .Bool | .Null => {},
+            .ObjBegin | .ArrBegin => {
+                let depth = open.len() + 1
+                if depth.to_i64() > vm.json.decode_depth {
+                    let at = t.at + 1
+                    fail vm.heap.fail("Found too many nested data structures ($depth) at character $at")
+                }
+                let object = t.kind == .ObjBegin
+                let table = vm.heap.table(0, 0)?
+                if !object && vm.json.array_meta { vm.heap.tables[table.to_u64()].meta = vm.json.meta }
+                open.push(Reading { table, count: 0, object, key: .Nil })
+                begun = true
+            },
+            _ => fail vm.json_error("value", t),
+        }
+        // Store finished values and find where the next one begins.
+        loop {
+            if !begun {
+                if open.len() == 0 {
+                    let e = r.next(mut vm, s)?
+                    if e.kind != .End { fail vm.json_error("the end", e) }
+                    return v
+                }
+                let l = open.len() - 1
+                if open[l].object { vm.heap.set(open[l].table, open[l].key, v)? } else {
+                    open[l].count += 1
+                    vm.heap.set_int(open[l].table, open[l].count, v)?
+                }
+            }
+            let l = open.len() - 1
+            let object = open[l].object
+            t = r.next(mut vm, s)?
+            let done = t.kind == if object { J.ObjEnd } else { J.ArrEnd }
+            if done {
+                // An empty one, or the end after a value.
+                v = .Table(open[l].table)
+                open.truncate(l)
+                begun = false
+                continue
+            }
+            if !begun {
+                if t.kind != .Comma { fail vm.json_error(if object { "comma or object end" } else { "comma or array end" }, t) }
+                t = r.next(mut vm, s)?
+            }
+            if object {
+                if t.kind != .Text { fail vm.json_error("object key string", t) }
+                open[l].key = t.value
+                t = r.next(mut vm, s)?
+                if t.kind != .Colon { fail vm.json_error("colon", t) }
+                t = r.next(mut vm, s)?
+            }
+            break
+        }
+    }
 }

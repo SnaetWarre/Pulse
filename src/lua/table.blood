@@ -1,0 +1,354 @@
+/// Tables: an array part for the keys 1 to n, and nodes for the rest.
+///
+/// Sizes follow the rule in "The Implementation of Lua 5.0": the array part has the largest power
+/// of two n such that more than half of 1..n is in use, and sizes only change when the nodes are
+/// full. `#t` on a table with holes depends on that.
+namespace pulse.lua
+
+/// Up to this many nodes are compared one by one.
+const SCAN: u64 = 8
+const MISS: u32 = 0xffff_ffff
+/// More slots than this in one table is an error.
+const MAX_SIZE: u64 = 67_108_864
+
+/// The index in the array part for a key, or 0 if it can't be in one.
+@inline(always)
+fn array_index(x: f64) -> u64 {
+    let n = x.to_u32()
+    if n.to_f64() == x { n.to_u64() } else { 0 }
+}
+
+@inline(always)
+fn hash_id(id: u32, seed: u64) -> u64 {
+    (id.to_u64() ^ (seed & 0xffff_ffff)).wrapping_mul(0x9e37_79b9_7f4a_7c15 ^ (seed & 0xffff_fffe)) >> 32
+}
+
+fn hash_key(key: Value, seed: u64) -> u64 {
+    match key {
+        .Str(id) => hash_id(id, seed),
+        .Num(x) => {
+            let bits = (if x == 0.0 { 0.0f64 } else { x }).to_bits()
+            fold(bits ^ seed, 0x9e37_79b9_7f4a_7c15)
+        },
+        .Table(id) => hash_id(id, seed) ^ 1,
+        .Func(id) => hash_id(id, seed) ^ 2,
+        .Thread(id) => hash_id(id, seed) ^ 3,
+        .Bool(b) => if b { 5 } else { 6 },
+        _ => 7,
+    }
+}
+
+/// The node with this key, or `MISS`.
+fn find(t: TableObj, key: Value, seed: u64) -> u32 {
+    let nodes: [Node] = t.nodes.view_of()
+    if t.slots.len() == 0 {
+        let i: u64 = 0
+        while i < nodes.len() {
+            if same(nodes[i].key, key) { return i.to_u32() }
+            i += 1
+        }
+        return MISS
+    }
+    let slots: [u32] = t.slots.view_of()
+    let mask = slots.len() - 1
+    let i = hash_key(key, seed) & mask
+    loop {
+        let s = slots[i]
+        if s == 0 { return MISS }
+        if same(nodes[s.to_u64() - 1].key, key) { return s - 1 }
+        i = (i + 1) & mask
+    }
+}
+
+/// The value of a string key, nil if there is none. This is the lookup scripts do most.
+@inline
+pub fn Heap.get_str(h: Heap, t: u32, key: u32) -> Value {
+    let tb = h.tables[t.to_u64()]
+    let nodes: [Node] = tb.nodes.view_of()
+    if tb.slots.len() == 0 {
+        let i: u64 = 0
+        while i < nodes.len() {
+            if nodes[i].key is .Str(k) && k == key { return nodes[i].val }
+            i += 1
+        }
+        return .Nil
+    }
+    let slots: [u32] = tb.slots.view_of()
+    let mask = slots.len() - 1
+    let i = hash_id(key, h.seed) & mask
+    loop {
+        let s = slots[i]
+        if s == 0 { return .Nil }
+        let n = nodes[s.to_u64() - 1]
+        if n.key is .Str(k) && k == key { return n.val }
+        i = (i + 1) & mask
+    }
+}
+
+/// The value of the key `n`, nil if there is none.
+@inline
+pub fn Heap.get_int(h: Heap, t: u32, n: u64) -> Value {
+    let tb = h.tables[t.to_u64()]
+    if n > 0 && n <= tb.array.len() { return tb.array[n - 1] }
+    if tb.nodes.len() == 0 { return .Nil }
+    let i = find(tb, .Num(n.to_f64()), h.seed)
+    if i == MISS { .Nil } else { tb.nodes[i.to_u64()].val }
+}
+
+@inline
+pub fn Heap.get_num(h: Heap, t: u32, x: f64) -> Value {
+    let tb = h.tables[t.to_u64()]
+    let n = array_index(x)
+    if n > 0 && n <= tb.array.len() { return tb.array[n - 1] }
+    if tb.nodes.len() == 0 { return .Nil }
+    let i = find(tb, .Num(x), h.seed)
+    if i == MISS { .Nil } else { tb.nodes[i.to_u64()].val }
+}
+
+/// The value of any key, without metamethods.
+pub fn Heap.get(h: Heap, t: u32, key: Value) -> Value {
+    match key {
+        .Str(id) => h.get_str(t, id),
+        .Num(x) => h.get_num(t, x),
+        .Nil => .Nil,
+        _ => {
+            let tb = h.tables[t.to_u64()]
+            let i = find(tb, key, h.seed)
+            if i == MISS { .Nil } else { tb.nodes[i.to_u64()].val }
+        },
+    }
+}
+
+/// Changes a key that is there. False if it isn't.
+@inline
+pub fn Heap.replace(mut h: Heap, t: u32, key: Value, val: Value) -> bool {
+    if key is .Num(x) {
+        let n = array_index(x)
+        if n > 0 && n <= h.tables[t.to_u64()].array.len() {
+            h.tables[t.to_u64()].array[n - 1] = val
+            return true
+        }
+    }
+    let i = find(h.tables[t.to_u64()], key, h.seed)
+    if i == MISS { return false }
+    h.tables[t.to_u64()].nodes[i.to_u64()].val = val
+    true
+}
+
+/// Sets a key, without metamethods and without looking at `readonly`.
+pub fn Heap.set(mut h: Heap, t: u32, key: Value, val: Value) fails { Raise } {
+    if h.replace(t, key, val) { return }
+    match key {
+        .Nil => fail h.fail("table index is nil"),
+        .Num(x) => if x != x { fail h.fail("table index is NaN") },
+        _ => {},
+    }
+    if val is .Nil { return }
+    if h.tables[t.to_u64()].nodes.len() >= h.tables[t.to_u64()].room.to_u64() {
+        h.rehash(t, key)?
+        if h.replace(t, key, val) { return }
+    }
+    h.add_node(t, key, val)
+}
+
+pub fn Heap.set_str(mut h: Heap, t: u32, key: [u8], val: Value) fails { Raise } {
+    let k = h.str(key)?
+    h.set(t, k, val)?
+}
+
+pub fn Heap.set_int(mut h: Heap, t: u32, n: u64, val: Value) fails { Raise } {
+    if n > 0 && n <= h.tables[t.to_u64()].array.len() {
+        h.tables[t.to_u64()].array[n - 1] = val
+        return
+    }
+    h.set(t, .Num(n.to_f64()), val)?
+}
+
+/// Adds a node. The key is new and there is room.
+fn Heap.add_node(mut h: Heap, t: u32, key: Value, val: Value) {
+    let seed = h.seed
+    let at = t.to_u64()
+    h.tables[at].nodes.push(Node { key, val })
+    let size = h.tables[at].slots.len()
+    if size == 0 { return }
+    let i = hash_key(key, seed) & (size - 1)
+    while h.tables[at].slots[i] != 0 { i = (i + 1) & (size - 1) }
+    h.tables[at].slots[i] = h.tables[at].nodes.len().to_u32()
+}
+
+/// Which of the ranges (2^(i-1), 2^i] a key is in.
+@inline(always)
+fn range_of(n: u64) -> u64 { if n <= 1 { 0 } else { 64 - (n - 1).leading_zeros() } }
+
+/// Makes room for a new key.
+@cold
+fn Heap.rehash(mut h: Heap, t: u32, key: Value) fails { Raise } {
+    let counts: [u64; 34] = [0; 34]
+    let total: u64 = 1
+    let ints: u64 = 0
+    let old = h.tables[t.to_u64()].array.len()
+    if key is .Num(x) {
+        let n = array_index(x)
+        if n > 0 {
+            counts[range_of(n)] += 1
+            ints += 1
+        }
+    }
+    let tb = h.tables[t.to_u64()]
+    for n in tb.nodes {
+        if n.val is .Nil { continue }
+        total += 1
+        if n.key is .Num(x) {
+            let i = array_index(x)
+            if i > 0 {
+                counts[range_of(i)] += 1
+                ints += 1
+            }
+        }
+    }
+    let nodes = tb.nodes.len()
+    let size = old
+    let moved: u64 = 0
+    if ints > 0 {
+        let i: u64 = 0
+        while i < old {
+            if !(tb.array[i] is .Nil) {
+                counts[range_of(i + 1)] += 1
+                total += 1
+                ints += 1
+            }
+            i += 1
+        }
+        h.work((old + nodes) / 16)
+        size = 0
+        let seen: u64 = 0
+        let p: u64 = 1
+        let r: u64 = 0
+        while r < 33 && ints > p / 2 {
+            seen += counts[r]
+            if seen > p / 2 {
+                size = p
+                moved = seen
+            }
+            p *= 2
+            r += 1
+        }
+    } else {
+        // No key could move to the array part, so there is no need to count it.
+        h.work(nodes / 16)
+    }
+    h.resize(t, size, total - moved)?
+}
+
+/// Gives a table an array part of exactly `array` values and room for `fields` other keys.
+pub fn Heap.resize(mut h: Heap, t: u32, array: u64, fields: u64) fails { Raise } {
+    if array > MAX_SIZE || fields > MAX_SIZE { fail h.fail_plain("table overflow") }
+    let room: u64 = if fields == 0 { 0 } else { 1 }
+    while room < fields { room *= 2 }
+    let size: u64 = if room > SCAN { room * 2 } else { 0 }
+    h.reserve(array * 16 + room * 32 + size * 4)?
+    let before = table_cost(h.tables[t.to_u64()])
+    let nodes: Vec<Node> = Vec.with_capacity(room)
+    let slots: Vec<u32> = Vec.with_capacity(size)
+    for _ in 0..size { slots.push(0) }
+    let at = t.to_u64()
+    let old_nodes = std.mem.replace(mut h.tables[at].nodes, move nodes)
+    h.tables[at].slots = move slots
+    h.tables[at].room = room.to_u32()
+    h.tables[at].hint = 0
+    let old = h.tables[at].array.len()
+    let left: Vec<Node> = []
+    if array != old {
+        let values: Vec<Value> = Vec.with_capacity(array)
+        for i in 0..std.num.min(old, array) { values.push(h.tables[at].array[i]) }
+        for i in array..old {
+            let v = h.tables[at].array[i]
+            if !(v is .Nil) { left.push(Node { key: .Num((i + 1).to_f64()), val: v }) }
+        }
+        for _ in old..array { values.push(.Nil) }
+        h.tables[at].array = move values
+    }
+    for n in left { h.add_node(t, n.key, n.val) }
+    for n in old_nodes {
+        if n.val is .Nil { continue }
+        if n.key is .Num(x) {
+            let i = array_index(x)
+            if i > 0 && i <= array {
+                h.tables[t.to_u64()].array[i - 1] = n.val
+                continue
+            }
+        }
+        h.add_node(t, n.key, n.val)
+    }
+    h.used = h.used + table_cost(h.tables[t.to_u64()])
+    h.used = h.used - std.num.min(before, h.used)
+}
+
+/// A border of the table: `t[n]` is not nil and `t[n + 1]` is.
+pub fn Heap.length(h: Heap, t: u32) -> u64 {
+    let tb = h.tables[t.to_u64()]
+    let n = tb.array.len()
+    if n > 0 && tb.array[n - 1] is .Nil {
+        let lo: u64 = 0
+        let hi = n
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if tb.array[mid - 1] is .Nil { hi = mid } else { lo = mid }
+        }
+        return lo
+    }
+    if tb.nodes.len() == 0 { return n }
+    let lo = n
+    let hi = n + 1
+    while !(h.get_int(t, hi) is .Nil) {
+        lo = hi
+        hi *= 2
+        if hi > 9_007_199_254_740_992 { return lo }
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if h.get_int(t, mid) is .Nil { hi = mid } else { lo = mid }
+    }
+    lo
+}
+
+/// The entry at or after position `at`, with the position after it. Positions count the array
+/// part first and then the nodes.
+@inline
+pub fn Heap.entry_from(h: Heap, t: u32, at: u64) -> Option<(u64, Value, Value)> {
+    let tb = h.tables[t.to_u64()]
+    let n = tb.array.len()
+    let i = at
+    while i < n {
+        let v = tb.array[i]
+        i += 1
+        if !(v is .Nil) { return .Some((i, .Num(i.to_f64()), v)) }
+    }
+    while i - n < tb.nodes.len() {
+        let e = tb.nodes[i - n]
+        i += 1
+        if !(e.val is .Nil) { return .Some((i, e.key, e.val)) }
+    }
+    .None
+}
+
+/// The entry after `key`, which must be in the table, or the first one for nil.
+@inline
+pub fn Heap.next(mut h: Heap, t: u32, key: Value) -> Option<(u64, Value, Value)> fails { Raise } {
+    let at: u64 = 0
+    let tb = h.tables[t.to_u64()]
+    let n = tb.array.len()
+    let hint = tb.hint.to_u64()
+    if key is .Nil {} else if key is .Num(x) && array_index(x) > 0 && array_index(x) <= n {
+        at = array_index(x)
+    } else if hint > n && hint - n <= tb.nodes.len() && same(tb.nodes[hint - n - 1].key, key) {
+        at = hint
+    } else {
+        let i = find(tb, key, h.seed)
+        if i == MISS { fail h.fail_plain("invalid key to 'next'") }
+        at = n + i.to_u64() + 1
+    }
+    let r = h.entry_from(t, at)
+    if r is .Some(e) { h.tables[t.to_u64()].hint = e.0.to_u32() }
+    r
+}

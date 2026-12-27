@@ -1,254 +1,360 @@
-/// Lua 5.1 table library.
+/// `table`, `math` and `bit`.
 namespace pulse.lua
 
-fn tbl_concat<H>(mut vm: Lua<H>, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    let t = check_table(1u64, "concat", arg_at(args, 0u64))?
-    let sepv = arg_at(args, 1u64)
-    let sep: Vec<u8> = match sepv {
-        .Nil => [],
-        .Str(id) => vm.heap.strs[id.to_u64()].bytes.clone(),
-        .Num(x) => fmt_number(x),
-        _ => fail bad_type(2u64, "concat", "string", sepv),
-    }
-    let i0: i64 = if args.len() > 2u64 && !(args[2] is .Nil) { check_int(vm, 3u64, "concat", args[2])? } else { 1i64 }
-    let j0: i64 = if args.len() > 3u64 && !(args[3] is .Nil) {
-        check_int(vm, 4u64, "concat", args[3])?
-    } else {
-        table_length(vm.heap, t).to_i64()
-    }
-    let out: Vec<u8> = Vec.with_capacity(32u64)
-    if i0 <= j0 {
-        let i = i0
-        while i <= j0 {
-            if i > i0 {
-                out.push_bytes(sep.view_of())
+fn Vm.table_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    match id {
+        0 => vm.table_concat(c)?,
+        // foreach, foreachi
+        1 | 2 => {
+            let t = vm.table_arg(c, 1)?
+            if !(vm.arg(c, 2) is .Func(_)) { fail vm.wrong_type(c, 2, "function") }
+            vm.stack[c.at + 3] = .Nil
+            let f = vm.push_job(.Each, c, Job { end: vm.heap.length(t) }, id - 1)?
+            vm.after_first(vm.each_step(f, .Nil)?)
+        },
+        // getn
+        3 => {
+            let t = vm.table_arg(c, 1)?
+            vm.ret(c, .Num(vm.heap.length(t).to_f64()))
+        },
+        4 => vm.table_insert(c)?,
+        // maxn
+        5 => {
+            let t = vm.table_arg(c, 1)?
+            let most: f64 = 0.0
+            let at: u64 = 0
+            while vm.heap.entry_from(t, at) is .Some((next, k, _)) {
+                if k is .Num(x) && x > most { most = x }
+                at = next
             }
-            let v = table_get(vm.heap, t, Value.Num(i.to_f64()))
-            if vm.heap.memory_limit != 0u64 && out.len() > vm.heap.memory_limit { fail LuaError.Memory }
-            match v {
-                .Str(id) => { let bs = vm.heap.strs[id.to_u64()].bytes.view_of(); out.push_bytes(bs) },
-                .Num(x) => { let nb = fmt_number(x); out.push_bytes(nb.view_of()) },
-                _ => {
-                    let tn = value_type_name(v)
-                    fail LuaError.Fail { msg: "invalid value ($tn) at index $i in table for 'concat'" }
-                },
-            }
-            i += 1i64
-        }
+            vm.heap.work(at / 8)
+            vm.ret(c, .Num(most))
+        },
+        6 => vm.table_remove(c)?,
+        // setn
+        7 => {
+            let _ = vm.table_arg(c, 1)?
+            fail vm.heap.fail("'setn' is obsolete")
+        },
+        _ => {
+            let t = vm.table_arg(c, 1)?
+            if vm.arg(c, 2) is .Nil { vm.stack[c.at + 2] = .Nil }
+            else if !(vm.arg(c, 2) is .Func(_)) { fail vm.wrong_type(c, 2, "function") }
+            vm.writable(t)?
+            let n = vm.heap.length(t)
+            vm.heap.reserve(n * 32)?
+            let from: Vec<Value> = Vec.with_capacity(n)
+            for i in 1..n + 1 { from.push(vm.heap.get_int(t, i)) }
+            let to: Vec<Value> = Vec.with_capacity(n)
+            let f = vm.push_job(.Sort, c, Job { from: move from, to: move to, end: 1, limit: 1 }, t)?
+            vm.after_first(vm.sort_step(f, .Nil)?)
+        },
     }
-    let sid = Heap.alloc_str_vec(mut vm.heap, out)?
-    let res: Vec<Value> = []
-    res.push(Value.Str(sid))
-    let _ = line
-    res
 }
 
-fn tbl_insert<H>(mut vm: Lua<H>, args: [Value]) -> Vec<Value> fails { LuaError } {
-    let t = check_table(1u64, "insert", arg_at(args, 0u64))?
-    if vm.heap.tables[t.to_u64()].readonly { fail LuaError.Readonly }
-    let n = table_length(vm.heap, t).to_i64()
-    let pos: i64 = 0i64
-    let val: Value = Value.Nil
-    if args.len() == 2u64 {
-        pos = n + 1i64
-        val = args[1]
-    } else if args.len() == 3u64 {
-        pos = check_int(vm, 2u64, "insert", args[1])?
-        val = args[2]
-        if pos < 1i64 {
-            fail bad_arg(2u64, "insert", "position out of bounds")
-        }
-    } else {
-        fail LuaError.Fail { msg: "wrong number of arguments to 'insert'" }
-    }
-    let i = n
-    while i >= pos {
-        let v = table_get(vm.heap, t, Value.Num(i.to_f64()))
-        table_set_raw(mut vm.heap, t, Value.Num((i + 1i64).to_f64()), v)?
-        i -= 1i64
-    }
-    table_set_raw(mut vm.heap, t, Value.Num(pos.to_f64()), val)?
-    []
-}
-
-fn tbl_remove<H>(mut vm: Lua<H>, args: [Value]) -> Vec<Value> fails { LuaError } {
-    let t = check_table(1u64, "remove", arg_at(args, 0u64))?
-    if vm.heap.tables[t.to_u64()].readonly { fail LuaError.Readonly }
-    let n = table_length(vm.heap, t).to_i64()
-    let pos: i64 = if args.len() > 1u64 && !(args[1] is .Nil) {
-        check_int(vm, 2u64, "remove", args[1])?
-    } else {
-        n
-    }
-    let out: Vec<Value> = []
-    if n == 0i64 {
-        if pos != 0i64 && pos != 1i64 { fail bad_arg(2u64, "remove", "position out of bounds") }
-        return out
-    }
-    if pos < 1i64 || pos > n {
-        if pos == n + 1i64 {
-            return out
-        }
-        fail bad_arg(2u64, "remove", "position out of bounds")
-    }
-    let removed = table_get(vm.heap, t, Value.Num(pos.to_f64()))
-    let i = pos
-    while i < n {
-        let v = table_get(vm.heap, t, Value.Num((i + 1i64).to_f64()))
-        table_set_raw(mut vm.heap, t, Value.Num(i.to_f64()), v)?
-        i += 1i64
-    }
-    table_set_raw(mut vm.heap, t, Value.Num(n.to_f64()), Value.Nil)?
-    out.push(removed)
-    out
-}
-
-fn tbl_foreach<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32, indexed: bool) -> Vec<Value> fails { LuaError } {
-    let fname = if indexed { "foreachi" } else { "foreach" }
-    let t = check_table(1u64, fname, arg_at(args, 0u64))?
-    let f = arg_at(args, 1u64)
-    let out: Vec<Value> = []
-    if indexed {
-        let n = table_length(vm.heap, t)
-        let i: u64 = 1u64
-        while i <= n {
-            let v = table_get(vm.heap, t, Value.Num(i.to_f64()))
-            let ca: [Value; 2] = [Value.Num(i.to_f64()), v]
-            let av: [Value] = ca
-            let r = call_sync(mut vm, tid, f, av, 1u64, line)?
-            let rv = if r.len() > 0u64 { r[0] } else { Value.Nil }
-            if !(rv is .Nil) { out.push(rv); return out }
-            i += 1u64
-        }
-    } else {
-        let key = Value.Nil
-        loop {
-            match table_next(vm.heap, t, key)? {
-                .None => break,
-                .Some((k, v)) => {
-                    let ca: [Value; 2] = [k, v]
-                    let av: [Value] = ca
-                    let r = call_sync(mut vm, tid, f, av, 1u64, line)?
-                    let rv = if r.len() > 0u64 { r[0] } else { Value.Nil }
-                    if !(rv is .Nil) { out.push(rv); return out }
-                    key = k
-                },
-            }
-        }
-    }
-    out
-}
-
-fn tbl_maxn<H>(vm: Lua<H>, args: [Value]) -> Vec<Value> fails { LuaError } {
-    let t = check_table(1u64, "maxn", arg_at(args, 0u64))?
-    let mx: f64 = 0.0
-    let key = Value.Nil
-    loop {
-        match table_next(vm.heap, t, key)? {
-            .None => break,
-            .Some((k, v)) => {
-                let _ = v
-                match k {
-                    .Num(x) => { if x > mx { mx = x } },
-                    _ => {},
-                }
-                key = k
+fn Vm.table_concat(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let t = vm.table_arg(c, 1)?
+    let sep = if vm.arg(c, 2) is .Nil { vm.heap.intern("") } else { vm.str_arg(c, 2)? }
+    let i = vm.opt_int(c, 3, 1)?
+    let last = if vm.arg(c, 4) is .Nil { vm.heap.length(t).to_i64() } else { vm.int_arg(c, 4)? }
+    let out: Vec<u8> = []
+    while i <= last {
+        let v = vm.heap.get_num(t, i.to_f64())
+        match v {
+            .Str(s) => {
+                vm.heap.reserve(out.len() + vm.heap.bytes(s).len())?
+                out.push_bytes(vm.heap.bytes(s))
+            },
+            .Num(x) => push_number(mut out, x),
+            _ => {
+                let kind = type_name(v)
+                fail vm.heap.fail("invalid value ($kind) at index $i in table for 'concat'")
             },
         }
+        if i == last { break }
+        out.push_bytes(vm.heap.bytes(sep))
+        i += 1
     }
-    let out: Vec<Value> = []
-    out.push(Value.Num(mx))
-    out
+    vm.heap.reserve(out.len())?
+    vm.heap.work(out.len() / 64)
+    vm.ret(c, vm.heap.str_move(move out)?)
 }
 
-fn sort_less<H>(mut vm: Lua<H>, tid: u32, comp: Value, has_comp: bool, a: Value, b: Value, line: u32) -> bool fails { LuaError } {
-    if has_comp {
-        let ca: [Value; 2] = [a, b]
-        let av: [Value] = ca
-        let r = call_sync(mut vm, tid, comp, av, 1u64, line)?
-        let rv = if r.len() > 0u64 { r[0] } else { Value.Nil }
-        return value_truthy(rv)
+fn Vm.table_insert(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let t = vm.table_arg(c, 1)?
+    let n = vm.heap.length(t)
+    if c.n == 2 {
+        vm.writable(t)?
+        vm.heap.set_int(t, n + 1, vm.arg(c, 2))?
+        return .Ret(0)
     }
-    lt_value(mut vm, tid, a, b, line)?
+    if c.n != 3 { fail vm.heap.fail("wrong number of arguments to 'insert'") }
+    let pos = vm.int_arg(c, 2)?
+    // Redis would move every index down to a negative position, which can take forever.
+    if pos < -1_000_000 { fail vm.bad_arg(c, 2, "position out of bounds") }
+    vm.writable(t)?
+    let i = std.num.max(n.to_i64() + 1, pos)
+    vm.heap.work((i - pos).to_u64() / 8)
+    while i > pos {
+        vm.heap.set(t, .Num(i.to_f64()), vm.heap.get_num(t, (i - 1).to_f64()))?
+        i -= 1
+    }
+    vm.heap.set(t, .Num(pos.to_f64()), vm.arg(c, 3))?
+    .Ret(0)
 }
 
-fn sift_down<H>(mut vm: Lua<H>, tid: u32, comp: Value, has_comp: bool, mut arr: Vec<Value>, start: u64, count: u64, line: u32) fails { LuaError } {
-    let root = start
-    loop {
-        let child = root * 2u64 + 1u64
-        if child >= count { break }
-        let swap_i = root
-        if sort_less(mut vm, tid, comp, has_comp, arr[swap_i], arr[child], line)? {
-            swap_i = child
-        }
-        if child + 1u64 < count && sort_less(mut vm, tid, comp, has_comp, arr[swap_i], arr[child + 1u64], line)? {
-            swap_i = child + 1u64
-        }
-        if swap_i == root { break }
-        let tmp = arr[root]
-        arr[root] = arr[swap_i]
-        arr[swap_i] = tmp
-        root = swap_i
+fn Vm.table_remove(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let t = vm.table_arg(c, 1)?
+    let n = vm.heap.length(t)
+    let pos = vm.opt_int(c, 2, n.to_i64())?
+    if pos < 1 || pos > n.to_i64() { return .Ret(0) }
+    vm.writable(t)?
+    let i = pos.to_u64()
+    let gone = vm.heap.get_int(t, i)
+    vm.heap.work((n - i) / 8)
+    while i < n {
+        vm.heap.set_int(t, i, vm.heap.get_int(t, i + 1))?
+        i += 1
     }
+    vm.heap.set_int(t, n, .Nil)?
+    vm.ret(c, gone)
 }
 
-fn tbl_sort<H>(mut vm: Lua<H>, tid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    let t = check_table(1u64, "sort", arg_at(args, 0u64))?
-    if vm.heap.tables[t.to_u64()].readonly { fail LuaError.Readonly }
-    let comp = arg_at(args, 1u64)
-    let has_comp = !(comp is .Nil)
-    if has_comp && !value_is_function(vm, comp) {
-        // allow callable tables via call_sync; don't reject
+/// A merge sort that can wait for each comparison. `at` and `end` are the next values of the left
+/// and right run, `count` is where this pair of runs starts, and `limit` is how long a run is.
+fn Vm.sort_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
+    let base = f.base.to_u64()
+    let order = vm.stack[base + 2]
+    let job = vm.jobs.len() - 1
+    let n = vm.jobs[job].from.len()
+    let i = vm.jobs[job].at
+    let j = vm.jobs[job].end
+    let lo = vm.jobs[job].count
+    let width = vm.jobs[job].limit
+    if !vm.jobs[job].begun { vm.jobs[job].begun = true } else if truthy(v) {
+        vm.jobs[job].to.push(vm.jobs[job].from[j])
+        j += 1
+    } else {
+        vm.jobs[job].to.push(vm.jobs[job].from[i])
+        i += 1
     }
-    let n = table_length(vm.heap, t)
-    if n > 1u64 {
-        let arr: Vec<Value> = Vec.with_capacity(n)
-        let i: u64 = 1u64
-        while i <= n {
-            arr.push(table_get(vm.heap, t, Value.Num(i.to_f64())))
-            i += 1u64
+    let steps: u64 = 0
+    while width < n {
+        let mid = std.num.min(lo + width, n)
+        let hi = std.num.min(lo + width * 2, n)
+        if i < mid && j < hi {
+            let a = vm.jobs[job].from[j]
+            let b = vm.jobs[job].from[i]
+            let call = order
+            if order is .Nil {
+                steps += 1
+                if vm.heap.less(a, b, false) is .Some(less) {
+                    vm.jobs[job].to.push(if less { a } else { b })
+                    if less { j += 1 } else { i += 1 }
+                    continue
+                }
+                if type_name(a) == type_name(b) { call = vm.shared_meta(a, b, vm.names.lt) }
+                if call is .Nil {
+                    let msg = vm.compare_error(a, b)
+                    fail vm.heap.fail_plain(msg)
+                }
+            }
+            vm.heap.work(steps / 8)
+            vm.jobs[job].at = i
+            vm.jobs[job].end = j
+            vm.jobs[job].count = lo
+            vm.jobs[job].limit = width
+            vm.stack[base + 3] = call
+            vm.stack[base + 4] = a
+            vm.stack[base + 5] = b
+            return .Call(Args { at: base + 3, n: 2, want: 2 })
         }
-        // heapsort
-        let start = n / 2u64
-        loop {
-            if start == 0u64 { break }
-            start -= 1u64
-            sift_down(mut vm, tid, comp, has_comp, mut arr, start, n, line)?
+        while i < mid {
+            vm.jobs[job].to.push(vm.jobs[job].from[i])
+            i += 1
         }
-        let end = n - 1u64
-        while end > 0u64 {
-            let tmp = arr[0u64]
-            arr[0u64] = arr[end]
-            arr[end] = tmp
-            sift_down(mut vm, tid, comp, has_comp, mut arr, 0u64, end, line)?
-            end -= 1u64
+        while j < hi {
+            vm.jobs[job].to.push(vm.jobs[job].from[j])
+            j += 1
         }
-        let k: u64 = 0u64
-        while k < n {
-            table_set_raw(mut vm.heap, t, Value.Num((k + 1u64).to_f64()), arr[k])?
-            k += 1u64
+        lo = hi
+        if lo >= n {
+            std.mem.swap(mut vm.jobs[job].from, mut vm.jobs[job].to)
+            vm.jobs[job].to.clear()
+            lo = 0
+            width *= 2
         }
+        i = lo
+        j = std.num.min(lo + width, n)
     }
-    []
+    vm.heap.work((steps + n) / 8)
+    let sorted = std.mem.take(mut vm.jobs[job].from)
+    let i2: u64 = 1
+    for x in sorted {
+        vm.heap.set_int(f.x, i2, x)?
+        i2 += 1
+    }
+    .Ret(0)
 }
 
-pub fn table_call<H>(mut vm: Lua<H>, tid: u32, nid: u32, args: [Value], line: u32) -> Vec<Value> fails { LuaError } {
-    if nid == NID_TBL_CONCAT { return tbl_concat(mut vm, args, line)? }
-    if nid == NID_TBL_INSERT { return tbl_insert(mut vm, args)? }
-    if nid == NID_TBL_REMOVE { return tbl_remove(mut vm, args)? }
-    if nid == NID_TBL_FOREACH { return tbl_foreach(mut vm, tid, args, line, false)? }
-    if nid == NID_TBL_FOREACHI { return tbl_foreach(mut vm, tid, args, line, true)? }
-    if nid == NID_TBL_MAXN { return tbl_maxn(vm, args)? }
-    if nid == NID_TBL_GETN {
-        let t = check_table(1u64, "getn", arg_at(args, 0u64))?
-        let out: Vec<Value> = []
-        out.push(Value.Num(table_length(vm.heap, t).to_f64()))
-        return out
+/// The generator behind `math.random`: the 48-bit one of POSIX.
+fn Vm.random_unit(mut vm: Vm) -> f64 {
+    vm.random = vm.random.wrapping_mul(0x5_deec_e66d).wrapping_add(11) & 0xffff_ffff_ffff
+    ((vm.random >> 17) % 2_147_483_647).to_f64() / 2_147_483_647.0
+}
+
+fn Vm.math_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    // random
+    if id == 22 {
+        let r = vm.random_unit()
+        if c.n == 0 { return vm.ret(c, .Num(r)) }
+        if c.n > 2 { fail vm.heap.fail("wrong number of arguments") }
+        let low: f64 = 1.0
+        let high = vm.int_arg(c, 1)?.to_i32().to_f64()
+        if c.n == 2 {
+            low = high
+            high = vm.int_arg(c, 2)?.to_i32().to_f64()
+        }
+        if low > high { fail vm.bad_arg(c, c.n, "interval is empty") }
+        return vm.ret(c, .Num(std.f64.floor(r * (high - low + 1.0)) + low))
     }
-    if nid == NID_TBL_SETN {
-        let _ = check_table(1u64, "setn", arg_at(args, 0u64))?
-        fail LuaError.Fail { msg: "'setn' is obsolete" }
+    let x = vm.num_arg(c, 1)?
+    let r: f64 = match id {
+        0 => x.abs(),
+        1 => std.f64.acos(x),
+        2 => std.f64.asin(x),
+        3 => std.f64.atan2(x, vm.num_arg(c, 2)?),
+        4 => std.f64.atan(x),
+        5 => std.f64.ceil(x),
+        6 => std.f64.cosh(x),
+        7 => std.f64.cos(x),
+        8 => x / (std.f64.PI / 180.0),
+        9 => std.f64.exp(x),
+        10 => std.f64.floor(x),
+        11 | 18 => remainder(x, vm.num_arg(c, 2)?),
+        12 => {
+            let (m, e) = split_exponent(x)
+            vm.stack[c.at] = .Num(m)
+            vm.stack[c.at + 1] = .Num(e.to_f64())
+            return .Ret(2)
+        },
+        13 => scale(x, vm.int_arg(c, 2)?),
+        14 => std.f64.log10(x),
+        15 => std.f64.ln(x),
+        16 | 17 => {
+            let best = x
+            for i in 2..c.n + 1 {
+                let y = vm.num_arg(c, i)?
+                if id == 16 && y > best || id == 17 && y < best { best = y }
+            }
+            best
+        },
+        19 => {
+            let whole = std.f64.trunc(x)
+            vm.stack[c.at] = .Num(whole)
+            vm.stack[c.at + 1] = .Num(if x.abs() == std.f64.INFINITY { std.f64.copysign(0.0, x) } else { x - whole })
+            return .Ret(2)
+        },
+        20 => std.f64.pow(x, vm.num_arg(c, 2)?),
+        21 => x * (std.f64.PI / 180.0),
+        23 => {
+            let seed = to_int(x).to_i32().to_u32().to_u64()
+            vm.random = (seed << 16) + 0x330e
+            return .Ret(0)
+        },
+        24 => std.f64.sinh(x),
+        25 => std.f64.sin(x),
+        26 => std.f64.sqrt(x),
+        27 => std.f64.tanh(x),
+        _ => std.f64.tan(x),
     }
-    if nid == NID_TBL_SORT { return tbl_sort(mut vm, tid, args, line)? }
-    []
+    vm.ret(c, .Num(r))
+}
+
+/// What is left of a after taking b away a whole number of times, exactly. The sign is that of a.
+fn remainder(a: f64, b: f64) -> f64 {
+    let x = a.abs()
+    let y = b.abs()
+    if !(x < std.f64.INFINITY) || !(y > 0.0) { return std.f64.NAN }
+    if x < y { return a }
+    // Take away y times a power of two, the largest that fits, until it's less than y.
+    while x >= y {
+        let (_, ex) = split_exponent(x)
+        let (_, ey) = split_exponent(y)
+        let part = scale(y, ex - ey)
+        if part > x { part = part / 2.0 }
+        x = x - part
+    }
+    std.f64.copysign(x, a)
+}
+
+/// x = m * 2^e with 0.5 <= |m| < 1.
+fn split_exponent(x: f64) -> (f64, i64) {
+    if x == 0.0 || x - x != 0.0 { return (x, 0) }
+    let bits = x.to_bits()
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    if e == 0 {
+        let (m, f) = split_exponent(x * 18014398509481984.0)
+        return (m, f - 54)
+    }
+    (std.f64.from_bits((bits & 0x800f_ffff_ffff_ffff) | 0x3fe0_0000_0000_0000), e - 1022)
+}
+
+/// x * 2^e
+fn scale(x: f64, e: i64) -> f64 {
+    let n = std.num.clamp(e, -2200, 2200)
+    let v = x
+    while n > 1000 {
+        v = v * std.f64.pow(2.0, 1000.0)
+        n -= 1000
+    }
+    while n < -1000 {
+        v = v * std.f64.pow(2.0, -1000.0)
+        n += 1000
+    }
+    v * std.f64.pow(2.0, n.to_f64())
+}
+
+/// A number as 32 bits, rounded and wrapped as the BitOp library does.
+fn to_bits(x: f64) -> u32 { (x + 6755399441055744.0).to_bits().to_u32() }
+
+fn Vm.bits_arg(mut vm: Vm, c: Args, i: u64) -> u32 fails { Raise } { to_bits(vm.num_arg(c, i)?) }
+
+fn Vm.bit_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    let x = vm.bits_arg(c, 1)?
+    let r: u32 = match id {
+        1 | 3 | 5 => {
+            let all = x
+            for i in 2..c.n + 1 {
+                let y = vm.bits_arg(c, i)?
+                all = match id { 1 => all & y, 3 => all | y, _ => all ^ y }
+            }
+            all
+        },
+        2 => ~x,
+        4 => (x << 24) | ((x & 0xff00) << 8) | ((x >> 8) & 0xff00) | (x >> 24),
+        10 => x,
+        11 => {
+            let n: i64 = if c.n < 2 { 8 } else { vm.bits_arg(c, 2)?.to_i32().to_i64() }
+            let upper = n < 0
+            let digits = std.num.min(if upper { -n } else { n }, 8).to_u64()
+            let out: Vec<u8> = []
+            for i in 0..digits {
+                let d = ((x >> ((digits - 1 - i) * 4).to_u32()) & 15).to_u8()
+                out.push(if d < 10 { '0' + d } else if upper { 'A' + (d - 10) } else { 'a' + (d - 10) })
+            }
+            return vm.ret(c, .Str(vm.heap.intern(out)))
+        },
+        _ => {
+            let n = vm.bits_arg(c, 2)? & 31
+            match id {
+                0 => (x.to_i32() >> n.to_i32()).to_u32(),
+                6 => x << n,
+                7 => x.rotate_left(n),
+                8 => x.rotate_right(n),
+                _ => x >> n,
+            }
+        },
+    }
+    vm.ret(c, .Num(r.to_i32().to_f64()))
 }

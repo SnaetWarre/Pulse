@@ -1,79 +1,108 @@
+/// Runs a Lua script from standard input, for `tests/lua_diff.py` and for measuring.
+///
+/// With the argument `--many`, the input is a list of scripts separated by lines of `---`, and each
+/// result is followed by such a line.
 namespace luacli
 
-@derive(Copy)
-struct Host {}
+fn put(mut out: std.bytes.Bytes, vm: pulse.lua.Vm, v: pulse.lua.Value) {
+    match v {
+        .Nil | .Cell(_) => out.push_str("nil"),
+        .Bool(b) => out.push_str(if b { ":1" } else { "nil" }),
+        .Num(x) => out.push_str(":${pulse.lua.to_int(x)}"),
+        .Str(s) => out.push_bytes(vm.heap.bytes(s)),
+        .Table(t) => {
+            let e = vm.heap.get(t, vm.heap.lookup("err"))
+            if e is .Str(s) {
+                out.push_str("-")
+                out.push_bytes(vm.heap.bytes(s))
+                return
+            }
+            let o = vm.heap.get(t, vm.heap.lookup("ok"))
+            if o is .Str(s) {
+                out.push_str("+")
+                out.push_bytes(vm.heap.bytes(s))
+                return
+            }
+            out.push_str("[")
+            let i: u64 = 1
+            loop {
+                let x = vm.heap.get_int(t, i)
+                if x is .Nil { break }
+                if i > 1 { out.push_str(", ") }
+                put(mut out, vm, x)
+                i += 1
+            }
+            out.push_str("]")
+        },
+        _ => out.push_str("nil"),
+    }
+}
 
-fn host_hook(mut h: Host, mut heap: pulse.lua.Heap, id: u32, move args: Vec<pulse.lua.Value>) -> Vec<pulse.lua.Value> {
-    let _ = h
-    let _ = heap
-    let _ = id
-    let _ = args
-    let out: Vec<pulse.lua.Value> = []
+fn run(mut vm: pulse.lua.Vm, src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let ready = try {
+        let f = vm.load(src, "user_script")?
+        vm.start(f, [])?
+        true
+    } catch { pulse.lua.Raise {} => false }
+    if !ready {
+        out.push_str("-ERR ")
+        if vm.heap.err is .Str(s) { out.push_bytes(vm.heap.bytes(s)) }
+        return out
+    }
+    let steps: u64 = 0
+    loop {
+        match vm.run() {
+            .Done(n) => {
+                if n == 0 { out.push_str("nil") } else { put(mut out, vm, vm.stack[0]) }
+                break
+            },
+            .Tick => {
+                steps += 1
+                if steps > 200_000 {
+                    out.push_str("TIMEOUT")
+                    break
+                }
+            },
+            .Failed => {
+                out.push_str("-ERR ")
+                match vm.heap.err {
+                    .Str(s) => out.push_bytes(vm.heap.bytes(s)),
+                    .Table(_) => {
+                        out.clear()
+                        put(mut out, vm, vm.heap.err)
+                    },
+                    v => put(mut out, vm, v),
+                }
+                break
+            },
+            .Host { .. } => break,
+        }
+    }
+    vm.stop()
     out
 }
 
-fn step_hook(mut h: Host, n: u64) -> bool {
-    let _ = h
-    let _ = n
-    true
-}
-
-fn clock_hook() -> f64 { 0.0 }
-
-fn write_bytes(b: [u8]) -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(b)?
-        0
-    } catch {
-        std.sys.IoError { .. } => 1
-    }
-}
-
-pub fn main() -> u8 needs { std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let buf = std.bytes.Bytes.new()
-    try {
-        while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
-    } catch {
-        std.sys.IoError { .. } => return 1
+    try { while std.sys.Stdio.read_in(mut buf)? > 0 {} } catch { std.sys.IoError { .. } => return 1 }
+    let vm = try { pulse.lua.Vm.new(5)? } catch { pulse.lua.Raise {} => return 1 }
+    vm.seal()
+    let many = false
+    for a in std.os.args() { if a == "--many" { many = true } }
+    let all: [u8] = buf
+    let from: u64 = 0
+    let i: u64 = 0
+    while many && i < all.len() {
+        if all.len() - i >= 5 && all[i..i + 5].eq("\n---\n") {
+            let text = run(mut vm, all[from..i])
+            text.push_str("\n---\n")
+            try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
+            i += 5
+            from = i
+        } else { i += 1 }
     }
-    let src = buf.into_vec()
-    let vm0: Result<pulse.lua.Lua<Host>, pulse.lua.LuaError> = try {
-        .Ok(pulse.lua.Lua.new(move Host {}, host_hook, step_hook, clock_hook)?)
-    } catch { e => .Err(e) }
-    let vm = match vm0 { .Ok(v) => v, .Err(_) => return 1 }
-    let ol: Result<(), pulse.lua.LuaError> = try { pulse.lua.open_libs(mut vm)?; .Ok(()) } catch { e => .Err(e) }
-    match ol { .Ok(_) => {}, .Err(_) => return 1 }
-    let er: Result<Vec<pulse.lua.Value>, pulse.lua.LuaError> = try {
-        .Ok(pulse.lua.Lua.eval(mut vm, src.view_of(), "user_script", [])?)
-    } catch {
-        pulse.lua.SyntaxError.Message { line, msg } => {
-            let text = "user_script:$line: $msg"
-            return write_bytes(text)
-        },
-        e => .Err(e),
-    }
-    match er {
-        .Err(e) => {
-            match pulse.lua.Lua.error_bytes(vm, e) {
-                .Some(bs) => write_bytes(bs.view_of()),
-                .None => write_bytes(b"RUNTIME_ERROR"),
-            }
-        },
-        .Ok(res) => {
-            if res.len() == 0u64 { return 0u8 }
-            match res[0] {
-                .Str(id) => {
-                    let bs = pulse.lua.str_bytes(vm.heap, id)
-                    write_bytes(bs)
-                },
-                .Num(x) => {
-                    let nb = pulse.lua.fmt_number(x)
-                    write_bytes(nb.view_of())
-                },
-                .Bool(b) => { if b { write_bytes(b"true") } else { write_bytes(b"false") } },
-                .Nil => write_bytes(b"nil"),
-                _ => write_bytes(b"<value>"),
-            }
-        },
-    }
+    let text = run(mut vm, all[from..all.len()])
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
+    0
 }

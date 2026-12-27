@@ -1,0 +1,290 @@
+/// Numbers as text, the way C prints and reads them.
+namespace pulse.lua
+
+/// The significant digits of a finite x > 0 and the exponent of the first one.
+struct Digits { text: Vec<u8>, exp: i64 }
+
+/// Rounds to `n` significant digits. A tie goes to the even digit, as in glibc.
+fn digits_of(x: f64, n: u64) -> Digits {
+    let sci = std.text.fmt_f64_sci(x, n - 1)
+    let b: [u8] = sci
+    let text: Vec<u8> = Vec.with_capacity(n + 1)
+    let i: u64 = 0
+    while i < b.len() && b[i] != 'e' {
+        if b[i] != '.' { text.push(b[i]) }
+        i += 1
+    }
+    i += 1
+    let neg = i < b.len() && b[i] == '-'
+    let exp: i64 = 0
+    while i < b.len() {
+        if b[i] >= '0' && b[i] <= '9' { exp = exp * 10 + (b[i] - '0').to_i64() }
+        i += 1
+    }
+    if neg { exp = -exp }
+    if n <= 17 && (text[n - 1] - '0') % 2 == 1 && is_tie(x, n) {
+        // The library rounds a tie up. The digit was even before that.
+        text[n - 1] -= 1
+    }
+    Digits { text: move text, exp }
+}
+
+/// True when x lies exactly between two numbers of `n` digits.
+fn is_tie(x: f64, n: u64) -> bool {
+    let short = ""
+    std.text.push_f64_shortest_compact(mut short, x)
+    let b: [u8] = short
+    let count: u64 = 0
+    let last: u8 = 0
+    let zeros: u64 = 0
+    for c in b {
+        if c == 'e' { break }
+        if c < '0' || c > '9' { continue }
+        if c == '0' {
+            if count > 0 { zeros += 1 }
+            continue
+        }
+        count += zeros + 1
+        zeros = 0
+        last = c
+    }
+    if count != n + 1 || last != '5' { return false }
+    let exact = std.text.fmt_f64_sci(x, 60)
+    let e: [u8] = exact
+    let seen: u64 = 0
+    for c in e {
+        if c == 'e' { break }
+        if c == '.' || c == '-' { continue }
+        seen += 1
+        if seen > n + 1 && c != '0' { return false }
+    }
+    true
+}
+
+fn push_exp(mut out: Vec<u8>, exp: i64, upper: bool) {
+    out.push(if upper { 'E' } else { 'e' })
+    out.push(if exp < 0 { '-' } else { '+' })
+    let e = (if exp < 0 { -exp } else { exp }).to_u64()
+    if e >= 100 { out.push('0' + (e / 100).to_u8()) }
+    out.push('0' + (e / 10 % 10).to_u8())
+    out.push('0' + (e % 10).to_u8())
+}
+
+/// inf and nan. False for a finite number.
+fn push_special(mut out: Vec<u8>, x: f64, upper: bool) -> bool {
+    if x - x == 0.0 { return false }
+    if std.f64.copysign(1.0, x) < 0.0 { out.push('-') }
+    if x != x { out.push_bytes(if upper { b"NAN" } else { b"nan" }) } else { out.push_bytes(if upper { b"INF" } else { b"inf" }) }
+    true
+}
+
+/// `%.<prec>g`. `keep` keeps trailing zeros, as the flag `#` does.
+pub fn push_g(mut out: Vec<u8>, x: f64, prec: u64, upper: bool, keep: bool) {
+    if push_special(mut out, x, upper) { return }
+    if std.f64.copysign(1.0, x) < 0.0 { out.push('-') }
+    let n = std.num.max(prec, 1)
+    let a = x.abs()
+    if a == 0.0 {
+        out.push('0')
+        if keep && n > 1 {
+            out.push('.')
+            for _ in 1..n { out.push('0') }
+        }
+        return
+    }
+    let d = digits_of(a, n)
+    let len = d.text.len()
+    if !keep { while len > 1 && d.text[len - 1] == '0' { len -= 1 } }
+    let t: [u8] = d.text[0..len]
+    if d.exp < -4 || d.exp >= n.to_i64() {
+        out.push(t[0])
+        if len > 1 {
+            out.push('.')
+            out.push_bytes(t[1..len])
+        }
+        push_exp(mut out, d.exp, upper)
+        return
+    }
+    if d.exp < 0 {
+        out.push_bytes(b"0.")
+        for _ in 1..(-d.exp).to_u64() { out.push('0') }
+        out.push_bytes(t)
+        return
+    }
+    let whole = d.exp.to_u64() + 1
+    if len <= whole {
+        out.push_bytes(t)
+        for _ in len..whole { out.push('0') }
+        return
+    }
+    out.push_bytes(t[0..whole])
+    out.push('.')
+    out.push_bytes(t[whole..len])
+}
+
+/// `%.<prec>e`
+pub fn push_e(mut out: Vec<u8>, x: f64, prec: u64, upper: bool) {
+    if push_special(mut out, x, upper) { return }
+    if std.f64.copysign(1.0, x) < 0.0 { out.push('-') }
+    let a = x.abs()
+    let d = if a == 0.0 { Digits { text: std.Vec.filled(prec + 1, '0'), exp: 0 } } else { digits_of(a, prec + 1) }
+    out.push(d.text[0])
+    if prec > 0 {
+        out.push('.')
+        out.push_bytes(d.text[1..prec + 1])
+    }
+    push_exp(mut out, d.exp, upper)
+}
+
+/// `%.<prec>f`
+pub fn push_f(mut out: Vec<u8>, x: f64, prec: u64, upper: bool) {
+    if push_special(mut out, x, upper) { return }
+    if std.f64.copysign(1.0, x) < 0.0 { out.push('-') }
+    out.push_bytes(std.text.fmt_f64_fixed_ties_even(x.abs(), prec))
+}
+
+pub fn push_int(mut out: Vec<u8>, n: i64) {
+    let buf: [u8; 20] = [0; 20]
+    let i: u64 = 20
+    // The lowest i64 has no positive twin.
+    let u = if n < 0 { n.cast_unsigned().wrapping_neg() } else { n.to_u64() }
+    loop {
+        i -= 1
+        buf[i] = '0' + (u % 10).to_u8()
+        u = u / 10
+        if u == 0 { break }
+    }
+    if n < 0 { out.push('-') }
+    out.push_bytes(buf[i..20])
+}
+
+/// A number as `tostring` shows it: `%.14g`.
+pub fn push_number(mut out: Vec<u8>, x: f64) {
+    if x > -1e14 && x < 1e14 {
+        let n = x.to_i64()
+        if n.to_f64() == x && (n != 0 || std.f64.copysign(1.0, x) > 0.0) {
+            push_int(mut out, n)
+            return
+        }
+    }
+    push_g(mut out, x, 14, false, false)
+}
+
+fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+fn hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 16 }
+}
+
+/// Reads a whole string as a number, with spaces around it, as `strtod` would.
+pub fn parse_number(s: [u8]) -> Option<f64> {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && is_space(s[i]) { i += 1 }
+    while n > i && is_space(s[n - 1]) { n -= 1 }
+    if i == n { return .None }
+    let neg = s[i] == '-'
+    if neg || s[i] == '+' { i += 1 }
+    if i == n { return .None }
+    let body: [u8] = s[i..n]
+    let len = body.len()
+    // Short whole numbers are most of what scripts convert.
+    if len <= 15 {
+        let v: u64 = 0
+        let j: u64 = 0
+        while j < len && body[j] >= '0' && body[j] <= '9' {
+            v = v * 10 + (body[j] - '0').to_u64()
+            j += 1
+        }
+        if j == len { return .Some(if neg { -(v.to_f64()) } else { v.to_f64() }) }
+    }
+    let v: f64 = 0.0
+    if len > 2 && body[0] == '0' && (body[1] | 32) == 'x' {
+        let .Some(x) = parse_hex(body[2..len]) else { return .None }
+        v = x
+    } else if (body[0] | 32) == 'i' || (body[0] | 32) == 'n' {
+        if same_word(body, b"inf") || same_word(body, b"infinity") { v = std.f64.INFINITY }
+        else if same_word(body, b"nan") { v = std.f64.NAN }
+        else { return .None }
+    } else {
+        let digits = false
+        let e = false
+        let dot = false
+        let j: u64 = 0
+        while j < len {
+            let c = body[j]
+            if c >= '0' && c <= '9' { digits = true }
+            else if c == '.' && !dot && !e { dot = true }
+            else if (c | 32) == 'e' && digits && !e {
+                e = true
+                digits = false
+                if j + 1 < len && (body[j + 1] == '-' || body[j + 1] == '+') { j += 1 }
+            } else { return .None }
+            j += 1
+        }
+        if !digits { return .None }
+        let .Some(x) = read_double(body) else { return .None }
+        v = x
+    }
+    .Some(if neg { -v } else { v })
+}
+
+fn read_double(b: [u8]) -> Option<f64> { try { .Some(std.num.parse_f64_bytes(b)?) } catch { std.Malformed { .. } => .None } }
+
+fn same_word(b: [u8], word: [u8]) -> bool {
+    if b.len() != word.len() { return false }
+    for i in 0..b.len() { if (b[i] | 32) != word[i] { return false } }
+    true
+}
+
+/// Hexadecimal digits with an optional fraction and binary exponent.
+fn parse_hex(s: [u8]) -> Option<f64> {
+    let v: f64 = 0.0
+    let i: u64 = 0
+    let any = false
+    let scale: f64 = 1.0
+    while i < s.len() && hex_digit(s[i]) < 16 {
+        v = v * 16.0 + hex_digit(s[i]).to_f64()
+        any = true
+        i += 1
+    }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        while i < s.len() && hex_digit(s[i]) < 16 {
+            scale = scale / 16.0
+            v = v + hex_digit(s[i]).to_f64() * scale
+            any = true
+            i += 1
+        }
+    }
+    if !any { return .None }
+    if i < s.len() && (s[i] | 32) == 'p' {
+        i += 1
+        let neg = i < s.len() && s[i] == '-'
+        if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+        if i == s.len() { return .None }
+        let e: i64 = 0
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+            if e < 10_000 { e = e * 10 + (s[i] - '0').to_i64() }
+            i += 1
+        }
+        v = v * std.f64.pow(2.0, (if neg { -e } else { e }).to_f64())
+    }
+    if i == s.len() { .Some(v) } else { .None }
+}
+
+/// The number a value stands for in arithmetic: strings count when they look like one.
+@inline
+pub fn Heap.number(h: Heap, v: Value) -> Option<f64> {
+    match v {
+        .Num(x) => .Some(x),
+        .Str(id) => parse_number(h.bytes(id)),
+        _ => .None,
+    }
+}
+
+/// `a % b` as Lua defines it: the result has the sign of b.
+@inline(always)
+pub fn modulo(a: f64, b: f64) -> f64 { a - std.f64.floor(a / b) * b }

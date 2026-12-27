@@ -1,0 +1,389 @@
+/// The memory of a script: pools of strings, tables, functions and captured locals.
+///
+/// Nothing here frees an object by itself. `Vm.collect` marks what is in use and calls the
+/// `sweep_*` functions, and it only runs between two instructions, so native code can hold ids.
+namespace pulse.lua
+
+pub struct Heap {
+    pub strs: Vec<StrObj>
+    pub tables: Vec<TableObj>
+    pub funcs: Vec<FuncObj>
+    pub cells: Vec<CellObj>
+    priv free_str: u32
+    priv free_tables: Vec<u32>
+    priv free_funcs: Vec<u32>
+    priv free_cells: Vec<u32>
+    /// Heads of the lists of strings with the same hash. The length is a power of two.
+    priv buckets: Vec<u32>
+    priv live_strs: u64
+    priv seed: u64
+    /// Bytes in use, counted by hand.
+    pub used: u64
+    /// Collect once `used` is above this.
+    pub threshold: u64
+    /// A script that needs more gets an error.
+    pub limit: u64
+    /// Steps left until the VM asks the host whether to go on. Slow work takes extra steps.
+    pub fuel: i64
+    /// The error that is on its way.
+    pub err: Value
+    /// The message in `err` still needs the position of the running function in front.
+    pub err_at: bool
+}
+
+pub const DEFAULT_LIMIT: u64 = 536_870_912
+const MIN_THRESHOLD: u64 = 1_048_576
+const STR_COST: u64 = 64
+const TABLE_COST: u64 = 96
+const FUNC_COST: u64 = 64
+const CELL_COST: u64 = 32
+
+pub fn Heap.new(seed: u64) -> Heap {
+    let h = Heap {
+        strs: [],
+        tables: [],
+        funcs: [],
+        cells: [],
+        free_str: NONE,
+        free_tables: [],
+        free_funcs: [],
+        free_cells: [],
+        buckets: [NONE; 256].to_vec(),
+        live_strs: 0,
+        seed,
+        used: 0,
+        threshold: MIN_THRESHOLD,
+        limit: DEFAULT_LIMIT,
+        fuel: 0,
+        err: .Nil,
+        err_at: false,
+    }
+    // Index 0 means "none" everywhere.
+    h.strs.push(StrObj { bytes: [], hash: 0, next: NONE, mark: .Free })
+    h.tables.push(blank_table())
+    h.funcs.push(FuncObj { native: NONE, proto: NONE, ups: [], bound: .Nil, mark: .Free })
+    h.cells.push(CellObj { value: .Nil, mark: .Free })
+    h
+}
+
+fn blank_table() -> TableObj {
+    TableObj { array: [], nodes: [], slots: [], room: 0, meta: NONE, hint: 0, readonly: false, mark: .Free }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+
+/// Raises `msg` with the position of the caller in front, as `luaL_error` does.
+@cold
+pub fn Heap.fail(mut h: Heap, msg: str) -> Raise {
+    h.err = h.message(msg)
+    h.err_at = true
+    Raise {}
+}
+
+/// Raises `msg` as it is.
+@cold
+pub fn Heap.fail_plain(mut h: Heap, msg: str) -> Raise {
+    h.err = h.message(msg)
+    h.err_at = false
+    Raise {}
+}
+
+/// Raises any value.
+@cold
+pub fn Heap.throw(mut h: Heap, v: Value) -> Raise {
+    h.err = v
+    h.err_at = false
+    Raise {}
+}
+
+/// Text for an error message. It is short, so it may go over the limit.
+fn Heap.message(mut h: Heap, text: str) -> Value { .Str(h.intern(text)) }
+
+/// Fails when `more` bytes don't fit.
+@inline(always)
+pub fn Heap.reserve(mut h: Heap, more: u64) fails { Raise } {
+    if more > h.limit || h.used > h.limit - more { fail h.fail_plain("not enough memory") }
+}
+
+@inline(always)
+pub fn Heap.wants_gc(h: Heap) -> bool { h.used > h.threshold }
+
+/// Takes steps for work that depends on the size of its input.
+@inline(always)
+pub fn Heap.work(mut h: Heap, units: u64) { h.fuel -= std.num.min(units, 1_000_000_000).to_i64() }
+
+// ---------------------------------------------------------------------------
+// Strings
+
+@inline(always)
+fn fold(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
+
+/// The seed is secret, because the strings come from clients.
+fn hash_bytes(b: [u8], seed: u64) -> u32 {
+    let n = b.len()
+    let h = seed ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let i: u64 = 0
+    while i + 16 <= n {
+        h = fold(std.bytes.load_u64_le(b, i) ^ h, std.bytes.load_u64_le(b, i + 8) ^ 0xe703_7ed1_a0b4_28db ^ seed)
+        i += 16
+    }
+    let x: u64 = 0
+    let y: u64 = 0
+    if i + 8 <= n {
+        x = std.bytes.load_u64_le(b, i)
+        i += 8
+    }
+    while i < n {
+        y = (y << 8) | b[i].to_u64()
+        i += 1
+    }
+    let r = fold(x ^ h, y ^ 0x8ebc_6af0_9c88_c6e3 ^ seed)
+    (r ^ (r >> 32)).to_u32()
+}
+
+/// The id of the string with these bytes, without a check of the limit.
+pub fn Heap.intern(mut h: Heap, b: [u8]) -> u32 {
+    let hash = hash_bytes(b, h.seed)
+    let at = hash.to_u64() & (h.buckets.len() - 1)
+    let id = h.buckets[at]
+    while id != NONE {
+        let s = h.strs[id.to_u64()]
+        if s.hash == hash && s.bytes.view_of().eq(b) { return id }
+        id = s.next
+    }
+    let own: Vec<u8> = Vec.with_capacity(b.len())
+    own.push_bytes(b)
+    h.add_str(move own, hash)
+}
+
+fn Heap.add_str(mut h: Heap, move own: Vec<u8>, hash: u32) -> u32 {
+    if h.live_strs >= h.buckets.len() { h.grow_buckets() }
+    h.live_strs += 1
+    h.used += STR_COST + own.len()
+    let at = hash.to_u64() & (h.buckets.len() - 1)
+    let next = h.buckets[at]
+    let id = h.free_str
+    if id != NONE {
+        h.free_str = h.strs[id.to_u64()].next
+        h.strs[id.to_u64()] = StrObj { bytes: move own, hash, next, mark: .White }
+    } else {
+        id = h.strs.len().to_u32()
+        h.strs.push(StrObj { bytes: move own, hash, next, mark: .White })
+    }
+    h.buckets[at] = id
+    id
+}
+
+fn Heap.grow_buckets(mut h: Heap) {
+    let size = h.buckets.len() * 2
+    let fresh: Vec<u32> = Vec.with_capacity(size)
+    for _ in 0..size { fresh.push(NONE) }
+    for i in 1..h.strs.len() {
+        if h.strs[i].mark == .Free { continue }
+        let at = h.strs[i].hash.to_u64() & (size - 1)
+        h.strs[i].next = fresh[at]
+        fresh[at] = i.to_u32()
+    }
+    h.buckets = move fresh
+}
+
+pub fn Heap.str(mut h: Heap, b: [u8]) -> Value fails { Raise } {
+    h.reserve(b.len() + STR_COST)?
+    .Str(h.intern(b))
+}
+
+/// Like `str`, but keeps the buffer when the string is new.
+pub fn Heap.str_move(mut h: Heap, move b: Vec<u8>) -> Value fails { Raise } {
+    h.reserve(b.len() + STR_COST)?
+    if b.len() < 256 { return .Str(h.intern(b)) }
+    let hash = hash_bytes(b, h.seed)
+    let id = h.buckets[hash.to_u64() & (h.buckets.len() - 1)]
+    while id != NONE {
+        let s = h.strs[id.to_u64()]
+        if s.hash == hash && s.bytes.view_of().eq(b) { return .Str(id) }
+        id = s.next
+    }
+    .Str(h.add_str(move b, hash))
+}
+
+@inline(always)
+pub fn Heap.bytes(h: Heap, id: u32) -> [u8] from { h } { h.strs[id.to_u64()].bytes.view_of() }
+
+/// The string with these bytes, or nil if there is none. A table without it can't have the key.
+pub fn Heap.lookup(h: Heap, b: [u8]) -> Value {
+    let hash = hash_bytes(b, h.seed)
+    let id = h.buckets[hash.to_u64() & (h.buckets.len() - 1)]
+    while id != NONE {
+        let s = h.strs[id.to_u64()]
+        if s.hash == hash && s.bytes.view_of().eq(b) { return .Str(id) }
+        id = s.next
+    }
+    .Nil
+}
+
+// ---------------------------------------------------------------------------
+// Tables, functions and cells
+
+pub fn Heap.table(mut h: Heap, array: u64, fields: u64) -> u32 fails { Raise } {
+    h.reserve(TABLE_COST)?
+    h.used += TABLE_COST
+    let id: u32 = NONE
+    if h.free_tables.len() > 0 {
+        id = h.free_tables.pop() ?? NONE
+        h.tables[id.to_u64()].mark = .White
+    } else {
+        id = h.tables.len().to_u32()
+        let t = blank_table()
+        t.mark = .White
+        h.tables.push(move t)
+    }
+    if array > 0 || fields > 0 { h.resize(id, array, fields)? }
+    id
+}
+
+pub fn Heap.closure(mut h: Heap, proto: u32, move ups: Vec<u32>) -> u32 fails { Raise } {
+    let cost = FUNC_COST + ups.len() * 4
+    h.reserve(cost)?
+    h.used += cost
+    h.add_func(FuncObj { native: NONE, proto, ups: move ups, bound: .Nil, mark: .White })
+}
+
+pub fn Heap.native(mut h: Heap, id: u32, bound: Value) -> u32 fails { Raise } {
+    h.reserve(FUNC_COST)?
+    h.used += FUNC_COST
+    h.add_func(FuncObj { native: id, proto: NONE, ups: [], bound, mark: .White })
+}
+
+fn Heap.add_func(mut h: Heap, move f: FuncObj) -> u32 {
+    if h.free_funcs.len() > 0 {
+        let id = h.free_funcs.pop() ?? NONE
+        h.funcs[id.to_u64()] = move f
+        return id
+    }
+    h.funcs.push(move f)
+    (h.funcs.len() - 1).to_u32()
+}
+
+pub fn Heap.cell(mut h: Heap, value: Value) -> u32 fails { Raise } {
+    h.reserve(CELL_COST)?
+    h.used += CELL_COST
+    if h.free_cells.len() > 0 {
+        let id = h.free_cells.pop() ?? NONE
+        h.cells[id.to_u64()] = CellObj { value, mark: .White }
+        return id
+    }
+    h.cells.push(CellObj { value, mark: .White })
+    (h.cells.len() - 1).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Sweeping
+
+fn table_cost(t: TableObj) -> u64 {
+    TABLE_COST + t.array.cap() * 16 + t.nodes.cap() * 32 + t.slots.cap() * 4
+}
+
+/// Frees what `Vm.collect` did not mark, and makes the rest white again.
+pub fn Heap.sweep(mut h: Heap) {
+    let used: u64 = 0
+    h.free_str = NONE
+    h.live_strs = 0
+    for at in mut h.buckets { at = NONE }
+    let last: u64 = 0
+    let i = h.strs.len() - 1
+    while i > 0 {
+        if h.strs[i].mark == .Black {
+            let at = h.strs[i].hash.to_u64() & (h.buckets.len() - 1)
+            h.strs[i].mark = .White
+            h.strs[i].next = h.buckets[at]
+            h.buckets[at] = i.to_u32()
+            h.live_strs += 1
+            used += STR_COST + h.strs[i].bytes.len()
+            if last == 0 { last = i }
+        } else {
+            if h.strs[i].mark == .White { h.strs[i] = StrObj { bytes: [], hash: 0, next: NONE, mark: .Free } }
+            if last != 0 {
+                h.strs[i].next = h.free_str
+                h.free_str = i.to_u32()
+            }
+        }
+        i -= 1
+    }
+    h.strs.truncate(last + 1)
+    h.free_tables.clear()
+    last = 0
+    i = h.tables.len() - 1
+    while i > 0 {
+        if h.tables[i].mark == .Black {
+            h.tables[i].mark = .White
+            used += table_cost(h.tables[i])
+            if last == 0 { last = i }
+        } else {
+            if h.tables[i].mark == .White { h.tables[i] = blank_table() }
+            if last != 0 { h.free_tables.push(i.to_u32()) }
+        }
+        i -= 1
+    }
+    h.tables.truncate(last + 1)
+    h.free_funcs.clear()
+    last = 0
+    i = h.funcs.len() - 1
+    while i > 0 {
+        if h.funcs[i].mark == .Black {
+            h.funcs[i].mark = .White
+            used += FUNC_COST + h.funcs[i].ups.len() * 4
+            if last == 0 { last = i }
+        } else {
+            if h.funcs[i].mark == .White { h.funcs[i] = FuncObj { native: NONE, proto: NONE, ups: [], bound: .Nil, mark: .Free } }
+            if last != 0 { h.free_funcs.push(i.to_u32()) }
+        }
+        i -= 1
+    }
+    h.funcs.truncate(last + 1)
+    h.free_cells.clear()
+    last = 0
+    i = h.cells.len() - 1
+    while i > 0 {
+        if h.cells[i].mark == .Black {
+            h.cells[i].mark = .White
+            used += CELL_COST
+            if last == 0 { last = i }
+        } else {
+            h.cells[i] = CellObj { value: .Nil, mark: .Free }
+            if last != 0 { h.free_cells.push(i.to_u32()) }
+        }
+        i -= 1
+    }
+    h.cells.truncate(last + 1)
+    h.used = used
+    h.give_back()
+}
+
+fn shrink<T: std.Storable>(mut v: Vec<T>) {
+    let small: Vec<T> = Vec.with_capacity(v.len())
+    for x in move std.mem.replace(mut v, []) { small.push(move x) }
+    v = move small
+}
+
+/// Returns the memory of pools that are mostly empty after one big script.
+fn Heap.give_back(mut h: Heap) {
+    if h.strs.cap() > 65_536 && h.strs.len() * 4 < h.strs.cap() { shrink(mut h.strs) }
+    if h.tables.cap() > 65_536 && h.tables.len() * 4 < h.tables.cap() { shrink(mut h.tables) }
+    if h.funcs.cap() > 65_536 && h.funcs.len() * 4 < h.funcs.cap() { shrink(mut h.funcs) }
+    if h.cells.cap() > 65_536 && h.cells.len() * 4 < h.cells.cap() { shrink(mut h.cells) }
+    if h.buckets.len() > 65_536 && h.live_strs * 4 < h.buckets.len() {
+        let size: u64 = 256
+        while size < h.live_strs { size *= 2 }
+        let small: Vec<u32> = Vec.with_capacity(size / 2)
+        for _ in 0..size / 2 { small.push(NONE) }
+        h.buckets = move small
+        h.grow_buckets()
+    }
+}
+
+/// Sets when to collect next, after `extra` bytes that the heap doesn't count itself.
+pub fn Heap.set_threshold(mut h: Heap, extra: u64) {
+    h.used += extra
+    h.threshold = std.num.max(h.used * 2, MIN_THRESHOLD)
+}
