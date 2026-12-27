@@ -831,7 +831,7 @@ fn cmd_zrangestore(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
         take = s.1
     }
     if take == 0u64 {
-        if ctx.db.remove(dst, now) {
+        if ctx.db.clear_key(dst) {
             ctx.changed(dst)
             ctx.event(pulse.ctx.EV_GENERIC, "del", dst)
         }
@@ -1465,7 +1465,7 @@ fn deliver(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, dst: Option<[u8]>, mo
     }
     pulse.resp.integer(mut out, n.to_i64())
     if n == 0u64 {
-        if ctx.db.remove(k, now) {
+        if ctx.db.clear_key(k) {
             ctx.changed(k)
             ctx.event(pulse.ctx.EV_GENERIC, "del", k)
         }
