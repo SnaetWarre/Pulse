@@ -322,6 +322,8 @@ pub struct Ctx {
     pub zset_max_entries: u64 = 128
     pub hll_sparse_max: u64 = 3000
     pub zset_max_value: u64 = 64
+    /// The `array-` settings.
+    pub shape: pulse.array.Shape = pulse.array.Shape {}
     /// State of `rand`.
     rng: u64 = 0
     pub db: pulse.db.Db
@@ -541,6 +543,9 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
+    if eq_ci(name, "array-slice-size") { ctx.shape.slice = ctx.config_u64(name) }
+    if eq_ci(name, "array-sparse-kmin") { ctx.shape.kmin = ctx.config_u64(name) }
+    if eq_ci(name, "array-sparse-kmax") { ctx.shape.kmax = ctx.config_u64(name) }
     if eq_ci(name, "maxmemory-policy") { ctx.db.set_policy(value) }
     if eq_ci(name, "maxmemory") { ctx.db.set_limit(ctx.config_u64(name)); ctx.evicting = true }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
@@ -593,7 +598,8 @@ priv fn Ctx.refresh_notify(mut ctx: Ctx) {
         if c == 'x' { f |= 256u32 }
         if c == 'e' { f |= 512u32 }
         if c == 't' { f |= 1024u32 }
-        if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 }
+        if c == 'a' { f |= 2048u32 }
+        if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 | 2048u32 }
         i += 1
     }
     ctx.notify_flags = f
@@ -884,6 +890,7 @@ pub const EV_ZSET: u32 = 128
 pub const EV_EXPIRED: u32 = 256
 pub const EV_EVICTED: u32 = 512
 pub const EV_STREAM: u32 = 1024
+pub const EV_ARRAY: u32 = 2048
 
 /// Tells keyspace-event subscribers that `ev` happened to `key`. Costs one test while they are off.
 @inline(always)

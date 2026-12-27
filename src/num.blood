@@ -1477,6 +1477,26 @@ pub fn push_ext_general(mut out: str, x: Ext) {
     for i in whole..d.len() { push_ascii(mut out, 48u8 + d[i]) }
 }
 
+pub fn Ext.from_int(n: i64) -> Ext {
+    if n == 0i64 { return Ext.zero(false) }
+    let m = std.i64.unsigned_abs(n)
+    let zeros = m.leading_zeros()
+    Ext { neg: n < 0i64, exp: 63i32 - zeros.to_i32(), sig: m << zeros, kind: 1u8 }
+}
+
+pub fn Ext.from_double(x: f64) -> Ext {
+    let bits = x.to_bits()
+    let neg = bits >> 63u64 != 0u64
+    let e = (bits >> 52u64 & 0x7ffu64).to_i32()
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+    if e == 0x7ffi32 { return Ext { neg, exp: 0i32, sig: 0u64, kind: if frac == 0u64 { 2u8 } else { 3u8 } } }
+    let m = if e == 0i32 { frac } else { frac | 1u64 << 52u64 }
+    if m == 0u64 { return Ext.zero(neg) }
+    let zeros = m.leading_zeros()
+    // The value is m * 2^(e - 1075), where the smallest numbers have the exponent of 1.
+    Ext { neg, exp: (if e == 0i32 { 1i32 } else { e }) - 1075i32 + 63i32 - zeros.to_i32(), sig: m << zeros, kind: 1u8 }
+}
+
 /// Whether `a` is below `b`. Neither is one that is not a number.
 pub fn Ext.below(a: Ext, b: Ext) -> bool {
     if a.kind == 0u8 && b.kind == 0u8 { return false }

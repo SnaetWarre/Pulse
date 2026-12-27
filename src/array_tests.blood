@@ -106,10 +106,10 @@ test "random changes give the same values as a sorted list" (seed: u64) {
                 let j = i
                 while j < i + n {
                     let k = a.together(j, i + n - j)
-                    a.expect(j, k, shape)
+                    let wide = a.expect(j, k, shape)
                     for t in j..j + k {
                         let x = some_text(mut r)
-                        let _ = a.set(t, x, shape)
+                        let _ = a.set(t, x, wide)
                         let _ = put(mut want, t, move x)
                     }
                     j += k

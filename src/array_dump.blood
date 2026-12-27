@@ -1,0 +1,98 @@
+/// How `DUMP` writes an array: the number of values, the index that ARINSERT used last if there is
+/// one, and then each index with its value as an integer, a double, a short text or a string.
+namespace pulse.array
+
+/// The type byte of an array.
+pub const DUMP_TYPE: u8 = 28
+
+priv const AS_STRING: u8 = 0
+priv const AS_INT: u8 = 1
+priv const AS_DOUBLE: u8 = 2
+priv const AS_SHORT: u8 = 3
+
+/// Integers up to here are written as one. Redis keeps 62 bits of them.
+priv const DUMP_INT: i64 = 2_305_843_009_213_693_951
+
+/// Writes `x` as Redis shows a double of an array, which always has a point or an exponent.
+priv fn push_text(mut out: Vec<u8>, x: f64) {
+    let s: str = ""
+    pulse.num.push_double(mut s, x)
+    let plain = true
+    for c in std.bytes.of_str(s) { if c == '.' || c == 'e' || c == 'n' { plain = false } }
+    if plain { s.push(".0") }
+    out.push_bytes(std.bytes.of_str(s))
+}
+
+/// The double that `v` is, if Redis would keep it as one: it has to give the same text again, and the
+/// last two bits have to be free.
+pub fn as_double(v: [u8], mut scratch: Vec<u8>) -> Option<f64> {
+    if v.len() < 3 || v.len() > 32 || v[0] > '9' || v[0] < '-' { return .None }
+    let x = pulse.num.parse_double(v) ?? return .None
+    if x.to_bits() & 3 != 0 || !x.is_finite() { return .None }
+    scratch.clear()
+    push_text(mut scratch, x)
+    if v.eq(scratch) { .Some(x) } else { .None }
+}
+
+pub fn Array.write(a: Array, mut out: Vec<u8>) {
+    pulse.rdb.push_len(mut out, a.count)
+    pulse.rdb.push_len(mut out, if a.last == NONE { 0 } else { 1 })
+    if a.last != NONE { pulse.rdb.push_len(mut out, a.last) }
+    let (scratch, other): (Vec<u8>, Vec<u8>) = ([], [])
+    let next = a.at_or_after(0)
+    while next is .Some(at) {
+        pulse.rdb.push_len(mut out, at.index)
+        let v = a.value(at, mut scratch)
+        if pulse.cmd.parse_int(v) is .Some(x) && x <= DUMP_INT && x >= -DUMP_INT - 1 {
+            out.push_byte(AS_INT)
+            pulse.rdb.push_u64_le(mut out, x.to_u64())
+        } else if as_double(v, mut other) is .Some(x) {
+            out.push_byte(AS_DOUBLE)
+            pulse.rdb.push_u64_le(mut out, x.to_bits())
+        } else if v.len() <= 7 {
+            out.push_byte(AS_SHORT)
+            out.push_byte(v.len().to_u8())
+            out.push_bytes(v)
+        } else {
+            out.push_byte(AS_STRING)
+            pulse.rdb.write_string(mut out, v)
+        }
+        next = a.next(at, false)
+    }
+}
+
+priv fn read_word(mut r: pulse.rdb.Rd) -> u64 fails { pulse.rdb.Bad } {
+    let b = r.take(8)?
+    let x: u64 = 0
+    for i in 0u64..8 { x |= b[i].to_u64() << (8 * i) }
+    x
+}
+
+/// Reads what `write` wrote. The array gets the present size of slices.
+pub fn Array.read(mut r: pulse.rdb.Rd, shape: Shape) -> Array fails { pulse.rdb.Bad } {
+    let n = pulse.rdb.rd_len(mut r)?
+    if n == 0 { fail pulse.rdb.Bad {} }
+    let a = Array.new(shape)
+    let has_last = pulse.rdb.rd_len(mut r)?
+    if has_last > 1 { fail pulse.rdb.Bad {} }
+    if has_last == 1 {
+        a.last = pulse.rdb.rd_len(mut r)?
+        if a.last == NONE { fail pulse.rdb.Bad {} }
+    }
+    let scratch: Vec<u8> = []
+    for _ in 0..n {
+        r.item()?
+        let index = pulse.rdb.rd_len(mut r)?
+        if index == NONE { fail pulse.rdb.Bad {} }
+        let kind = r.u8()?
+        scratch.clear()
+        if kind == AS_INT { scratch.push_i64(read_word(mut r)?.to_i64()) } else if kind == AS_DOUBLE { push_text(mut scratch, std.f64.from_bits(read_word(mut r)?)) }
+        else if kind == AS_SHORT {
+            let len = r.u8()?.to_u64()
+            if len > 7 { fail pulse.rdb.Bad {} }
+            scratch.push_bytes(r.take(len)?)
+        } else if kind == AS_STRING { scratch = pulse.rdb.rd_string(mut r)? } else { fail pulse.rdb.Bad {} }
+        let _ = a.set(index, scratch, shape)
+    }
+    a
+}
