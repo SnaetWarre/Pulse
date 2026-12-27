@@ -154,3 +154,30 @@ test "a value at the last index takes little" {
     assert a.next(at, false) is .None
     assert a.count_range(0, LAST) == 2
 }
+
+test "a short decimal is the number that the long way finds" {
+    let seed: u64 = 7
+    for round in 0u64..20_000 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        let text: Vec<u8> = []
+        if seed >> 60 & 1 == 1 { text.push_byte(45) }
+        text.push_u64((seed >> 20) % ([1u64, 10, 1000, 10_000_000])[round % 4])
+        text.push_byte(46)
+        text.push_u64((seed >> 13) % ([10u64, 100, 10_000, 100_000_000])[(seed >> 50) % 4])
+        let .Some(d) = Decimal.read(text) else { assert(false); continue }
+        assert(pulse.num.parse_double(text) is .Some(y) && d.double().to_bits() == y.to_bits())
+        let e = pulse.num.Ext.ratio(d.neg, d.m, TENS[d.places])
+        assert(pulse.num.parse_ext(text) is .Some(f) && e.neg == f.neg && e.exp == f.exp && e.sig == f.sig && e.kind == f.kind)
+    }
+    for no in ["5", ".5", "-", "1.2.3", "1e5.1", "12345678.123456789"] { assert(Decimal.read(std.bytes.of_str(no)) is .None) }
+    assert(Decimal.read(b"-12.75") is .Some(d) && d.double() == -12.75)
+}
+
+test "integers are found in short texts as well" {
+    let shape = Shape {}
+    let a = Array.new(shape)
+    let texts = ["0", "7", "-7", "1234567", "-123456", "123456789", "", "-", "-0", "05", "1a", "+1", "a", "-05"]
+    let want: [Option<i64>; 14] = [.Some(0), .Some(7), .Some(-7), .Some(1234567), .Some(-123456), .Some(123456789), .None, .None, .None, .None, .None, .None, .None, .None]
+    for i in 0..texts.len() { let _ = a.set(i, std.bytes.of_str(texts[i]), shape) }
+    for i in 0..texts.len() { assert(a.int(a.find(i) ?? return) == want[i]) }
+}

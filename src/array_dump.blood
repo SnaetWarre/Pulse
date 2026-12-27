@@ -23,11 +23,63 @@ priv fn push_text(mut out: Vec<u8>, x: f64) {
     out.push_bytes(std.bytes.of_str(s))
 }
 
+/// A text such as `-12.75`: `m` divided by ten to the power of `places`.
+@derive(Copy)
+struct Decimal {
+    neg: bool
+    m: u64
+    places: u64
+}
+
+priv const TENS: [u64; 16] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000,
+    10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000]
+
+/// Reads `v` if it has a point, a digit before it and at most 15 digits.
+fn Decimal.read(v: [u8]) -> Option<Decimal> {
+    let n = v.len()
+    let neg = n > 0 && v[0] == '-'
+    let from: u64 = if neg { 1 } else { 0 }
+    if n < from + 2 || n - from > 16 || v[from] == '.' { return .None }
+    let m: u64 = 0
+    let point: Option<u64> = .None
+    for i in from..n {
+        let c = v[i]
+        if c == '.' {
+            if point is .Some(_) { return .None }
+            point = .Some(i)
+            continue
+        }
+        if c < '0' || c > '9' { return .None }
+        m = m * 10 + (c.to_u64() - 48)
+    }
+    .Some(Decimal { neg, m, places: n - 1 - (point ?? return .None) })
+}
+
+/// The nearest double. Both numbers are exact ones, so that one division gives it.
+fn Decimal.double(d: Decimal) -> f64 {
+    let x = d.m.to_f64() / TENS[d.places].to_f64()
+    if d.neg { -x } else { x }
+}
+
+/// The number that Redis takes `v` for in a sum. It keeps some as doubles, which are a little off, and
+/// reads the others with more digits.
+pub fn number(v: [u8], mut scratch: Vec<u8>) -> Option<pulse.num.Ext> {
+    if Decimal.read(v) is .Some(d) {
+        // Most have to be read exactly: a double with its last bits in use is not kept as one.
+        let exact = pulse.num.Ext.ratio(d.neg, d.m, TENS[d.places])
+        if d.double().to_bits() & 3 != 0 { return .Some(exact) }
+        if exact.sig & 2047 == 0 { return .Some(exact) }
+        return .Some(if as_double(v, mut scratch) is .Some(x) { pulse.num.Ext.from_double(x) } else { exact })
+    }
+    if as_double(v, mut scratch) is .Some(x) { return .Some(pulse.num.Ext.from_double(x)) }
+    pulse.num.parse_ext(v)
+}
+
 /// The double that `v` is, if Redis would keep it as one: it has to give the same text again, and the
 /// last two bits have to be free.
 pub fn as_double(v: [u8], mut scratch: Vec<u8>) -> Option<f64> {
     if v.len() < 3 || v.len() > 32 || v[0] > '9' || v[0] < '-' { return .None }
-    let x = pulse.num.parse_double(v) ?? return .None
+    let x = if Decimal.read(v) is .Some(d) { d.double() } else { pulse.num.parse_double(v) ?? return .None }
     if x.to_bits() & 3 != 0 || !x.is_finite() { return .None }
     scratch.clear()
     push_text(mut scratch, x)

@@ -22,8 +22,12 @@ test "patterns match what they match in Redis" {
         Case { pattern: "(?i)ab|c", yes: ["AB", "C"], no: ["d"] },
         Case { pattern: "a(?i)b|c", yes: ["aB", "aC"], no: ["Ab", "c"] },
         Case { pattern: "(?i:a)b", yes: ["Ab"], no: ["AB"] },
-        Case { pattern: "(?n)^b", yes: ["a\nb"], no: ["ab"] },
+        Case { pattern: "(?n)^b", yes: ["b"], no: ["a\nb"] },
         Case { pattern: "^b", yes: ["b"], no: ["a\nb"] },
+        // With this flag only `.` leaves out a newline.
+        Case { pattern: "(?n)^a.b", yes: ["a-b"], no: ["a\nb"] },
+        Case { pattern: "(?n)^a[^x]b", yes: ["a\nb"], no: ["axb"] },
+        Case { pattern: "(?n)^a\\Wb", yes: ["a\nb"], no: ["axb"] },
         // Matching nothing keeps the condition that comes with it.
         Case { pattern: "(^)?b", yes: ["b"], no: ["ab"] },
         Case { pattern: "(^x|)b", yes: ["b", "ab"] },

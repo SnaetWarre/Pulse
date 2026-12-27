@@ -90,11 +90,9 @@ priv struct Node {
 /// `hi` of a repetition without a limit.
 priv const FOREVER: u32 = 256
 
-/// The conditions: start and end, or those of a line.
+/// The conditions: start and end of the text.
 priv const START: u32 = 0
 priv const FINISH: u32 = 1
-priv const LINE_START: u32 = 2
-priv const LINE_FINISH: u32 = 3
 /// `\b`, `\B`, `\<` and `\>`.
 priv const EDGE: u32 = 4
 priv const NO_EDGE: u32 = 5
@@ -121,7 +119,7 @@ priv fn Bytes256.fold(mut s: Bytes256) {
 @derive(Copy)
 priv struct Flags {
     nocase: bool
-    /// `n`: a new line ends what `.` matches, and has a start and an end of its own.
+    /// `n`: `.` doesn't match a newline. `^` and `$` stay what they are.
     lines: bool = false
 }
 
@@ -256,8 +254,8 @@ priv fn Reader.atom(mut r: Reader, mut kids: Vec<u32>) fails { Bad } {
             if r.flags.lines { s.w[0] &= std.u64.MAX ^ 1u64 << 10 }
             r.set(s)
         },
-        '^' => r.cond(if r.flags.lines { LINE_START } else { START }),
-        '$' => r.cond(if r.flags.lines { LINE_FINISH } else { FINISH }),
+        '^' => r.cond(START),
+        '$' => r.cond(FINISH),
         '\\' => { r.escape(mut kids)?; return },
         _ => r.byte(c.to_u64()),
     }
@@ -366,10 +364,7 @@ priv fn Reader.brackets(mut r: Reader) -> u32 fails { Bad } {
         for x in c..last + 1 { s.add(x) }
     }
     if r.flags.nocase { s.fold() }
-    if not {
-        s.flip()
-        if r.flags.lines { s.w[0] &= std.u64.MAX ^ 1u64 << 10 }
-    }
+    if not { s.flip() }
     r.set(s)
 }
 
@@ -388,10 +383,7 @@ priv fn Reader.escape(mut r: Reader, mut kids: Vec<u32>) fails { Bad } {
         'w' | 'W' | 's' | 'S' | 'd' | 'D' => {
             let s = class_of(if c | 32 == 'w' { b"alnum" } else if c | 32 == 's' { b"space" } else { b"digit" }) ?? Bytes256.none()
             if c | 32 == 'w' { s.add(95) }
-            if c < 'a' {
-                s.flip()
-                if r.flags.lines { s.w[0] &= std.u64.MAX ^ 1u64 << 10 }
-            }
+            if c < 'a' { s.flip() }
             r.set(s)
         },
         'b' => r.cond(EDGE),
@@ -464,11 +456,10 @@ priv struct State {
     before: u32
 }
 
-/// What came before: nothing, a byte of a word, a new line or another byte.
+/// What came before: nothing, a byte of a word or another byte.
 priv const AT_START: u32 = 0
 priv const WORD: u32 = 1
-priv const NEW_LINE: u32 = 2
-priv const OTHER: u32 = 3
+priv const OTHER: u32 = 2
 
 pub struct Regex {
     code: Vec<Inst> = []
@@ -613,8 +604,6 @@ priv fn holds(which: u32, before: u32, next: u64) -> bool {
     match which {
         START => before == AT_START,
         FINISH => next == END,
-        LINE_START => before == AT_START || before == NEW_LINE,
-        LINE_FINISH => next == END || next == 10,
         EDGE => edge,
         NO_EDGE => !edge,
         WORD_START => !left && right,
@@ -684,7 +673,7 @@ priv fn Regex.step(mut x: Regex, s: u64, c: u64, mut room: u64) -> Option<u32> {
         return .Some(to)
     }
     next.sort_unstable()
-    let kind = if is_word(c) { WORD } else if c == 10 { NEW_LINE } else { OTHER }
+    let kind = if is_word(c) { WORD } else { OTHER }
     let t: u64 = 0
     while t < x.states.len() && !(x.states[t].before == kind && x.states[t].at.len() == next.len() && x.states[t].at == next) { t += 1 }
     room = room.saturating_sub(t)

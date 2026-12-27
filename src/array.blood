@@ -2,8 +2,9 @@
 ///
 /// The indexes are cut in slices of a power of two (`array-slice-size`), and only slices with a value
 /// exist. They sit in chunks, so that adding one in the middle moves little. A slice holds its values
-/// one after the other when at least a quarter of a stretch of it is in use, and otherwise as pairs of
-/// an offset and a value, in order. So a value costs 8 to 32 bytes besides a long text.
+/// one after the other from the time that a third of a stretch of it is in use until less than a quarter
+/// is, and otherwise as pairs of an offset and a value, in order. So a value costs 8 to 32 bytes besides
+/// a long text.
 ///
 /// `ARINFO` tells how Redis arranges the same values. Its numbers depend on the order in which they
 /// came, so each slice also keeps what Redis would have: whether it is dense, and how wide.
@@ -208,11 +209,27 @@ pub fn Array.value(a: Array, at: At, mut scratch: Vec<u8>) -> [u8] from { a, scr
     scratch.view_of()
 }
 
-/// The number at `at`, if it is kept as one.
+/// The integer at `at`, if it is one that fits a word. Short ones are kept as text.
 @inline(always)
 pub fn Array.int(a: Array, at: At) -> Option<i64> {
     let w = a.chunks[at.chunk].slices[at.slice].words[at.word]
-    if w & 255 == INT { .Some(w.to_i64() >> 8) } else { .None }
+    let kind = w & 255
+    if kind == INT { return .Some(w.to_i64() >> 8) }
+    if kind < 2 || kind > INT { return .None }
+    let left = w >> 8
+    let neg = left & 255 == 45
+    if neg { left >>= 8 }
+    // `0` alone is one. `-`, `-0` and `05` are texts.
+    if left & 255 == 48 { return if kind == 2 { .Some(0) } else { .None } }
+    if left == 0 { return .None }
+    let x: i64 = 0
+    for _ in (if neg { 2u64 } else { 1 })..kind {
+        let d = left & 255
+        if d < 48 || d > 57 { return .None }
+        x = x * 10 + (d - 48).to_i64()
+        left >>= 8
+    }
+    .Some(if neg { -x } else { x })
 }
 
 // ---------------------------------------------------------------------------
@@ -292,10 +309,10 @@ priv fn Slice.pairs(mut s: Slice) {
     s.flat = false
 }
 
-/// Keeps them one after the other, if enough of the stretch is in use.
+/// Keeps them one after the other, if a third of the stretch is in use.
 priv fn Slice.flatten(mut s: Slice) {
     let wide = s.wide.to_u64()
-    if s.flat || s.n.to_u64() * 2 < wide || wide == 0 { return }
+    if s.flat || s.n.to_u64() * 3 < wide || wide == 0 { return }
     let words: Vec<u64> = Vec.filled(wide, 0)
     let j: u64 = 0
     while j < s.words.len() { words[s.words[j] - s.start.to_u64()] = s.words[j + 1]; j += 2 }
@@ -342,8 +359,12 @@ priv fn Slice.set(mut s: Slice, off: u64, v: [u8], slice: u64, kmax: u64) -> boo
     if s.flat { s.words[off - s.start.to_u64()] = word } else {
         let j = s.pair(off)
         if j * 2 == s.words.len() { s.words.push(off); s.words.push(word) } else {
-            s.words.insert(j * 2, off) ?? ()
-            s.words.insert(j * 2 + 1, word) ?? ()
+            let behind = s.words.len() - j * 2
+            s.words.push(0)
+            s.words.push(0)
+            s.words.copy_within(j * 2 + 2, j * 2, behind)
+            s.words[j * 2] = off
+            s.words[j * 2 + 1] = word
         }
     }
     s.n += 1

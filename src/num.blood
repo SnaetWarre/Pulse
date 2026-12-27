@@ -1213,7 +1213,7 @@ pub fn add_ext(a: Ext, b: Ext) -> Ext {
         let neg = if a.kind == 2u8 { a.neg } else { b.neg }
         return Ext { neg, exp: 0i32, sig: 0u64, kind: 2u8 }
     }
-    if a.kind == 0u8 { return b }
+    if a.kind == 0u8 { return if b.kind == 0u8 { Ext.zero(a.neg && b.neg) } else { b } }
     if b.kind == 0u8 { return a }
     // Order by magnitude.
     let big = a
@@ -1495,6 +1495,28 @@ pub fn Ext.from_double(x: f64) -> Ext {
     let zeros = m.leading_zeros()
     // The value is m * 2^(e - 1075), where the smallest numbers have the exponent of 1.
     Ext { neg, exp: (if e == 0i32 { 1i32 } else { e }) - 1075i32 + 63i32 - zeros.to_i32(), sig: m << zeros, kind: 1u8 }
+}
+
+/// `m / d` to the nearest, where both are below 2^50 and `d` isn't 0.
+pub fn Ext.ratio(neg: bool, m: u64, d: u64) -> Ext {
+    if m == 0u64 { return Ext.zero(neg) }
+    let (up_m, up_d) = (m.leading_zeros() - 14u64, d.leading_zeros() - 14u64)
+    // Both between 2^49 and 2^50, and then the first digit of the result is a 1.
+    let left = m << up_m
+    let by = d << up_d
+    let exp = up_d.to_i32() - up_m.to_i32()
+    if left < by { left <<= 1u64; exp -= 1i32 }
+    left -= by
+    let sig: u64 = 1u64
+    for bits in [14u64, 14u64, 14u64, 14u64, 7u64] {
+        left <<= bits
+        sig = sig << bits | left / by
+        left %= by
+    }
+    if left * 2u64 > by || left * 2u64 == by && sig & 1u64 == 1u64 {
+        if sig == std.u64.MAX { sig = 1u64 << 63u64; exp += 1i32 } else { sig += 1u64 }
+    }
+    Ext { neg, exp, sig, kind: 1u8 }
 }
 
 /// Whether `a` is below `b`. Neither is one that is not a number.

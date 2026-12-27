@@ -417,11 +417,8 @@ priv fn count_equal(a: pulse.array.Array, r: Range, want: [u8]) -> u64 {
 /// The number at `at`, as Redis's long doubles have it. It skips what is no number.
 priv fn number_at(a: pulse.array.Array, at: pulse.array.At, mut scratch: Vec<u8>) -> Option<pulse.num.Ext> {
     if a.int(at) is .Some(n) { return .Some(pulse.num.Ext.from_int(n)) }
-    let v = a.value(at, mut scratch)
-    // Redis keeps some numbers as doubles and adds those, which are a little off.
     let other: Vec<u8> = []
-    if pulse.array.as_double(v, mut other) is .Some(x) { return .Some(pulse.num.Ext.from_double(x)) }
-    pulse.num.parse_ext(v)
+    pulse.array.number(a.value(at, mut scratch), mut other)
 }
 
 /// AND, OR or XOR of the whole parts of all numbers that fit an integer.
