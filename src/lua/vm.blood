@@ -1121,7 +1121,8 @@ fn Vm.unwind(mut vm: Vm) -> Option<Exit> {
             }
             let _ = vm.pop()
             if f.kind == .Load || f.kind == .Gsub || f.kind == .Sort || f.kind == .Each { vm.jobs.truncate(vm.jobs.len() - 1) }
-            if f.kind == .Pcall || f.kind == .Xpcall || f.kind == .Handler {
+            // `load` returns the error of its reader.
+            if f.kind == .Pcall || f.kind == .Xpcall || f.kind == .Handler || f.kind == .Load {
                 caught = .Some(f)
                 break
             }
@@ -1142,7 +1143,7 @@ fn Vm.catch_error(mut vm: Vm, caught: Option<Frame>, err: Value) -> Option<Exit>
             vm.stack[base + 2] = err
             return vm.call(Args { at: base + 1, n: 1, want: 2 }, false)?
         }
-        vm.stack[base] = .Bool(false)
+        vm.stack[base] = if f.kind == .Load { .Nil } else { .Bool(false) }
         vm.stack[base + 1] = if f.kind == .Handler { .Str(vm.heap.intern("error in error handling")) } else { err }
         return vm.settle(base, 2, f.want)?
     }
@@ -1287,7 +1288,7 @@ fn Vm.arith(mut vm: Vm, op: Op, a: Value, b: Value, dst: u64, left: u64, right: 
             .Mul | .MulK => p * q,
             .Div | .DivK => p / q,
             .Mod | .ModK => modulo(p, q),
-            .Pow | .PowK => std.f64.pow(p, q),
+            .Pow | .PowK => power(p, q),
             _ => -p,
         })
         return .None

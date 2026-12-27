@@ -84,6 +84,10 @@ fn Vm.load_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
             more = vm.heap.bytes(s).len() > 0
             vm.heap.reserve(vm.jobs[j].text.len() + vm.heap.bytes(s).len())?
             vm.jobs[j].text.push_bytes(vm.heap.bytes(s))
+        } else if v is .Num(x) {
+            more = true
+            push_number(mut vm.jobs[j].text, x)
+            vm.heap.reserve(vm.jobs[j].text.len())?
         } else if !(v is .Nil) {
             vm.stack[base] = .Nil
             vm.stack[base + 1] = vm.heap.str("reader function must return a string")?

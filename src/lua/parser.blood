@@ -486,7 +486,7 @@ fn Parser.arguments(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8], mut
         },
         .Char('{') => items.push(p.table(mut h, mut protos, s)?),
         .Char('(') => {
-            if line != p.last_line { fail p.fail(mut h, s, "ambiguous syntax (function call x new statement)") }
+            if p.lx.line != p.last_line { fail p.fail(mut h, s, "ambiguous syntax (function call x new statement)") }
             p.advance(mut h, s)?
             if !p.is_char(')') {
                 for e in p.exprs_list(mut h, mut protos, s)? { items.push(e) }

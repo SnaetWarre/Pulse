@@ -193,6 +193,13 @@ fn Parser.generate(p: Parser, mut h: Heap, mut protos: Protos, body: u32) -> u32
     g.block(p, mut h, body)?
     g.line = p.lx.line
     g.emit(Instr { op: .Return, b: 1 })
+    // The functions in this one were written before the registers of this one were known.
+    for id in f.protos {
+        for j in 0..protos.at[id.to_u64()].ups.len() {
+            let u = protos.at[id.to_u64()].ups[j]
+            if u.local { protos.at[id.to_u64()].ups[j].index = g.regs[u.index.to_u64()].to_u32() }
+        }
+    }
     let proto = Proto {
         code: tight(g.code), consts: tight(g.consts), lines: tight(g.lines), protos: f.protos.clone(), ups: f.ups.clone(),
         hints: tight(g.hints), source: p.lx.source, params: f.params.to_u8(), vararg: f.vararg, regs: g.top.to_u8(),
@@ -708,6 +715,8 @@ fn Gen.block(mut g: Gen, p: Parser, mut h: Heap, b: u32) fails { Raise } {
 
 fn Gen.statements(mut g: Gen, p: Parser, mut h: Heap, b: u32) fails { Raise } {
     let bl = p.blocks[b.to_u64()]
+    // A loop leaves registers above its variables that its body can use.
+    g.free = g.fixed
     for i in bl.from..bl.from + bl.count {
         g.statement(p, mut h, p.stmts[p.order[i.to_u64()].to_u64()])?
         g.free = g.fixed

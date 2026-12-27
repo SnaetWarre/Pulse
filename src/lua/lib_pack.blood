@@ -404,7 +404,8 @@ fn Vm.struct_unpack(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
     let d = vm.str_arg(c, 2)?
     let len = vm.heap.bytes(d).len()
     let first = vm.opt_int(c, 3, 1)?
-    if first < 1 { fail vm.bad_arg(c, 3, "offset must be 1 or greater") }
+    if first < 0 { fail vm.bad_arg(c, 2, "data string too short") }
+    if first == 0 { fail vm.bad_arg(c, 3, "offset must be 1 or greater") }
     let at = first.to_u64() - 1
     let values: Vec<Value> = []
     while vm.next_option(s, mut f)? is .Some((o, size)) {

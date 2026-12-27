@@ -288,3 +288,9 @@ pub fn Heap.number(h: Heap, v: Value) -> Option<f64> {
 /// `a % b` as Lua defines it: the result has the sign of b.
 @inline(always)
 pub fn modulo(a: f64, b: f64) -> f64 { a - std.f64.floor(a / b) * b }
+
+/// `a ^ b`. Where there is no answer, the NaN is negative, as processors make it.
+pub fn power(a: f64, b: f64) -> f64 {
+    let r = std.f64.pow(a, b)
+    if r != r && a == a && b == b { -std.f64.NAN } else { r }
+}

@@ -255,7 +255,7 @@ fn Vm.math_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             vm.stack[c.at + 1] = .Num(if x.abs() == std.f64.INFINITY { std.f64.copysign(0.0, x) } else { x - whole })
             return .Ret(2)
         },
-        20 => std.f64.pow(x, vm.num_arg(c, 2)?),
+        20 => power(x, vm.num_arg(c, 2)?),
         21 => x * (std.f64.PI / 180.0),
         23 => {
             let seed = to_int(x).to_i32().to_u32().to_u64()
@@ -268,6 +268,8 @@ fn Vm.math_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
         27 => std.f64.tanh(x),
         _ => std.f64.tan(x),
     }
+    // Processors make a negative NaN where there is no answer, and scripts can print the sign.
+    if r != r && id != 0 && id != 1 && id != 2 { r = std.f64.copysign(r, -1.0) }
     vm.ret(c, .Num(r))
 }
 
@@ -275,7 +277,7 @@ fn Vm.math_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
 fn remainder(a: f64, b: f64) -> f64 {
     let x = a.abs()
     let y = b.abs()
-    if !(x < std.f64.INFINITY) || !(y > 0.0) { return std.f64.NAN }
+    if !(x < std.f64.INFINITY) || !(y > 0.0) { return std.f64.copysign(std.f64.NAN, -1.0) }
     if x < y { return a }
     // Take away y times a power of two, the largest that fits, until it's less than y.
     while x >= y {

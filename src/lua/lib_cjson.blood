@@ -111,7 +111,7 @@ fn Vm.json_switch(mut vm: Vm, c: Args, now: Invalid, null: bool) -> Invalid fail
 fn Vm.json_int(mut vm: Vm, c: Args, i: u64, now: i64, least: i64, most: i64) -> i64 fails { Raise } {
     if vm.arg(c, i) is .Nil { return now }
     let n = vm.int_arg(c, i)?
-    if n < least || n > most { fail vm.bad_arg(c, i, "expected integer between $least and $most") }
+    if n < least || n > most { fail vm.bad_arg(c, 1, "expected integer between $least and $most") }
     n
 }
 
