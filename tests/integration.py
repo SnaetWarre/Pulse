@@ -2928,7 +2928,7 @@ def arrays(ctx):
         ctx.check("gaps", size < 1000 * 400, f"{size}")
         for q, want in ((("ARDELRANGE", "gaps", "1", str(top)), b":999\r\n"), (("ARCOUNT", "gaps"), b":1\r\n"),
                         (("ARSET", "gaps", str(top), "v"), b":1\r\n"), (("AROP", "gaps", "0", str(top), "USED"), b":2\r\n"),
-                        (("ARLASTITEMS", "gaps", "9000000000"), b"-ERR range exceeds maximum of 1000000 items\r\n"),
+                        (("ARLASTITEMS", "gaps", "9000000000"), b"-ERR count exceeds maximum of 1000000 items\r\n"),
                         (("ARGETRANGE", "gaps", "0", "1000000"), b"-ERR range exceeds maximum of 1000000 items\r\n")):
             raw = c.command(*q)[0]
             ctx.check("gaps", raw == want, f"{q}: {raw}")
