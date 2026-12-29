@@ -86,7 +86,21 @@ fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("os:${ctx.process.system}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:${ctx.network}\r\natomicvar_api:c11-builtin\r\ngcc_version:0.0.0\r\n")
     b.push_str("process_id:${ctx.process.id}\r\nprocess_supervised:no\r\nrun_id:${ctx.run_id}\r\ntcp_port:${ctx.port}\r\nserver_time_usec:${ctx.now_us}\r\n")
     b.push_str("uptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:$hz\r\nconfigured_hz:$hz\r\nlru_clock:${pulse.cmd_debug.lru_clock(ctx.now_ms)}\r\n")
-    b.push_str("executable:${ctx.process.executable}\r\nconfig_file:${ctx.config_file}\r\nio_threads_active:0\r\nlistener0:name=tcp,bind=${ctx.host},port=${ctx.port}\r\n")
+    b.push_str("executable:${ctx.process.executable}\r\nconfig_file:${ctx.config_file}\r\nio_threads_active:0\r\n")
+    listeners(mut b, ctx)
+}
+
+fn listeners(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    if ctx.tcp_ever {
+        b.push_str("listener0:name=tcp")
+        // In the order of `bind`, without those that are missing.
+        for word in ctx.hosts {
+            for e in ctx.ears { if !e.unix && e.word == word { b.push_str(",bind=$word"); break } }
+        }
+        if ctx.port != 0 { b.push_str(",port=${ctx.port}") }
+        b.push_str("\r\n")
+    }
+    for e in ctx.ears { if e.unix { b.push_str("listener2:name=unix,bind=${e.word}\r\n") } }
 }
 
 fn clients(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
@@ -144,7 +158,7 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("expired_subkeys:${ctx.db.expired_subkeys}\r\nexpired_subkeys_active:${ctx.db.swept_subkeys}\r\n")
     b.push_str("expired_keys:${ctx.db.expired_keys}\r\nexpired_keys_active:${ctx.db.swept_keys}\r\nexpired_stale_perc:0.00\r\n")
     push_zeros(mut b, "expired_time_cap_reached_count expire_cycle_cpu_milliseconds")
-    b.push_str("evicted_keys:${ctx.db.evicted}\r\nblessed_keys:${ctx.db.blessed}\r\nevicted_clients:0\r\nevicted_scripts:0\r\n")
+    b.push_str("evicted_keys:${ctx.db.evicted}\r\nblessed_keys:${ctx.db.blessed}\r\nevicted_clients:${ctx.bounds.evicted}\r\nevicted_scripts:0\r\n")
     let exceeded = if ctx.over_since == 0 { 0 } else { ctx.now_ms - ctx.over_since }
     b.push_str("total_eviction_exceeded_time:${ctx.over_ms + exceeded}\r\ncurrent_eviction_exceeded_time:$exceeded\r\n")
     b.push_str("keyspace_hits:${ctx.db.hits}\r\nkeyspace_misses:${ctx.db.misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")
@@ -154,7 +168,9 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("tracking_total_keys:${ctx.track.keys()}\r\ntracking_total_items:${ctx.track.items}\r\ntracking_total_prefixes:${ctx.track.prefixes()}\r\n")
     b.push_str("unexpected_error_replies:0\r\ntotal_error_replies:${ctx.stats.error_replies}\r\ndump_payload_sanitizations:0\r\n")
     b.push_str("total_reads_processed:${net.reads}\r\ntotal_writes_processed:${net.writes}\r\n")
-    push_zeros(mut b, "io_threaded_reads_processed io_threaded_writes_processed io_threaded_total_prefetch_batches io_threaded_total_prefetch_entries client_query_buffer_limit_disconnections client_output_buffer_limit_disconnections reply_buffer_shrinks reply_buffer_expands")
+    push_zeros(mut b, "io_threaded_reads_processed io_threaded_writes_processed io_threaded_total_prefetch_batches io_threaded_total_prefetch_entries")
+    b.push_str("client_query_buffer_limit_disconnections:${ctx.bounds.cut_query}\r\nclient_output_buffer_limit_disconnections:${ctx.bounds.cut_output}\r\n")
+    push_zeros(mut b, "reply_buffer_shrinks reply_buffer_expands")
     b.push_str("eventloop_cycles:${net.turns}\r\neventloop_duration_sum:0\r\neventloop_duration_cmd_sum:0\r\ninstantaneous_eventloop_cycles_per_sec:${net.rate(3)}\r\ninstantaneous_eventloop_duration_usec:0\r\n")
     push_zeros(mut b, "eventloop_cycles_with_clients_processing total_client_processing_events")
     b.push_str("avg_pipeline_length_sum:${net.requests}\r\navg_pipeline_length_cnt:${net.reads}\r\navg_pipeline_length:")

@@ -25,11 +25,11 @@ Pulse is a small in-memory data store that speaks the Redis protocol. It is writ
 
 ## Get started
 
-You need Linux on x86-64 (Intel Haswell, AMD Zen or newer), Clang 16 or newer, and Blood 0.0.21:
+You need Linux on x86-64 (Intel Haswell, AMD Zen or newer), Clang 16 or newer, and Blood 0.0.26:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
-  sh install.sh --version 0.0.21
+  sh install.sh --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -57,7 +57,7 @@ Press Ctrl+C to stop it. Pulse writes everything to disk before it exits, and lo
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--host <address>` | `127.0.0.1` | IPv4 address to listen on, or `localhost` |
+| `--host <address>` | `127.0.0.1` | IP address to listen on, or `localhost` |
 | `--port <port>` | `6379` | Port to listen on, or `0` to pick a free one |
 | `--aof <path>` | off | Record changes in this file and replay it on startup |
 | `--epoll` | off | Use epoll even if `io_uring` works |
@@ -68,7 +68,7 @@ Pulse also starts with a Redis configuration file, with settings as options, or 
 ./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
 ```
 
-It refuses a setting that asks for something it can't do yet, such as `appendonly yes` or `replicaof`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one IPv4 address.
+It refuses a setting that asks for something it can't do yet, such as `appendonly yes` or `replicaof`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind` and `port` while Pulse runs.
 
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
@@ -194,13 +194,13 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - Collections take more memory than in Redis. 200,000 fields in one hash took 46 MB instead of 16 MB, and 50,000 hashes of three short fields 36 MB instead of 5 MB. Strings of 100 bytes took 48 MB instead of 34 MB.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
-- The commands queued by `MULTI` have no size limit.
+- The commands queued by `MULTI` can take up to `client-query-buffer-limit`, 1 GiB unless you set it.
 - The append-only file does not mark where a transaction starts and ends. If a crash cuts off the end of the file inside one, the restart brings back the first part of that transaction.
-- A subscriber, or a client with `MONITOR`, that falls more than 32 MiB behind is disconnected.
+- A subscriber that falls more than 32 MiB behind, or more than 8 MiB for a minute, is disconnected, as `client-output-buffer-limit` says. So is a client with `MONITOR` after 32 MiB.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
 - Pulse reads only its own append-only files, not Redis's.
-- A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 7.0.15 did the same in our test.
+- A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 8.12.2 did the same in our test.
 
 ## Development
 
@@ -212,7 +212,7 @@ python3 tests/integration.py --pulse ./pulse --network epoll
 
 The integration tests need Python 3, and `redis-server` and `redis-cli` 8.12.2. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts, crashes during a save, files that go from Redis to Pulse and back, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone. [`tests/compat`](tests/compat/README.md) holds the larger comparison behind the table under [Commands](#commands).
 
-The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client can send, read, half-close and reset while the kernel's buffers fill and drain. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
+The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client can send, read, half-close and reset while the kernel's buffers fill and drain. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
 
 - replies are correct, in order, and never sent before their change is logged
 - the server never loops without progress, and never closes on a client that is still owed replies

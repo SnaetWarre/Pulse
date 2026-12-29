@@ -226,6 +226,12 @@ priv layer FakeDisk: pulse.save.Disk {
     fn perform(mut _ctx: pulse.ctx.Ctx, _ask: pulse.save.Ask) -> Option<str> { .None }
 }
 
+layer NoEars: pulse.ears.Sockets {
+    fn tcp(_ip: std.sys.IpAddr, _port: u16, _backlog: i32) -> (i32, u16) fails { std.sys.IoError } { fail unused() }
+    fn stop(_fd: i32) {}
+    fn keep_alive(_fd: i32, _seconds: i32) {}
+}
+
 priv layer FakeNet: std.sys.Net needs { Kernel } {
     fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } { Kernel.recv(mut into, max)? }
     fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { Kernel.send(tx.view_range(from, tx.len()))? }
@@ -266,7 +272,7 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(boo
     let expect = replies(w, s.tail)
     let n = s
     provide { FakeKernel } {
-        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs } {
+        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars } {
             let made0 = s.made.to_u64()
             let c = conn_new(3)
             c.inbox.push_bytes(input[s.in_from.to_u64()..s.taken.to_u64()])

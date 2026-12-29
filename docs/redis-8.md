@@ -151,21 +151,23 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `SLOWLOG` hides the arguments of a malformed `AUTH`, `HELLO` or `CONFIG SET requirepass` as well.
 - A command that waits counts in `total_commands_processed` when it begins to wait. In Redis it counts when its wait ends.
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
-- Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
-- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet.
-- `CONFIG REWRITE`, `ACL LOAD` and a `CONFIG SET` that includes `dir` inside a transaction do their work after `EXEC`, so the commands after them in it still see the old users or settings.
+- Pulse listens on 127.0.0.1 unless told otherwise. `bind` takes IP addresses, `*`, `::*` and `localhost`, but no other host names. It takes at most 16,384 databases.
+- A `CONFIG SET` of `port`, `bind` or `dir` inside a transaction replies in its place, but what it asks of the system comes after `EXEC`. A `CONFIG GET` after it in the same transaction shows the new value even if it then fails. A connection that no one accepted yet when `bind` changes ends in Redis, and stays in Pulse if its address does.
+- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet.
+- `CONFIG REWRITE` and `ACL LOAD` inside a transaction do their work after `EXEC`, so the commands after them in it still see the old users.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `RELOAD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
 - An `aclfile` that is a directory, or that has a zero byte in a line, is an error. Redis takes the directory for an empty file. An unmatched parenthesis in the file is an error too, and crashes Redis 8.12.2.
 - An inline request can be up to 64 KiB, and a zero byte in it counts as a space. Redis takes longer ones, and stops answering that client after a zero byte.
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
 - `CONFIG GET dir` keeps symbolic links as they were given.
-- `--port 0` picks a free port. Redis refuses to start.
+- `--port 0` without a `unixsocket` picks a free port. Redis refuses to start.
 - Redis checks a few values more at startup: `array-slice-size`, `proc-title-template` and `locale-collate`.
-- A client with `MONITOR` that falls more than 32 MiB behind is disconnected, as a subscriber is. Redis has no limit for it by default.
+- A client with `MONITOR` that falls more than 32 MiB behind is disconnected. Redis has no limit for it by default.
+- `timeout`, the soft part of `client-output-buffer-limit` and `maxmemory-clients` are checked ten times a second, and `maxmemory-clients` counts the sizes of the buffers in Pulse. Replies are sent in parts of about 1 MiB, so a client with many small unread replies stays under a `normal` limit that it would reach in Redis.
 - `MODULE LIST` names `vectorset`, as Redis does, but Pulse can't load modules.
 - `LOLWUT` draws its own picture.
 - `INFO` has the fields of Redis. Those about things that Pulse doesn't have are 0, and the CPU time is up to 0.1 seconds old. `avg_ttl` is the average at that moment of up to 1,000 places in the table of keys, where Redis has a value that follows slowly. `keysizes` and `streams` are empty.
-- Pulse keeps its own total of the memory that keys, their tables and client buffers take, from the sizes of what it asks the C library for. `used_memory`, `MEMORY USAGE` and `maxmemory` go by that. It leaves out subscriptions, watched and tracked keys, `SLOWLOG` and the append-only buffer. `MEMORY USAGE` takes `SAMPLES` but doesn't need it. `maxmemory-clients` has no effect.
+- Pulse keeps its own total of the memory that keys, their tables and client buffers take, from the sizes of what it asks the C library for. `used_memory`, `MEMORY USAGE` and `maxmemory` go by that. It leaves out subscriptions, watched and tracked keys, `SLOWLOG` and the append-only buffer. `MEMORY USAGE` takes `SAMPLES` but doesn't need it.
 - To evict, Pulse looks at 32 times `maxmemory-samples` keys and gives up the best tenth of them, at most 16, before it looks again. Under an `lfu` policy, of keys that are used equally little the one not used for longest goes first. When only a few of very many keys may go, such as 10 with an expiry among a million under a `volatile` policy, one command looks at no more than 20,000 keys for them. Until they are found, Pulse accepts commands that Redis might refuse.
 - `MEMORY PURGE` does nothing, and `MEMORY DOCTOR` knows three problems: a peak in the past, a high RSS and big client buffers. Its advice is worded differently.
 - `HOTKEYS` counts a command inside `MULTI` with its own size. Redis counts it with the size of `EXEC` and of all replies so far. `HOTKEYS START` with a wrong list of metrics can get another error. Pulse remembers up to 8,192 keys and 8 MiB of names, no name over 1 MiB, and then forgets those that took least.

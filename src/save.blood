@@ -155,6 +155,7 @@ fn io_reason(kind: std.sys.IoKind) -> str {
         .BrokenPipe => "Broken pipe",
         .UnexpectedEof => "Unexpected end of file",
         .WouldBlock => "Resource temporarily unavailable",
+        .NotPermitted => "Operation not permitted",
         .Other { code } => {
             match code {
                 5 => "Input/output error",

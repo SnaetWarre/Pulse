@@ -15,7 +15,7 @@
 /// The chosen capacity is 32: measured against 16 and 64 on a million 16-byte members, it had
 /// the best insert/rank time and memory (see bench/zset_bench.blood).
 ///
-/// Blood 0.0.21 requires a literal size in `[T; N]`, so `CAP` (32) is also written as the literal
+/// Blood 0.0.26 requires a literal size in `[T; N]`, so `CAP` (32) is also written as the literal
 /// `32` in `Node` and in the fixed path stacks below. Keep them in sync when changing `CAP`.
 ///
 /// A node holds at most 4 GiB of member bytes (`u32` offsets), so members must stay under 128 MiB.
