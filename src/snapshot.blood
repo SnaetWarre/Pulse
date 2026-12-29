@@ -184,7 +184,7 @@ pub fn write_file(mut ctx: pulse.ctx.Ctx, temp: str, style: Style, mode: u32 = 0
     errdefer std.sys.Fs.remove(temp) ?? ()
     try {
         let _ = write(mut ctx, fd, style)?
-        std.sys.Fs.sync(fd, .Ordered)?
+        std.sys.Fs.sync(fd, .Stable)?
     } catch {
         e => fail e.with_path(temp)
     }
@@ -329,14 +329,21 @@ fn load_keys(mut ctx: pulse.ctx.Ctx, data: [u8], mut r: pulse.rdb.Rd, now: i64, 
         if !can_read(op) { fail Broken { why: "its key ${shown(key)} in database ${ctx.db.active} is ${type_name(op)}, which Pulse can't keep yet. Remove it on Redis and save again" } }
         if expire < 0 { fail pulse.rdb.Bad {} }
         let gone = expire != 0 && now != 0 && expire <= now
-        let before = ctx.db.len()
         if op == 0 {
             let value = if place(mut r, mut value_made)? is .Some((from, to)) { data[from..to] } else { value_made.view_of() }
-            if !gone { ctx.db.set(key, value, expire) }
+            if !gone {
+                if !merge && ctx.db.find(key, now) is .Some(_) {
+                    fail Broken { why: "it has the key ${shown(key)} twice in database ${ctx.db.active}, or it was there before" }
+                }
+                ctx.db.set(key, value, expire)
+            }
         } else {
             let v = pulse.cmd_dump.read(ctx, op, mut r)?
             if pulse.cmd_dump.is_empty(v) { gone = true; expire = 0 }
             if !gone {
+                if !merge && ctx.db.find(key, now) is .Some(_) {
+                    fail Broken { why: "it has the key ${shown(key)} twice in database ${ctx.db.active}, or it was there before" }
+                }
                 pulse.cmd_dump.put(mut ctx, key, move v)
                 if expire != 0 { let _ = ctx.db.set_expiry(key, expire, 0) }
             }
@@ -344,7 +351,6 @@ fn load_keys(mut ctx: pulse.ctx.Ctx, data: [u8], mut r: pulse.rdb.Rd, now: i64, 
         if gone {
             if expire != 0 { done.expired += 1 }
         } else {
-            if ctx.db.len() == before && !merge { fail Broken { why: "it has the key ${shown(key)} twice in database ${ctx.db.active}, or it was there before" } }
             if idle is .Some(_) || freq is .Some(_) { ctx.db.set_access(key, idle, freq, 0) }
             done.keys += 1
         }

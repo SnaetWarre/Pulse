@@ -89,14 +89,14 @@ class Ctx:
         srv.start()
         return srv
 
-    def start_pulse(self, aof=None, port=None, extra_args=None):
+    def start_pulse(self, aof=None, port=None, extra_args=None, pass_fds=()):
         if PULSE_BIN is None:
             raise AssertionError("pulse binary is not configured")
         if port is None:
             port = free_port()
         d = os.path.join(self.tmpdir, f"pulse-{port}-{len(self.servers)}")
         os.makedirs(d, exist_ok=True)
-        srv = ServerProc("pulse", port, d, aof=aof, extra_args=extra_args)
+        srv = ServerProc("pulse", port, d, aof=aof, extra_args=extra_args, pass_fds=pass_fds)
         self.servers.append(srv)
         srv.start()
         return srv
@@ -161,13 +161,14 @@ def make_listener():
 
 
 class ServerProc:
-    def __init__(self, kind, port, tmpdir, aof=None, extra_args=None):
+    def __init__(self, kind, port, tmpdir, aof=None, extra_args=None, pass_fds=()):
         self.kind = kind
         self.host = "127.0.0.1"
         self.port = port
         self.tmpdir = tmpdir
         self.aof = aof
         self.extra_args = list(extra_args or [])
+        self.pass_fds = tuple(pass_fds)
         self.outpath = os.path.join(tmpdir, "server.out")
         self.errpath = os.path.join(tmpdir, "server.err")
         self.outfh = None
@@ -226,6 +227,7 @@ class ServerProc:
             stdin=subprocess.DEVNULL,
             cwd=self.tmpdir,
             close_fds=True,
+            pass_fds=self.pass_fds,
         )
         register_server(self)
         deadline = time.monotonic() + 10.0
@@ -4462,6 +4464,160 @@ def log_rewrite(ctx):
     with ctx.conn(ctx.start_pulse()) as c:
         got = c.command("BGREWRITEAOF")[0]
         ctx.check("replies", got.startswith(b"-ERR there is no append-only file"), repr(got))
+
+
+@test("snapshot_child_fds", checks=("closed", "files"), pulse_only=True, timeout=60)
+def snapshot_child_fds(ctx):
+    """A save child inherits no socket, ring or extra pipe, even with high descriptors."""
+    d = os.path.join(ctx.tmpdir, "fds")
+    os.mkdir(d)
+    dummy = []
+    try:
+        for _ in range(1100):
+            dummy.append(os.open("/dev/null", os.O_RDONLY))
+        srv = ctx.start_pulse(extra_args=in_dir(d), pass_fds=tuple(dummy))
+    finally:
+        for fd in dummy:
+            os.close(fd)
+    with ctx.conn(srv) as c:
+        c.command("DEBUG", "POPULATE", 400000)
+        expect_raw(c, ("BGSAVE",), b"+Background saving started\r\n")
+        child = None
+        end = time.time() + 5.0
+        while time.time() < end:
+            try:
+                with open(f"/proc/{srv.proc.pid}/task/{srv.proc.pid}/children") as f:
+                    kids = f.read().split()
+            except OSError:
+                kids = []
+            if kids:
+                child = int(kids[0])
+                break
+            time.sleep(0.005)
+        ctx.check("files", child is not None, "no child process")
+        targets = {}
+        if child is not None:
+            end = time.time() + 3.0
+            while time.time() < end:
+                targets = {}
+                try:
+                    names = sorted(os.listdir(f"/proc/{child}/fd"), key=int)
+                except OSError:
+                    names = []
+                for fd in names:
+                    try:
+                        targets[int(fd)] = os.readlink(f"/proc/{child}/fd/{fd}")
+                    except OSError:
+                        pass
+                if any("/temp-" in t and t.endswith(".rdb") for t in targets.values()):
+                    break
+                time.sleep(0.01)
+        ctx.check("closed", not any("socket:" in t or "anon_inode:" in t for fd, t in targets.items() if fd > 2), repr(targets))
+        ctx.check("files", sum(1 for fd, t in targets.items() if fd > 2 and "pipe:" in t) == 1, repr(targets))
+        ctx.check("files", any("/temp-" in t and t.endswith(".rdb") for t in targets.values()), repr(targets))
+        wait_until(lambda: persistence_info(c)["rdb_bgsave_in_progress"] == "0", 20.0)
+
+
+@test("aof_write_error", checks=("first", "refused", "reads", "info", "alive"), pulse_only=True, timeout=30)
+def aof_write_error(ctx):
+    """A full disk leaves the server up and refuses writes with MISCONF, as Redis does."""
+    d = os.path.join(ctx.tmpdir, "fsize")
+    os.mkdir(d)
+    aof = os.path.join(d, "a.aof")
+    port = free_port()
+    # A small file-size limit makes writes to the log fail with EFBIG, as on a full disk.
+    script = "trap '' XFSZ; ulimit -f 1; exec \"$0\" --port \"$1\" --dir \"$2\" --save '' --aof \"$3\""
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d, aof],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        with Conn("127.0.0.1", port, timeout=5.0) as c:
+            failed = None
+            first = None
+            for i in range(60):
+                raw = c.command("SET", f"k{i}", "x" * 100)[0]
+                if first is None:
+                    first = raw
+                if raw.startswith(b"-"):
+                    failed = raw
+                    break
+            ctx.check("first", first == b"+OK\r\n", repr(first))
+            ctx.check("refused", failed == b"-MISCONF Errors writing to the AOF file: File too large\r\n", repr(failed))
+            expect_raw(c, ("PING",), failed)
+            ctx.check("reads", c.command("GET", "k0")[1][1] == b"x" * 100)
+            ctx.check("info", persistence_info(c)["aof_last_write_status"] == "err")
+            ctx.check("alive", proc.poll() is None)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+@test("config_dir_and_dbfilename", checks=("dir", "error", "filename", "save"), pulse_only=True, timeout=30)
+def config_dir_and_dbfilename(ctx):
+    """CONFIG SET dir and dbfilename choose where the next SAVE writes."""
+    srv = ctx.start_pulse(extra_args=["--enable-protected-configs", "yes"])
+    other = os.path.join(ctx.tmpdir, "elsewhere")
+    os.mkdir(other)
+    missing = os.path.join(ctx.tmpdir, "missing-dir")
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("CONFIG", "SET", "dir", other), b"+OK\r\n")
+        ctx.check("dir", c.command("CONFIG", "GET", "dir")[1][1] == [(b"$", b"dir"), (b"$", other.encode())])
+        ctx.check("error", c.command("CONFIG", "SET", "dir", missing)[0] ==
+                  b"-ERR CONFIG SET failed (possibly related to argument 'dir') - No such file or directory\r\n")
+        expect_raw(c, ("CONFIG", "SET", "dbfilename", "x.rdb"), b"+OK\r\n")
+        expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+        ctx.check("save", sorted(os.listdir(other)) == ["x.rdb"], repr(os.listdir(other)))
+        expect_raw(c, ("CONFIG", "SET", "dbfilename", "y.rdb"), b"+OK\r\n")
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+        ctx.check("filename", sorted(os.listdir(other)) == ["x.rdb", "y.rdb"], repr(os.listdir(other)))
+
+
+@test("appendfsync_modes", checks=("always", "never", "config"), pulse_only=True, timeout=60)
+def appendfsync_modes(ctx):
+    """appendfsync always syncs the log before replies; no doesn't sync it by itself."""
+    strace = shutil.which("strace")
+    ctx.check("always", strace is not None, "strace is needed to see fsync calls")
+
+    def syncs(mode, set_always=False, pause=0.1):
+        d = tempfile.mkdtemp(dir=ctx.tmpdir, prefix="fsync-")
+        aof = os.path.join(d, "a.aof")
+        trace = os.path.join(d, "trace")
+        port = free_port()
+        args = [strace, "-f", "-yy", "-e", "trace=fsync,fdatasync", "-o", trace, PULSE_BIN,
+                "--host", "127.0.0.1", "--port", str(port), "--dir", d, "--save", "",
+                "--aof", aof, "--appendfsync", mode]
+        if NETWORK == "epoll":
+            args.append("--epoll")
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+        try:
+            wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+            with Conn("127.0.0.1", port, timeout=5.0) as c:
+                if set_always:
+                    expect_raw(c, ("CONFIG", "SET", "appendfsync", "always"), b"+OK\r\n")
+                expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+                time.sleep(pause)
+            try:
+                with open(f"/proc/{proc.pid}/task/{proc.pid}/children") as f:
+                    for kid in f.read().split():
+                        os.kill(int(kid), signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait(timeout=5.0)
+            with open(trace) as f:
+                lines = f.read().splitlines()
+            return sum(1 for line in lines if ("fsync(" in line or "fdatasync(" in line) and aof in line)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+    ctx.check("always", syncs("always") >= 1)
+    ctx.check("never", syncs("no", pause=1.2) == 0)
+    ctx.check("config", syncs("everysec", set_always=True) >= 1)
 
 
 # ---------------------------------------------------------------------------

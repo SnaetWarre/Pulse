@@ -141,13 +141,14 @@ priv fn serve_uring(
         write_log(mut ctx)
         if ctx.shutdown { stopped = true }
         if aof.is_some() {
-            append_aof(mut aof, mut ctx)?
-            if now_ns >= next_sync || ctx.sync_first {
-                ctx.sync_first = false
-                sync_aof(mut aof)?
-                next_sync = advance(next_sync, now_ns, SYNC_NS)
-            }
+            append_aof(mut aof, mut ctx)
         }
+        let sync_now = aof.is_some() && (ctx.save.sync_always || ctx.sync_first || !ctx.save.sync_never && now_ns >= next_sync)
+        if sync_now {
+            ctx.sync_first = false
+            sync_aof(mut aof)?
+        }
+        if aof.is_some() && now_ns >= next_sync { next_sync = advance(next_sync, now_ns, SYNC_NS) }
         if stopped {
             break
         }

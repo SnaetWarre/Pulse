@@ -446,6 +446,9 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     if ctx.save.refusing && (flags & pulse.table.FLAG_WRITE != 0 || id == pulse.table.C_PING || id == pulse.table.C_EXEC && ses.multi_writes) {
         return refuse(mut ctx, mut ses, mut out, id, pulse.save.REFUSED)
     }
+    if ctx.save.aof_error.len() > 0 && (flags & pulse.table.FLAG_WRITE != 0 || id == pulse.table.C_PING || id == pulse.table.C_EXEC && ses.multi_writes) {
+        return refuse(mut ctx, mut ses, mut out, id, ctx.save.aof_error.view_of())
+    }
     if ses.monitor && (flags & pulse.table.FLAG_READONLY != 0 || writes(id)) {
         return refuse(mut ctx, mut ses, mut out, id, "ERR Replica can't interact with the keyspace")
     }
@@ -541,7 +544,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 /// permission to check, subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
-        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing
+        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing && ctx.save.aof_error.len() == 0
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:

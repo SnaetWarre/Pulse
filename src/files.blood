@@ -4,7 +4,7 @@ namespace pulse.files
 
 /// What a command wants done.
 @derive(Copy, Eq)
-pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Disk(pulse.save.Ask) }
+pub enum Task { LoadUsers, SaveUsers, RewriteConfig, ConfigSet, Disk(pulse.save.Ask) }
 
 /// `back` is how far before the end of the output the reply starts, in case it goes wrong, and 0 if the
 /// client gets none. In a transaction that has to be `+OK`. `text` is what to save.
@@ -36,6 +36,7 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
             },
             .SaveUsers => if replace(in_dir(ctx, ctx.config_get(b"aclfile") ?? ""), w.text, ctx.process.id) is .None { .None } else { .Some("ERR There was an error trying to save the ACLs. Please check the server logs for more information") },
             .RewriteConfig => rewrite_config(ctx),
+            .ConfigSet => apply_config(mut ctx, w.text),
             .Disk(ask) => pulse.save.Disk.perform(mut ctx, ask),
         }
         // Who stops the server hears nothing.
@@ -56,6 +57,49 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
 }
 
 fn in_dir(ctx: pulse.ctx.Ctx, path: str) -> str { pulse.config.absolute(path, ctx.config_get(b"dir") ?? "/") }
+
+/// Sets the configuration that `cmd_config` checked and wrote as pairs in `text`. The directory is
+/// checked first, so that a bad one changes nothing.
+fn apply_config(mut ctx: pulse.ctx.Ctx, text: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let p = pulse.resp.Parser.new()
+    if p.next(text) is .Ready && p.argc() % 2 == 0 {
+        let i: u64 = 0
+        while i < p.argc() {
+            let name = p.arg(text, i)
+            let value = pulse.ctx.bytes_to_str(p.arg(text, i + 1))
+            if pulse.cmd.name_is(name, "dir") {
+                let full = pulse.config.absolute(value, ctx.config_get(b"dir") ?? "/")
+                let why = if value.len == 0 { .Some("No such file or directory") } else { why_not_dir(full) }
+                if why is .Some(text) { return .Some(config_set_failed(name, text)) }
+                let _ = ctx.config_set(name, full)
+            } else {
+                let _ = ctx.config_set(name, value)
+            }
+            i += 2
+        }
+        return .None
+    }
+    .Some("ERR CONFIG SET failed")
+}
+
+fn why_not_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let about = try { std.sys.Fs.stat(path)? } catch { e => return .Some(match e.kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .NotDir => "Not a directory",
+        .Other { code } => if code == 20 { "Not a directory" } else if code == 13 { "Permission denied" } else { "Invalid argument" },
+        _ => "Invalid argument",
+    }) }
+    if about.kind is .Dir { .None } else { .Some("Not a directory") }
+}
+
+fn config_set_failed(name: [u8], why: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR CONFIG SET failed (possibly related to argument '")
+    pulse.cmd.push_cstr(mut b, name)
+    b.push_str("') - $why")
+    b.to_str() ?? "ERR CONFIG SET failed"
+}
 
 /// The users that the file of the setting `aclfile` names.
 pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs { std.sys.Fs } {
@@ -78,6 +122,7 @@ fn replace(path: str, text: [u8], id: i32) -> Option<str> needs { std.sys.Fs } {
     try {
         write(draft, text)?
         std.sys.Fs.rename(draft, path)?
+        pulse.snapshot.sync_dir(path)?
         .None
     } catch {
         err => {
@@ -91,5 +136,5 @@ fn write(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, text)?
-    std.sys.Fs.sync(fd, .Ordered)?
+    std.sys.Fs.sync(fd, .Stable)?
 }

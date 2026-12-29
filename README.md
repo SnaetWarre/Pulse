@@ -125,7 +125,7 @@ A save in the background runs in a child process, and clients only wait while Pu
 
 ### Append-only file
 
-With `--aof`, Pulse appends each batch of changes to the file before it sends the replies, and calls `fsync` about once a second. A crash of Pulse alone should lose nothing it has confirmed. A power cut can lose about the last second. If the last request in the file was cut short, Pulse drops it and says so on startup. If the file is damaged earlier than that, Pulse refuses to start. A damaged length that points past the end of the file looks like a cut-short request, so everything after it is dropped. Expiry times are stored as absolute times, so a key keeps its deadline across a restart.
+With `--aof`, Pulse appends each batch of changes to the file before it sends the replies, and calls `fsync` about once a second by default (`appendfsync everysec`). `appendfsync always` calls it before every reply, and `appendfsync no` leaves it to the operating system. A crash of Pulse alone should lose nothing it has confirmed. A power cut can lose about the last second. If appending a request fails, for example because the disk is full, Pulse keeps the old file and refuses commands that may change data until it can write again. If the last request in the file was cut short, Pulse drops it and says so on startup. If the file is damaged earlier than that, Pulse refuses to start. A damaged length that points past the end of the file looks like a cut-short request, so everything after it is dropped. Expiry times are stored as absolute times, so a key keeps its deadline across a restart.
 
 `BGREWRITEAOF` makes the file as short as it can be, while clients go on. Pulse also does that by itself when the file is over 64 MB and twice as long as after the last time (`auto-aof-rewrite-min-size`, `auto-aof-rewrite-percentage`). With `--aof` the snapshot is only read when the append-only file is empty, and its keys then go into that file.
 
@@ -187,11 +187,11 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - Arrays, vector sets, Lua, replication, clustering and TLS are not supported yet.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
-- The append-only file is never rewritten, so it only grows.
+- `CONFIG SET appendonly` does nothing. Start Pulse with `--aof <path>` to write a log.
+- If syncing the append-only file fails, Pulse stops.
 - The key table shrinks only when three quarters of it are empty, or a quarter when memory is short under `maxmemory`.
 - Without `maxmemory` Pulse keeps accepting keys until the machine runs out of memory. With it, Pulse evicts keys or refuses writes, as `maxmemory-policy` says. It goes by its own total of what keys and client buffers take, which was 1% to 33% below what the system counted in our tests.
 - Collections take more memory than in Redis. 200,000 fields in one hash took 46 MB instead of 16 MB, and 50,000 hashes of three short fields 36 MB instead of 5 MB. Strings of 100 bytes took 48 MB instead of 34 MB.
-- If writing the append-only file fails, for example because the disk is full, Pulse stops.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
 - The commands queued by `MULTI` have no size limit.

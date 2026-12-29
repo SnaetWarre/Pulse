@@ -1399,12 +1399,15 @@ pub fn Db.entry_access(db: Db, i: u64) -> u64 {
 /// Makes room for `n` keys in the active database, which must be empty.
 pub fn Db.reserve(mut db: Db, n: u64) {
     if db.entries.len() > 0 || n < GROW_AT_ONCE { return }
+    // A damaged RDB names a huge count without the keys; never take more memory than this for it.
+    // Real keys grow the tables as they arrive.
+    let want = if n > 65_536u64 { 65_536u64 } else { n }
     let before = table_size(db)
     let cap: u64 = 8
-    while n >= cap / 4 * 3 { cap *= 2 }
+    while want >= cap / 4 * 3 { cap *= 2 }
     db.slots = Vec.filled(cap, 0)
     db.next = Next {}
-    db.entries.reserve(n)
+    db.entries.reserve(want)
     let after = table_size(db)
     db.held = db.held + after - before
     db.tables = db.tables + after - before

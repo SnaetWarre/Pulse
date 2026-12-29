@@ -67,6 +67,8 @@ pub struct State {
     pub rewrites: Record = Record {}
     /// Writes are refused, because the last save failed (`stop-writes-on-bgsave-error`).
     pub refusing: bool = false
+    /// Writes are refused because the log failed; the full error reply is in `aof_error`.
+    pub aof_error: Vec<u8> = []
     pub fork_us: u64 = 0
     pub forks: u64 = 0
     pub loaded: pulse.snapshot.Loaded = pulse.snapshot.Loaded {}
@@ -78,6 +80,9 @@ pub struct State {
     /// `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size`.
     grow_percent: u64 = 100
     grow_min: u64 = 67_108_864
+    /// `appendfsync`: `always` syncs before replies, `no` leaves it to the system.
+    pub sync_always: bool = false
+    pub sync_never: bool = false
 }
 
 pub const REFUSED: [u8] = b"MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Commands that may modify the data set are disabled, because this instance is configured to report errors during writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). Please check the Redis logs for details about the RDB error."
@@ -97,6 +102,9 @@ pub fn configure(mut ctx: pulse.ctx.Ctx) {
     for i in 0..numbers.len() / 2 { ctx.save.rules.push((numbers[i * 2], numbers[i * 2 + 1])) }
     ctx.save.grow_percent = ctx.config_u64(b"auto-aof-rewrite-percentage")
     ctx.save.grow_min = ctx.config_u64(b"auto-aof-rewrite-min-size")
+    let sync = ctx.config_get(b"appendfsync") ?? "everysec"
+    ctx.save.sync_always = sync == "always"
+    ctx.save.sync_never = sync == "no"
     judge(mut ctx)
 }
 
@@ -111,7 +119,52 @@ pub fn State.has_rules(s: State) -> bool { s.rules.len() > 0 }
 
 /// Whether the event loop has to look at it again soon, even if no client does anything.
 pub fn State.busy(s: State, dirty: u64) -> bool {
-    s.work is .Some(_) || s.want_save || s.want_rewrite || dirty > 0 && s.rules.len() > 0
+    s.work is .Some(_) || s.want_save || s.want_rewrite || s.aof_error.len() > 0 || dirty > 0 && s.rules.len() > 0
+}
+
+/// Remembers that the log can't be written, and says why once.
+pub fn aof_failed(mut ctx: pulse.ctx.Ctx, err: std.sys.IoError) {
+    if ctx.save.aof_error.len() > 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str("MISCONF Errors writing to the AOF file: ")
+    b.push_str(io_reason(err.kind))
+    ctx.save.aof_error = b.into_vec()
+    log(mut ctx, "can't write the append-only file: $err")
+}
+
+/// Forgets a failed write once the log takes bytes again.
+pub fn aof_ok(mut ctx: pulse.ctx.Ctx) {
+    if ctx.save.aof_error.len() == 0 { return }
+    ctx.save.aof_error = []
+    log(mut ctx, "the append-only file can be written again")
+}
+
+fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .Exists => "File exists",
+        .NotDir => "Not a directory",
+        .IsDir => "Is a directory",
+        .Invalid => "Invalid argument",
+        .NotEmpty => "Directory not empty",
+        .TimedOut => "Timed out",
+        .BrokenPipe => "Broken pipe",
+        .UnexpectedEof => "Unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable",
+        .Other { code } => {
+            match code {
+                5 => "Input/output error",
+                13 => "Permission denied",
+                20 => "Not a directory",
+                27 => "File too large",
+                28 => "No space left on device",
+                30 => "Read-only file system",
+                122 => "Disk quota exceeded",
+                _ => "I/O error",
+            }
+        },
+    }
 }
 
 /// Whether a rewrite only has to add the last changes. The event loop doesn't wait then.
@@ -245,7 +298,10 @@ fn reload(mut ctx: pulse.ctx.Ctx, save: bool, flush: bool, merge: bool) -> Optio
         ctx.db.flush_all()
     }
     // The log doesn't say how the keys came to be what they are now.
-    if logging && !(save && flush) { ctx.save.want_rewrite = true }
+    if logging && !(save && flush) {
+        ctx.db.journal.clear()
+        ctx.save.want_rewrite = true
+    }
     try {
         if pulse.snapshot.load_file(mut ctx, path, ctx.now_ms, merge)? is .Some(l) { ctx.save.loaded = l }
     } catch {
@@ -311,7 +367,8 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, mut aof: Option<pulse.aof.Aof>) needs { std.
     watch(mut ctx)
     if ctx.save.tail is .Some((from, to)) { add_tail(mut ctx, mut aof, from, to) }
     if ctx.save.work is .Some(_) || ctx.save.tail is .Some(_) { return }
-    if ctx.save.want_rewrite || grown(ctx) {
+    let rewrite = (ctx.save.want_rewrite || grown(ctx)) && ctx.save.aof_error.len() == 0
+    if rewrite {
         ctx.save.want_rewrite = false
         if start(mut ctx, .Rewrite) {
             // What comes from here on goes to the new log too, and that begins in database 0.

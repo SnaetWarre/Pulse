@@ -547,7 +547,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
-    if eq_ci(name, "save") || eq_ci(name, "stop-writes-on-bgsave-error") || eq_ci(name, "auto-aof-rewrite-percentage") || eq_ci(name, "auto-aof-rewrite-min-size") { pulse.save.configure(mut ctx) }
+    if eq_ci(name, "save") || eq_ci(name, "stop-writes-on-bgsave-error") || eq_ci(name, "auto-aof-rewrite-percentage") || eq_ci(name, "auto-aof-rewrite-min-size") || eq_ci(name, "appendfsync") { pulse.save.configure(mut ctx) }
     if eq_ci(name, "tracking-table-max-keys") { ctx.track.max_keys = ctx.config_u64(name) }
     if eq_ci(name, "requirepass") && ctx.users.all[0] is .Some(_) {
         let u = ctx.users.duplicate(0)

@@ -106,6 +106,21 @@ test "a file that can't be loaded says why" {
     assert why(good) == ""
 }
 
+test "a snapshot that names many keys can't make the keyspace reserve much" {
+    let ctx = context()
+    ctx.db.reserve(1_000_000)
+    assert ctx.db.used() < 16u64 * 1024u64 * 1024u64
+}
+
+test "a key that is there already is not replaced when a load fails on it" {
+    let ctx = context()
+    assert say(mut ctx, "SET a old") == "+OK\r\n"
+    let data = file(b"\x00\x01a\x01new\xff")
+    let failed = try { let _ = load(mut ctx, data, 1_000_000, false)?; false } catch { Broken { .. } => true }
+    assert failed
+    assert say(mut ctx, "GET a") == "$3\r\nold\r\n"
+}
+
 test "random damage to a snapshot never traps" {
     let ctx = context()
     for line in LINES { let _ = say(mut ctx, line) }

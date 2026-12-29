@@ -128,12 +128,13 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - There is no cluster mode. `CLUSTER`, `ASKING`, `READONLY` and `READWRITE` give the error that Redis gives when it is off.
 - Pulse refuses to start with a `dump.rdb` that holds vector sets, arrays, functions or hash templates, and names what it found. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2. `BACKUP` is missing.
 - `BGREWRITEAOF` gives an error without `--aof`. Redis then writes a log that it doesn't use.
+- `CONFIG SET appendonly` is accepted and does nothing, also when it changes between `yes` and `no`. Start Pulse with `--aof <path>` instead.
+- If syncing the append-only file fails, Pulse stops. Redis keeps running.
 - When the append-only file is empty and there is a `dump.rdb`, Pulse loads that and puts its keys into the log. Redis starts empty.
 - A server that never had any keys doesn't replace an existing `dump.rdb` when it stops by itself. Redis does. `SAVE` and `SHUTDOWN SAVE` do in both.
 - `rdb_changes_since_last_save` and the `save` rules count a command as one change. In Redis `RPUSH k a b c` counts as three.
 - `DEBUG RELOAD NOFLUSH` without `MERGE` gives an error when a key exists already. Redis stops.
 - `SAVE`, `DEBUG RELOAD` and the save after `FLUSHALL` don't count in the time that `SLOWLOG` and `INFO commandstats` give.
-- `CONFIG SET dir` isn't possible while Pulse runs, also with `enable-protected-configs`.
 - When Pulse is killed during a save, `temp-<number>.rdb` can stay behind, as with Redis. It can be deleted.
 - When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
 - A hash field that expired but is still there is removed by any hash command in Pulse, and tracking clients hear of the key then. In Redis some commands leave it, and clients hear of it when the server cleans up.
@@ -196,7 +197,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
 - The largest negative count of `HRANDFIELD`, `SRANDMEMBER` and `ZRANDMEMBER` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
-- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`. It checks a few values less strictly than Redis, such as `cluster-announce-ip` and `repl-backlog-size`, takes one word only for `cluster-slot-stats-enabled` and `oom-score-adj-values`, and never changes `dir` and `dbfilename`.
+- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`. It checks a few values less strictly than Redis, such as `cluster-announce-ip` and `repl-backlog-size`, and takes one word only for `cluster-slot-stats-enabled` and `oom-score-adj-values`.
 - `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it at startup, and refuses such a number in `CONFIG SET`.
 - `LCS` takes about a bit for each pair of bytes, where Redis takes four bytes, so it can answer where Redis is out of memory.
 - A request whose arguments don't end in `\r\n` is an error, and the connection closes. Redis skips two bytes there without a look at them.
