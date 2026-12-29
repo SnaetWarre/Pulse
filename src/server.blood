@@ -38,6 +38,8 @@ priv struct Conn {
     parser: pulse.resp.Parser
     out_at: u64 = 0
     mode: Mode = .ReadOnly
+    /// Side-table index of its TLS state, 0 for a plain connection.
+    tls: u32 = 0
     write_wanted: bool = false
     paused: bool = false
     /// The client sent everything it will. Run what is buffered, send the replies, then close.
@@ -63,8 +65,6 @@ priv struct Conn {
     /// With `sending`, how many bytes that send holds.
     in_flight: u64 = 0
     session: pulse.ctx.Session = pulse.ctx.Session.new()
-    /// Side-table index of its TLS state, 0 for a plain connection.
-    tls: u32 = 0
 }
 
 priv fn conn_new(fd: i32) -> Conn {
@@ -220,7 +220,6 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     while true {
         if ctx.ears_news { watch_ears(mut poll, mut ctx) }
         let tls_accepts: u64 = 0
-        let max_tls = ctx.config_u64(b"max-new-tls-connections-per-cycle")
         let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on() || ctx.tls.handshakes > 0, next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
@@ -257,6 +256,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
                 }
             } else if ev.token.raw >= LISTENER {
                 let .Some(e) = pulse.ears.find(ctx, ev.token.raw - LISTENER) else { continue }
+                let max_tls = ctx.config_u64(b"max-new-tls-connections-per-cycle")
                 loop {
                     if !ctx.ears[e].on { break }
                     if ctx.ears[e].tls && tls_accepts >= max_tls { break }
@@ -435,7 +435,7 @@ priv fn handle_client_impl(
                     return false
                 },
             }
-            note_tls_output(mut ctx, mut c, mut send_list)
+            if c.tls != 0 { note_tls_output(mut ctx, mut c, mut send_list) }
         }
         if !writable {
             return sync_interest(mut ctx, mut poll, mut c, lim)
@@ -467,10 +467,13 @@ priv fn handle_client_impl(
     if readable {
         if c.session.blocked && c.inbox.len() >= lim.input { return false }
         let got = recv_some(mut ctx, mut c, lim.recv)
-        if maybe_tls_denial(mut ctx, mut c, mut send_list) {
-            return sync_interest(mut ctx, mut poll, mut c, lim)
+        if c.tls != 0 {
+            if maybe_tls_denial(mut ctx, mut c, mut send_list) {
+                return sync_interest(mut ctx, mut poll, mut c, lim)
+            }
+            maybe_tls_user(mut ctx, mut c)
+            note_tls_output(mut ctx, mut c, mut send_list)
         }
-        note_tls_output(mut ctx, mut c, mut send_list)
         match got {
             .Data => {
                 process(mut c, mut ctx, now, lim)
@@ -569,6 +572,19 @@ priv fn maybe_tls_denial(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut send_list: Vec
     false
 }
 
+/// Uses the client certificate CN as the ACL user after the handshake when configured.
+priv fn maybe_tls_user(mut ctx: pulse.ctx.Ctx, mut c: Conn) needs { pulse.tls.Ops } {
+    if c.tls == 0 { return }
+    let on_cn = pulse.ctx.str_eq_ci(ctx.config_get(b"tls-auth-clients-user") ?? "off", "CN")
+    if pulse.tls.Ops.take_user_check(mut ctx, c.tls) && on_cn {
+        if pulse.tls.Ops.peer_cn(mut ctx, c.tls) is .Some(cn) {
+            if ctx.users.find(std.bytes.of_str(cn)) is .Some(at) {
+                ctx.log_in(mut c.session, at)
+            }
+        }
+    }
+}
+
 /// On a fatal TLS error, keeps the connection just long enough to flush the alert OpenSSL queued.
 priv fn tls_fatal(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut send_list: Vec<i32>) -> bool needs { pulse.tls.Ops } {
     if c.tls == 0 { return false }
@@ -658,6 +674,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
     let run = pulse.stats.begin()
+    let tls_out = if c.tls == 0 { 0u64 } else { pulse.tls.Ops.tx_pending(ctx, c.tls) }
     while !c.closing {
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         ctx.db.after = warmed
@@ -682,7 +699,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
                 }
                 // The second test lets other clients in between the parts of a long pipeline. A pause ends
                 // when the replies are sent, so it needs some.
-                let wait = unsent(ctx, c)
+                let wait = c.outbox.len() - c.out_at + tls_out
                 if wait > lim.output
                     || (c.parser.start - from > lim.run && c.parser.start < c.inbox.len() && wait > 0) {
                     c.paused = true
@@ -737,6 +754,7 @@ priv fn wants_read(c: Conn, lim: Limits) -> bool {
     !c.closing && !c.eof && ((!c.paused && !c.session.blocked) || c.inbox.len() < ahead(c, lim))
 }
 
+@inline(always)
 priv fn unsent(ctx: pulse.ctx.Ctx, c: Conn) -> u64 needs { pulse.tls.Ops } {
     let plain = c.outbox.len() - c.out_at
     if c.tls == 0 { plain } else { plain + pulse.tls.Ops.tx_pending(ctx, c.tls) }

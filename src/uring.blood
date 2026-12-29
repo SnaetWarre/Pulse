@@ -95,14 +95,16 @@ priv fn serve_uring(
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut touched, now_ms, lim)
         let tls_accepts: u64 = 0
-        let max_tls = ctx.config_u64(b"max-new-tls-connections-per-cycle")
-        while tls_accepts < max_tls && tls_pending.len() > 0 {
-            let (fd, ear_id) = tls_pending.pop() ?? continue
-            let .Some(e) = pulse.ears.find(ctx, ear_id) else { close_raw(fd); continue }
-            if take_conn(mut ctx, mut conns, ring, fd, e, client_count, now_ms) {
-                client_count += 1
-                queue_send(mut touched, mut conns[fd.to_u64()])
-                if ctx.ears[e].tls { tls_accepts += 1 }
+        if tls_pending.len() > 0 {
+            let max_tls = ctx.config_u64(b"max-new-tls-connections-per-cycle")
+            while tls_accepts < max_tls && tls_pending.len() > 0 {
+                let (fd, ear_id) = tls_pending.pop() ?? continue
+                let .Some(e) = pulse.ears.find(ctx, ear_id) else { close_raw(fd); continue }
+                if take_conn(mut ctx, mut conns, ring, fd, e, client_count, now_ms) {
+                    client_count += 1
+                    queue_send(mut touched, mut conns[fd.to_u64()])
+                    if ctx.ears[e].tls { tls_accepts += 1 }
+                }
             }
         }
         loop {
@@ -129,6 +131,7 @@ priv fn serve_uring(
                 }
                 ctx.ears[e].on = false
                 ctx.ears_news = true
+                let max_tls = if ctx.ears[e].tls { ctx.config_u64(b"max-new-tls-connections-per-cycle") } else { 0u64 }
                 if done.res < 0 {
                     ctx.ears[e].failed = true
                 } else if ctx.ears[e].tls && tls_accepts >= max_tls {
@@ -290,6 +293,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
                     r.closing = true
                     return
                 }
+                maybe_tls_user(mut ctx, mut r)
                 match io {
                     .Failed => { tls_fail_uring(mut ctx, mut r); return },
                     .Closed => {

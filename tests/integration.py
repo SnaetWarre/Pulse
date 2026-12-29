@@ -5389,7 +5389,7 @@ def cert_der_hash(path):
 @test(
     "tls_server",
     checks=("plain", "listeners", "tls13", "tls12", "certs", "client_list", "info",
-            "pipeline", "large", "optional", "required", "clean_close"),
+            "pipeline", "large", "optional", "cn_user", "required", "clean_close"),
     pulse_only=True, timeout=60,
 )
 def tls_server(ctx):
@@ -5462,6 +5462,15 @@ def tls_server(ctx):
     ok = ok and tls_ping(ctx, tls_port, cert="client.pem")
     rejected = not tls_ping(ctx, tls_port, cert="client_other.pem")
     ctx.check("optional", ok and rejected, (ok, rejected))
+
+    # tls-auth-clients-user CN picks the ACL user with the client certificate's common name.
+    expect_raw(plain, ("ACL", "SETUSER", "testclient", "on", "+@all"), b"+OK\r\n")
+    expect_raw(plain, ("CONFIG", "SET", "tls-auth-clients-user", "CN"), b"+OK\r\n")
+    who = TLSConn(tls_port, tls_context(ctx, cert="client.pem"))
+    expect_raw(who, ("ACL", "WHOAMI"), reply_bulk(b"testclient"))
+    who.close()
+    expect_raw(plain, ("CONFIG", "SET", "tls-auth-clients-user", "off"), b"+OK\r\n")
+    ctx.check("cn_user", True)
 
     # auth-clients yes requires a trusted client certificate.
     plain.command("CONFIG", "SET", "tls-auth-clients", "yes")

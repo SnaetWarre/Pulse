@@ -230,6 +230,8 @@ priv layer NoTls: pulse.tls.Ops {
     fn mark_tcp_eof(mut _ctx: pulse.ctx.Ctx, _idx: u32) {}
     fn mark_protected(mut _ctx: pulse.ctx.Ctx, _idx: u32) {}
     fn take_protected(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn peer_cn(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> Option<str> { Option.None }
+    fn take_user_check(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
     fn take_rx(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> std.bytes.Bytes { std.bytes.Bytes.new() }
     fn put_rx(mut _ctx: pulse.ctx.Ctx, _idx: u32, move _b: std.bytes.Bytes) {}
     fn feed_and_pump(mut _ctx: pulse.ctx.Ctx, _idx: u32, _data: [u8], mut _inbox: std.bytes.Bytes, _max_plain: u64) -> pulse.tls.Io { .Failed }

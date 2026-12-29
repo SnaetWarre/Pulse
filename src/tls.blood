@@ -28,6 +28,7 @@ pub struct Conn {
     pub fed: u64 = 0,
     pub protected_pending: bool = false,
     pub protected_sent: bool = false,
+    pub user_checked: bool = false,
 }
 
 pub fn Conn.new() -> Conn { Conn {} }
@@ -374,6 +375,7 @@ priv fn do_alloc_server(mut ctx: pulse.ctx.Ctx, now_ms: i64) -> Result<u32, str>
     ctx.tls.conns[slot].fed = 0
     ctx.tls.conns[slot].protected_pending = false
     ctx.tls.conns[slot].protected_sent = false
+    ctx.tls.conns[slot].user_checked = false
     ctx.tls.handshakes += 1
     .Ok((slot + 1).to_u32())
 }
@@ -416,6 +418,20 @@ priv fn do_handshake_done(ctx: pulse.ctx.Ctx, idx: u32) -> bool {
 priv fn do_is_fatal(ctx: pulse.ctx.Ctx, idx: u32) -> bool {
     if !do_active(ctx, idx) { return false }
     ctx.tls.conns[(idx - 1).to_u64()].fatal
+}
+
+priv fn do_peer_cn(ctx: pulse.ctx.Ctx, idx: u32) -> Option<str> needs { pulse.ossl.Crypto } {
+    if !do_active(ctx, idx) { return .None }
+    let .Some(o) = ctx.tls.ossl else { return .None }
+    pulse.ossl.Crypto.tls_peer_cn(o, ctx.tls.conns[(idx - 1).to_u64()].handle)
+}
+
+priv fn do_take_user_check(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool {
+    if !do_active(ctx, idx) { return false }
+    let slot = (idx - 1).to_u64()
+    if !ctx.tls.conns[slot].handshake_done || ctx.tls.conns[slot].user_checked { return false }
+    ctx.tls.conns[slot].user_checked = true
+    true
 }
 
 priv fn do_mark_protected(mut ctx: pulse.ctx.Ctx, idx: u32) {
@@ -845,6 +861,8 @@ pub service Ops {
     fn mark_tcp_eof(mut ctx: pulse.ctx.Ctx, idx: u32);
     fn mark_protected(mut ctx: pulse.ctx.Ctx, idx: u32);
     fn take_protected(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool;
+    fn peer_cn(mut ctx: pulse.ctx.Ctx, idx: u32) -> Option<str>;
+    fn take_user_check(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool;
     fn take_rx(mut ctx: pulse.ctx.Ctx, idx: u32) -> std.bytes.Bytes;
     fn put_rx(mut ctx: pulse.ctx.Ctx, idx: u32, move b: std.bytes.Bytes);
     fn feed_and_pump(mut ctx: pulse.ctx.Ctx, idx: u32, data: [u8], mut inbox: std.bytes.Bytes, max_plain: u64) -> Io;
@@ -875,6 +893,8 @@ pub layer Live: Ops needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena, std.sy
     fn mark_tcp_eof(mut ctx: pulse.ctx.Ctx, idx: u32) { do_mark_tcp_eof(mut ctx, idx) }
     fn mark_protected(mut ctx: pulse.ctx.Ctx, idx: u32) { do_mark_protected(mut ctx, idx) }
     fn take_protected(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool { do_take_protected(mut ctx, idx) }
+    fn peer_cn(mut ctx: pulse.ctx.Ctx, idx: u32) -> Option<str> { do_peer_cn(ctx, idx) }
+    fn take_user_check(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool { do_take_user_check(mut ctx, idx) }
     fn take_rx(mut ctx: pulse.ctx.Ctx, idx: u32) -> std.bytes.Bytes { do_take_rx(mut ctx, idx) }
     fn put_rx(mut ctx: pulse.ctx.Ctx, idx: u32, move b: std.bytes.Bytes) { do_put_rx(mut ctx, idx, move b) }
     fn feed_and_pump(mut ctx: pulse.ctx.Ctx, idx: u32, data: [u8], mut inbox: std.bytes.Bytes, max_plain: u64) -> Io { do_feed_and_pump(mut ctx, idx, data, mut inbox, max_plain) }
@@ -949,8 +969,10 @@ pub layer OutgoingLive: Outgoing needs { pulse.ossl.Crypto, std.mem.Arena, std.s
 priv fn do_out_new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.ossl.Crypto, std.mem.Arena } {
     if ctx.tls.client_ctx == 0 { return .Err("TLS client is not configured") }
     let .Some(o) = ctx.tls.ossl else { return .Err("TLS is not loaded") }
-    let host_c = try { std.ffi.CStr.from_str(host)? } catch { std.Malformed { .. } => return .Err("peer name contains a NUL byte") }
-    let is_ip = try { let _ = std.sys.IpAddr.parse(host)?; true } catch { std.Malformed { .. } => false }
+    let expected = ctx.config_get(b"tls-expected-peer-name") ?? ""
+    let name = if expected.len > 0 { expected } else { host.clone() }
+    let host_c = try { std.ffi.CStr.from_str(name)? } catch { std.Malformed { .. } => return .Err("peer name contains a NUL byte") }
+    let is_ip = try { let _ = std.sys.IpAddr.parse(name)?; true } catch { std.Malformed { .. } => false }
     let handle = match pulse.ossl.Crypto.conn_new_client(o, ctx.tls.client_ctx, host_c, is_ip) {
         .Ok(h) => h,
         .Err(msg) => return .Err(msg),
