@@ -279,7 +279,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
                 let rx = pulse.tls.Ops.take_rx(mut ctx, r.tls)
                 ring.copy_buf_into(buf, done.res.to_u32(), mut rx)
                 let before = r.inbox.len()
-                let io = pulse.tls.Ops.feed_and_pump(mut ctx, r.tls, rx.view_of(), mut r.inbox, lim.recv)
+                let io = pulse.tls.Ops.feed_and_pump(mut ctx, r.tls, rx.view_of(), mut r.inbox, 1_000_000_000)
                 pulse.tls.Ops.put_rx(mut ctx, r.tls, move rx)
                 let added = r.inbox.len() - before
                 if added > 0 { count_read(mut r, added) } else { r.session.traffic.reads += 1 }
