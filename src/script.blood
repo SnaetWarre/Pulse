@@ -526,8 +526,15 @@ fn call_host(mut ctx: pulse.ctx.Ctx, mut e: Engine, id: u32, c: pulse.lua.Args) 
         },
         SHA1HEX => {
             if c.n != 1 { fail e.raise("wrong number of arguments")? }
-            let s = e.vm.str_arg(c, 1)?
-            e.vm.heap.str(pulse.sha1.hex(e.vm.heap.bytes(s)))?
+            let digest: Vec<u8> = match e.vm.arg(c, 1) {
+                .Str(s) => std.bytes.of_str(pulse.sha1.hex(e.vm.heap.bytes(s))),
+                .Num(_) => {
+                    let s = e.vm.str_arg(c, 1)?
+                    std.bytes.of_str(pulse.sha1.hex(e.vm.heap.bytes(s)))
+                },
+                _ => std.bytes.of_str(pulse.sha1.hex(b"")),
+            }
+            e.vm.heap.str_move(move digest)?
         },
         LOG => {
             log(mut ctx, mut e, c)?
@@ -535,14 +542,23 @@ fn call_host(mut ctx: pulse.ctx.Ctx, mut e: Engine, id: u32, c: pulse.lua.Args) 
         },
         SETRESP => {
             if c.n != 1 { fail e.raise("redis.setresp() requires one argument.")? }
-            let v = e.vm.num_arg(c, 1)?
-            if v != 2.0 && v != 3.0 { fail e.raise("RESP version must be 2 or 3.")? }
-            e.ses.resp = if v == 3.0 { 3 } else { 2 }
+            let x: f64 = match e.vm.arg(c, 1) {
+                .Num(v) => v,
+                .Str(s) => e.vm.heap.number(.Str(s)) ?? 0.0,
+                _ => 0.0,
+            }
+            let v = pulse.lua.to_int(x)
+            if v != 2 && v != 3 { fail e.raise("RESP version must be 2 or 3.")? }
+            e.ses.resp = if v == 3 { 3 } else { 2 }
             return 0
         },
         SET_REPL => {
             if c.n != 1 { fail e.raise("redis.set_repl() requires one argument.")? }
-            let v = e.vm.int_arg(c, 1)?
+            let v: i64 = match e.vm.arg(c, 1) {
+                .Num(x) => pulse.lua.to_int(x),
+                .Str(s) => match e.vm.heap.number(.Str(s)) { .Some(x) => pulse.lua.to_int(x), .None => 0 },
+                _ => 0,
+            }
             if v < 0 || v > 3 { fail e.raise("Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.")? }
             e.run.logged = v & 1 != 0
             return 0
@@ -568,10 +584,18 @@ fn Engine.raise(mut e: Engine, text: str) -> pulse.lua.Raise fails { pulse.lua.R
 
 fn log(mut ctx: pulse.ctx.Ctx, mut e: Engine, c: pulse.lua.Args) fails { pulse.lua.Raise } {
     if c.n < 2 { fail e.raise("redis.log() requires two arguments or more.")? }
-    let .Num(level) = e.vm.arg(c, 1) else { fail e.raise("First argument must be a number (log level).")? }
-    if !(level >= 0.0 && level < 4.0) { fail e.raise("Invalid log level.")? }
+    let level: f64 = match e.vm.arg(c, 1) {
+        .Num(x) => x,
+        .Str(s) => match e.vm.heap.number(.Str(s)) {
+            .Some(x) => x,
+            .None => fail e.raise("First argument must be a number (log level).")?,
+        },
+        _ => fail e.raise("First argument must be a number (log level).")?,
+    }
+    let rank = pulse.lua.to_int(level)
+    if rank < 0 || rank > 3 { fail e.raise("Invalid log level.")? }
     let least: f64 = match ctx.config_get(b"loglevel") ?? "notice" { "debug" => 0.0, "verbose" => 1.0, "notice" => 2.0, _ => 3.0 }
-    if level < least || ctx.log.len() >= MAX_LOG { return }
+    if rank.to_f64() < least || ctx.log.len() >= MAX_LOG { return }
     let line: Vec<u8> = []
     for i in 2..c.n + 1 {
         if i > 2 { line.push(' ') }

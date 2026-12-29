@@ -250,6 +250,8 @@ pub struct Session {
     /// Its place in `Ctx.users`.
     pub user: u64 = 0
     pub restricted_pubsub: bool = false
+    /// SCRIPT DEBUG YES or SYNC on this connection.
+    pub script_debug: bool = false
     /// Blocking state.
     pub blocked: bool = false
     /// The blocked command gets no reply, because of CLIENT REPLY.

@@ -118,6 +118,9 @@ fn Vm.json_int(mut vm: Vm, c: Args, i: u64, now: i64, least: i64, most: i64) -> 
 // ---------------------------------------------------------------------------
 // encode
 
+/// The most JSON that one call makes. A table of a few elements can stand for a huge sparse array.
+const MAX_ENCODE: u64 = 67_108_864
+
 fn push_json_text(mut out: Vec<u8>, b: [u8]) {
     out.push('"')
     let from: u64 = 0
@@ -156,7 +159,7 @@ fn Vm.array_size(mut vm: Vm, t: u32) -> i64 fails { Raise } {
     while vm.heap.entry_from(t, at) is .Some((next, k, _)) {
         at = next
         let .Num(x) = k else { return -1 }
-        if !(x > 0.0 && std.f64.floor(x) == x) { return -1 }
+        if !(x > 0.0 && x <= 2_147_483_647.0 && std.f64.floor(x) == x) { return -1 }
         if x > most { most = x }
         items += 1
     }
@@ -177,6 +180,7 @@ fn Vm.encode(mut vm: Vm, mut out: Vec<u8>, first: Value) fails { Raise } {
     let levels: Vec<Level> = []
     let v = first
     loop {
+        if out.len() > MAX_ENCODE { fail vm.heap.fail("not enough memory") }
         // Write `v`, or open it if it is a table.
         match v {
             .Str(s) => push_json_text(mut out, vm.heap.bytes(s)),
@@ -204,7 +208,10 @@ fn Vm.encode(mut vm: Vm, mut out: Vec<u8>, first: Value) fails { Raise } {
         vm.heap.reserve(out.len() + levels.len() * 24)?
         // Find the next value, and close what is done.
         loop {
-            if levels.len() == 0 { return }
+            if levels.len() == 0 {
+                if out.len() > MAX_ENCODE { fail vm.heap.fail("not enough memory") }
+                return
+            }
             let l = levels.len() - 1
             let at = levels[l].at
             let t = levels[l].table
@@ -395,7 +402,9 @@ fn JsonReader.next(mut r: JsonReader, mut vm: Vm, id: u32) -> JsonToken fails { 
     if c == '-' || c == '+' || is_num(c) || (c | 32) == 'i' || (c | 32) == 'n' {
         let end = number_end(s, at)
         if end == at { return json_bad(at, if c == '-' || c == '+' { "invalid number" } else { "invalid token" }) }
-        if vm.json.decode_invalid != .Yes && beyond_json(s, at) { return json_bad(at, "invalid number") }
+        if vm.json.decode_invalid != .Yes && beyond_json(s, at) {
+            return json_bad(at, if is_num(c) || c == '-' { "invalid number" } else { "invalid token" })
+        }
         let .Some(x) = parse_number(s[at..end]) else { return json_bad(at, "invalid number") }
         r.at = end
         return JsonToken { kind: .Number, at, value: .Num(x), text: "" }

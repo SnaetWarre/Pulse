@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG` and `ACL` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG`, `ACL`, scripting and function commands.
 
 - `MIGRATE` is missing.
 - Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
@@ -197,3 +197,9 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `subexpiry` in `INFO keyspace` counts the hashes with an expiring field at that moment. Redis still counts one after `HPERSIST`.
 - `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
 - `SET` with `GET` and a digest of the wrong length replies with the error only. Redis sends the old value and then the error, which is one reply too many.
+- The Lua debugger is not implemented. `SCRIPT DEBUG YES|SYNC|NO` is remembered per connection, and `EVALSHA`/`EVALSHA_RO` are refused while it is on as Redis does, but `EVAL` runs straight away instead of pausing for debugger commands, and `redis.breakpoint` and `redis.debug` do nothing.
+- `EVAL` keeps at most 500 scripts it compiled and drops the least recently used one. `SCRIPT LOAD` scripts stay until `SCRIPT FLUSH`. Redis keeps every script until it is flushed.
+- Lua `pairs` and `cjson.encode` visit string keys of a table in insertion order, where Redis follows its Lua hash table order. Values agree; the order of named fields in JSON and in `pairs` output can differ. `FUNCTION LIST` and `FUNCTION DUMP` also use the order libraries were loaded.
+- `cjson.encode` fails with `ERR not enough memory` once one call would build more than 64 MiB. This stops a tiny table with a huge sparse array and the sparse check turned off from taking the server for a long time, as it does in Redis.
+- Expressions made only of numeric literals can fold signed zero the other way, for example `(-0.0) + (0)` gives `-0` in Pulse and `0` in Redis. Numbers computed at run time agree.
+- A script's Lua VM has a 512 MiB memory limit, shared by every script the server runs, and functions keep their compiled code in it after loading.

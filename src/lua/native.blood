@@ -177,6 +177,23 @@ pub fn to_int(x: f64) -> i64 {
     if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { x.to_i64() } else { std.i64.MIN }
 }
 
+/// A number as C's cast to 32-bit int does, as the reference's Lua runs it.
+pub fn to_i32_c(x: f64) -> i32 {
+    if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN }
+}
+
+/// A number as C's cast to unsigned 64 bits does on x86-64.
+pub fn to_u64_c(x: f64) -> u64 {
+    let half: f64 = 9223372036854775808.0
+    if !(x < half) {
+        let y = x - half
+        let v = if y >= -9223372036854775808.0 && y < half { y.to_i64() } else { std.i64.MIN }
+        return v.to_u64() ^ 0x8000_0000_0000_0000
+    }
+    let v = if x >= -9223372036854775808.0 { x.to_i64() } else { std.i64.MIN }
+    v.to_u64()
+}
+
 pub fn Vm.int_arg(mut vm: Vm, c: Args, i: u64) -> i64 fails { Raise } { to_int(vm.num_arg(c, i)?) }
 
 pub fn Vm.opt_int(mut vm: Vm, c: Args, i: u64, other: i64) -> i64 fails { Raise } {

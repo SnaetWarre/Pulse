@@ -68,7 +68,9 @@ pub fn Heap.get_str(h: Heap, t: u32, key: u32) -> Value {
     if tb.slots.len() == 0 {
         let i: u64 = 0
         while i < nodes.len() {
-            if nodes[i].key is .Str(k) && k == key { return nodes[i].val }
+            if nodes[i].key is .Str(k) {
+                if k == key { return nodes[i].val }
+            }
             i += 1
         }
         return .Nil
@@ -80,7 +82,9 @@ pub fn Heap.get_str(h: Heap, t: u32, key: u32) -> Value {
         let s = slots[i]
         if s == 0 { return .Nil }
         let n = nodes[s.to_u64() - 1]
-        if n.key is .Str(k) && k == key { return n.val }
+        if n.key is .Str(k) {
+            if k == key { return n.val }
+        }
         i = (i + 1) & mask
     }
 }

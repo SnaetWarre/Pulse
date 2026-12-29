@@ -22,26 +22,30 @@ fn Vm.msgpack_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
         vm.heap.work(out.len() / 8)
         return vm.ret(c, vm.heap.str_move(move out)?)
     }
-    let s = vm.str_arg(c, 1)?
-    let len = vm.heap.bytes(s).len()
     let limit: i64 = 0
     let from: i64 = 0
+    if id == 3 { limit = vm.int_arg(c, 2)? }
+    let s = vm.str_arg(c, 1)?
+    let len = vm.heap.bytes(s).len()
     if id == 2 {
         limit = 1
         from = vm.opt_int(c, 2, 0)?
     } else if id == 3 {
-        limit = vm.int_arg(c, 2)?
         from = vm.opt_int(c, 3, 0)?
     }
-    if limit < 0 || from < 0 { fail vm.heap.fail("Invalid request to unpack with offset of $from and limit of $len.") }
-    if from.to_u64() > len { fail vm.heap.fail("Start offset $from greater than input length $len.") }
+    if limit < 0 || from < 0 {
+        fail vm.heap.fail("Invalid request to unpack with offset of ${from.to_i32()} and limit of $len.")
+    }
+    if from.to_u64() > len { fail vm.heap.fail("Start offset ${from.to_i32()} greater than input length $len.") }
     let all = limit == 0 && from == 0
     if all { limit = std.i64.MAX }
     vm.heap.work((len - from.to_u64()) / 8)
     let at = from.to_u64()
     let values: Vec<Value> = []
     while at < len && values.len().to_i64() < limit {
-        if values.len() > 7_900 { fail vm.heap.fail("too many results to unpack") }
+        if values.len() > 7_900 {
+            fail vm.heap.fail("stack overflow (too many return values at once; use unpack_one or unpack_limit instead.)")
+        }
         values.push(vm.unpack_value(s, mut at)?)
     }
     vm.room(c.at + values.len() + 1)?
@@ -340,7 +344,14 @@ fn Vm.struct_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
     let total: u64 = 0
     while vm.next_option(s, mut f)? is .Some((o, size)) {
         total += padding(f, o, size, total)
-        if o == 's' { fail vm.bad_arg(c, 1, "option 's' has no fixed size") }
+        match o {
+            'b' | 'B' | 'h' | 'H' | 'l' | 'L' | 'T' | 'd' | 'f' | 'x' | 'i' | 'I' | 'c' => {},
+            's' => fail vm.bad_arg(c, 1, "option 's' has no fixed size"),
+            _ => {
+                let what = std.text.from_utf8_lossy([o].to_vec())
+                fail vm.bad_arg(c, 1, "invalid format option '$what'")
+            },
+        }
         if o == 'c' && size == 0 { fail vm.bad_arg(c, 1, "option 'c0' has no fixed size") }
         total += size
         if total > 2_147_483_647 { fail vm.bad_arg(c, 1, "format result too large") }
@@ -365,8 +376,7 @@ fn Vm.struct_pack(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
             'b' | 'B' | 'h' | 'H' | 'l' | 'L' | 'T' | 'i' | 'I' => {
                 let x = vm.pack_arg(c, arg)?
                 arg += 1
-                let v = if x < 0.0 { to_int(x).to_u64() } else { x.to_u64() }
-                put_bytes(mut out, v, size, f.little)
+                put_bytes(mut out, to_u64_c(x), size, f.little)
             },
             'x' => out.push(0),
             'f' => {
@@ -428,9 +438,9 @@ fn Vm.struct_unpack(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
                     // The number before it is the size.
                     let last: Value = if values.len() == 0 { .Nil } else { values.pop() ?? .Nil }
                     let .Num(x) = last else { fail vm.heap.fail("format 'c0' needs a previous size") }
-                    let n = x.to_u64()
-                    if n > len - at { fail vm.bad_arg(c, 2, "data string too short") }
-                    end = at + n
+                    let n = to_int(x).to_i32().to_i64()
+                    if n < 0 || n.to_u64() > len - at { fail vm.bad_arg(c, 2, "data string too short") }
+                    end = at + n.to_u64()
                 }
                 let part = vm.heap.bytes(d)[at..end].to_vec()
                 values.push(vm.heap.str_move(move part)?)

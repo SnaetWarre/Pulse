@@ -2830,6 +2830,36 @@ def script_words(text):
     return out
 
 
+def resp_items(raw):
+    """Splits a RESP array reply into the raw bytes of its items."""
+    def span(at):
+        tag = raw[at:at + 1]
+        end = raw.index(b"\r\n", at) + 2
+        if tag in (b"*", b"~", b">", b"%"):
+            n = int(raw[at + 1:end - 2])
+            if n < 0:
+                return end
+            for _ in range(n * (2 if tag == b"%" else 1)):
+                end = span(end)
+            return end
+        if tag in (b"$", b"!", b"="):
+            n = int(raw[at + 1:end - 2])
+            return end if n < 0 else end + n + 2
+        return end
+    if not raw.startswith(b"*"):
+        return None
+    end = raw.index(b"\r\n") + 2
+    n = int(raw[1:end - 2])
+    if n < 0:
+        return None
+    items = []
+    for _ in range(n):
+        nxt = span(end)
+        items.append(raw[end:nxt])
+        end = nxt
+    return items
+
+
 def run_script_lines(ctx, srv, lines):
     """Runs a block of scripts.txt. Returns each line with its answer."""
     clients = {}
@@ -2865,7 +2895,15 @@ def run_script_lines(ctx, srv, lines):
                 except TimeoutError:
                     raise AssertionError(f"no answer to {line} on port {srv.port}")
                 # Client numbers differ.
-                out.append((line, re.sub(rb"(\r\nid\r\n):\d+", rb"\1:N", raw)))
+                raw = re.sub(rb"(\r\nid\r\n):\d+", rb"\1:N", raw)
+                # The order of libraries that FUNCTION LIST returns is unspecified.
+                words = script_words(text)
+                if len(words) >= 2 and words[0].upper() == b"FUNCTION" and words[1].upper() == b"LIST":
+                    items = resp_items(raw)
+                    if items is not None:
+                        head_end = raw.index(b"\r\n") + 2
+                        raw = raw[:head_end] + b"".join(sorted(items))
+                out.append((line, raw))
     for c in clients.values():
         c.close()
     return out
@@ -2988,6 +3026,44 @@ def script_log(ctx):
         except RuntimeError as e:
             failed = "exited" in str(e)
         ctx.check("damaged", failed, repr(bad[:80]))
+
+
+@test("script_aof_restart", checks=("error", "data", "libs", "gone"), pulse_only=True, timeout=60)
+def script_aof_restart(ctx):
+    """A script that fails keeps its writes, and function changes come back with the log."""
+    path = os.path.join(ctx.tmpdir, "script_restart.aof")
+    lib1 = "#!lua name=one\nredis.register_function('g',function() return 2 end)\nredis.register_function('f',function(k) redis.call('set',k[1],'v') return 1 end)"
+    lib2 = "#!lua name=two\nredis.register_function('h',function() return 3 end)"
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        raw = c.command("EVAL", "redis.call('set','a',1) redis.call('incr','a') error('boom')", "0")[0]
+        ctx.check("error", raw.startswith(b"-ERR ") and b"boom" in raw, repr(raw))
+        c.command("EVAL", "redis.call('select',1) redis.call('set','b',2) redis.call('set','c',3)", "0")
+        c.command("SELECT", "0")
+        c.command("FUNCTION", "LOAD", lib1)
+        c.command("FUNCTION", "LOAD", lib2)
+        payload = c.command("FUNCTION", "DUMP")[1][1]
+        c.command("FCALL", "f", "1", "k1")
+        c.command("FUNCTION", "DELETE", "one")
+        c.command("FUNCTION", "FLUSH")
+        c.command("FUNCTION", "RESTORE", payload)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("data", c.command("GET", "a")[0] == b"$1\r\n2\r\n")
+        ctx.check("data", c.command("SELECT", "1")[0] == b"+OK\r\n" and c.command("GET", "b")[0] == b"$1\r\n2\r\n"
+                  and c.command("GET", "c")[0] == b"$1\r\n3\r\n")
+        c.command("SELECT", "0")
+        ctx.check("libs", c.command("FCALL", "g", "0")[0] == b":2\r\n" and c.command("FCALL", "h", "0")[0] == b":3\r\n")
+        ctx.check("data", c.command("GET", "k1")[0] == b"$1\r\nv\r\n")
+        ctx.check("libs", c.command("FUNCTION", "LIST", "LIBRARYNAME", "missing")[0] == b"*0\r\n")
+        c.command("FUNCTION", "DELETE", "one")
+        c.command("FUNCTION", "DELETE", "two")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("gone", c.command("FCALL", "g", "0")[0].startswith(b"-ERR Function not found"))
+        ctx.check("data", c.command("GET", "a")[0] == b"$1\r\n2\r\n")
 
 
 @test("script_limits", checks=("answers", "alive", "memory", "hidden"), pulse_only=True, timeout=120)

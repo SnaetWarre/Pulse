@@ -83,8 +83,8 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_FUNCTION_KILL => kill(mut ctx, mut out, true),
         pulse.table.C_SCRIPT_DEBUG => {
             let mode = p.arg(buf, 2)
-            if pulse.cmd.name_is(mode, "NO") { ok(mut out) }
-            else if pulse.cmd.name_is(mode, "YES") || pulse.cmd.name_is(mode, "SYNC") { pulse.cmd.fail_with(mut out, "ERR Pulse has no debugger for scripts") }
+            if pulse.cmd.name_is(mode, "NO") { ses.script_debug = false; ok(mut out) }
+            else if pulse.cmd.name_is(mode, "YES") || pulse.cmd.name_is(mode, "SYNC") { ses.script_debug = true; ok(mut out) }
             else { pulse.cmd.fail_with(mut out, "ERR Use SCRIPT DEBUG YES/SYNC/NO") }
         },
         pulse.table.C_SCRIPT_HELP => pulse.cmd.reply_lines(mut out, SCRIPT_HELP[..]),
@@ -251,6 +251,7 @@ fn key_count(p: pulse.resp.Parser, buf: [u8], bad: str) -> std.Result<u64, str> 
 const NOT_READ_ONLY: str = "ERR Can not execute a script with write flag using *_ro command."
 
 fn eval(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, by_sha: bool, ro: bool) -> pulse.cmd.Action {
+    if by_sha && ses.script_debug { return pulse.cmd.fail_with(mut out, "ERR Please use EVAL instead of EVALSHA for debugging") }
     let known: Option<u64> = .None
     if by_sha {
         known = ctx.scripts.with_sha(p.arg(buf, 1))

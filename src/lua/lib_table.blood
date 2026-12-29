@@ -55,8 +55,8 @@ fn Vm.table_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
 fn Vm.table_concat(mut vm: Vm, c: Args) -> Did fails { Raise } {
     let t = vm.table_arg(c, 1)?
     let sep = if vm.arg(c, 2) is .Nil { vm.heap.intern("") } else { vm.str_arg(c, 2)? }
-    let i = vm.opt_int(c, 3, 1)?
-    let last = if vm.arg(c, 4) is .Nil { vm.heap.length(t).to_i64() } else { vm.int_arg(c, 4)? }
+    let i = vm.opt_int(c, 3, 1)?.to_i32().to_i64()
+    let last = if vm.arg(c, 4) is .Nil { vm.heap.length(t).to_i64() } else { vm.int_arg(c, 4)?.to_i32().to_i64() }
     let out: Vec<u8> = []
     while i <= last {
         let v = vm.heap.get_num(t, i.to_f64())
@@ -89,7 +89,7 @@ fn Vm.table_insert(mut vm: Vm, c: Args) -> Did fails { Raise } {
         return .Ret(0)
     }
     if c.n != 3 { fail vm.heap.fail("wrong number of arguments to 'insert'") }
-    let pos = vm.int_arg(c, 2)?
+    let pos = vm.int_arg(c, 2)?.to_i32().to_i64()
     // Redis would move every index down to a negative position, which can take forever.
     if pos < -1_000_000 { fail vm.bad_arg(c, 2, "position out of bounds") }
     vm.writable(t)?
@@ -106,7 +106,7 @@ fn Vm.table_insert(mut vm: Vm, c: Args) -> Did fails { Raise } {
 fn Vm.table_remove(mut vm: Vm, c: Args) -> Did fails { Raise } {
     let t = vm.table_arg(c, 1)?
     let n = vm.heap.length(t)
-    let pos = vm.opt_int(c, 2, n.to_i64())?
+    let pos = vm.opt_int(c, 2, n.to_i64())?.to_i32().to_i64()
     if pos < 1 || pos > n.to_i64() { return .Ret(0) }
     vm.writable(t)?
     let i = pos.to_u64()
@@ -238,7 +238,7 @@ fn Vm.math_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             vm.stack[c.at + 1] = .Num(e.to_f64())
             return .Ret(2)
         },
-        13 => scale(x, vm.int_arg(c, 2)?),
+        13 => scale(x, vm.int_arg(c, 2)?.to_i32().to_i64()),
         14 => std.f64.log10(x),
         15 => std.f64.ln(x),
         16 | 17 => {

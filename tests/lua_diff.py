@@ -518,12 +518,26 @@ def main():
         raise SystemExit("blood not found")
     td = tempfile.mkdtemp(prefix='luadiff-')
     cli = os.path.join(td, 'luacli')
+    # Blood needs both packages in a workspace; copy the sources into one here.
+    ws = os.path.join(td, 'ws')
+    os.makedirs(os.path.join(ws, 'pulse'))
+    shutil.copy(os.path.join(ROOT, 'package.blood'), os.path.join(ws, 'pulse'))
+    shutil.copytree(os.path.join(ROOT, 'src'), os.path.join(ws, 'pulse', 'src'))
+    with open(os.path.join(ws, 'pulse', 'package.blood')) as f:
+        pkg = f.read().replace('    test_deps: [Dep { name: "verify", source: .Blood }]\n', '').replace('    toolchain: "0.0.21"\n', '')
+    with open(os.path.join(ws, 'pulse', 'package.blood'), 'w') as f:
+        f.write(pkg)
+    shutil.copytree(os.path.join(ROOT, 'tools', 'lua_cli'), os.path.join(ws, 'luacli'))
+    with open(os.path.join(ws, 'luacli', 'package.blood'), 'w') as f:
+        f.write('Package { name: "luacli", entry: "luacli.main", src: "src", deps: [Dep { name: "pulse", source: .Path { path: "../pulse" } }] }\n')
+    with open(os.path.join(ws, 'workspace.blood'), 'w') as f:
+        f.write('Workspace { members: ["pulse", "luacli"], toolchain: "0.0.21" }\n')
     benv = dict(os.environ)
     # env21.sh wraps blood with a package-store HOME under .local/opt/pulse-tools/blood*/
     cand = os.path.dirname(os.path.dirname(os.path.dirname(blood)))
     if os.path.basename(os.path.dirname(os.path.dirname(blood))) == '.blood':
         benv['HOME'] = cand
-    b = subprocess.run([blood, 'build', 'luacli.main', '-o', cli], cwd=ROOT,
+    b = subprocess.run([blood, 'build', 'luacli.main', '-o', cli], cwd=ws,
                        capture_output=True, text=True, env=benv)
     if b.returncode != 0:
         raise SystemExit("building CLI failed:\n" + b.stdout + b.stderr)

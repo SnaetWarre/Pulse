@@ -1088,12 +1088,11 @@ pub fn Vm.yield_values(mut vm: Vm, c: Args) -> Did fails { Raise } {
 // ---------------------------------------------------------------------------
 // Errors
 
-/// The position of a function in the call stack: level 1 is the one that runs, or that called the
-/// native function that runs. Empty for a native function.
-pub fn Vm.position(vm: Vm, level: u64) -> Vec<u8> {
+/// The position at `level`, looking only at the first `from` frames.
+fn Vm.position_upto(vm: Vm, level: u64, from: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     let left = level
-    let i = vm.frames.len()
+    let i = from
     while i > 0 {
         i -= 1
         let f = vm.frames[i]
@@ -1109,12 +1108,25 @@ pub fn Vm.position(vm: Vm, level: u64) -> Vec<u8> {
             return out
         }
         if f.tail {
-            // The function that it replaced has no position any more.
             left -= 1
             if left == 0 { return out }
         }
     }
     out
+}
+
+/// The position of a function in the call stack: level 1 is the one that runs, or that called the
+/// native function that runs. Empty for a native function.
+fn Vm.position(vm: Vm, level: u64) -> Vec<u8> { vm.position_upto(level, vm.frames.len()) }
+
+/// The position of the Lua code that is running or waiting for the current native step.
+fn Vm.lua_place(vm: Vm) -> Vec<u8> {
+    let n = vm.frames.len()
+    if n > 0 {
+        let k = vm.frames[n - 1].kind
+        if k == .Gsub || k == .Sort || k == .Each || k == .Load { return vm.position_upto(1, n - 1) }
+    }
+    vm.position(1)
 }
 
 /// Takes the error in `heap.err` to the function that catches it. Returns if there is none.
@@ -1124,7 +1136,7 @@ fn Vm.unwind(mut vm: Vm) -> Option<Exit> {
         if vm.heap.err_at {
             vm.heap.err_at = false
             if vm.heap.err is .Str(id) {
-                let text = vm.position(1)
+                let text = vm.lua_place()
                 text.push_bytes(vm.heap.bytes(id))
                 vm.heap.err = .Str(vm.heap.intern(text))
             }
@@ -1551,7 +1563,7 @@ pub fn Vm.start(mut vm: Vm, func: Value, args: [Value]) fails { Raise } {
 
 /// Collects after a script, when nothing that it left on the stack is in use.
 pub fn Vm.clean(mut vm: Vm) {
-    for i in 0..vm.stack.len() { vm.stack[i] = .Nil }
+    for slot in mut vm.stack { slot = .Nil }
     vm.collect()
     vm.heap.kept = vm.heap.used
 }
@@ -1571,6 +1583,6 @@ pub fn Vm.stop(mut vm: Vm) {
     if vm.stack.len() > 65_536 {
         vm.stack = []
         vm.collect()
-        let _ = try { vm.room(0)? } catch { Raise {} => {} }
+        let _ = try { vm.room(0)? } catch { Raise {} => { vm.top = 0 } }
     }
 }

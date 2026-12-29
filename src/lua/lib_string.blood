@@ -58,7 +58,7 @@ fn Vm.string_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
         10 => vm.string_find(c, s, false)?,
         // rep
         11 => {
-            let n = vm.int_arg(c, 2)?
+            let n = vm.int_arg(c, 2)?.to_i32().to_i64()
             if n <= 0 || len == 0 { return vm.ret(c, .Str(vm.heap.intern(""))) }
             let size = len.saturating_mul(n.to_u64())
             vm.heap.reserve(size)?
@@ -173,7 +173,7 @@ fn Vm.gmatch_next(mut vm: Vm, c: Args) -> Did fails { Raise } {
         i += 1
     }
     vm.check_match(mut m)?
-    vm.ret(c, .Nil)
+    .Ret(0)
 }
 
 fn Vm.string_gsub(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
@@ -423,8 +423,18 @@ fn Vm.string_format(mut vm: Vm, c: Args, f: u32) -> Did fails { Raise } {
         vm.heap.reserve(out.len() + 512)?
         match kind {
             'c' => {
-                let b: [u8; 1] = [vm.int_arg(c, next)?.to_u8()]
-                put_padded(mut out, sp, "", b, false)
+                let n = to_i32_c(vm.num_arg(c, next)?)
+                let byte = (n.to_u32() & 255).to_u8()
+                // Like C's sprintf: the character 0 ends the string, and only what is
+                // in front of it stays. The width still counts it.
+                if byte == 0 {
+                    if !sp.left && sp.width > 1 {
+                        for _ in 0..sp.width - 1 { out.push(' ') }
+                    }
+                } else {
+                    let b: [u8; 1] = [byte]
+                    put_padded(mut out, Spec { left: sp.left, width: sp.width }, "", b, false)
+                }
             },
             'd' | 'i' => {
                 let v = vm.int_arg(c, next)?
@@ -432,7 +442,7 @@ fn Vm.string_format(mut vm: Vm, c: Args, f: u32) -> Did fails { Raise } {
                 put_padded(mut out, sp, sign_of(v < 0, sp), digits, sp.zero && sp.prec < 0)
             },
             'o' | 'u' | 'x' | 'X' => {
-                let v = vm.int_arg(c, next)?.to_u64()
+                let v = to_u64_c(vm.num_arg(c, next)?)
                 let base: u64 = if kind == 'o' { 8 } else if kind == 'u' { 10 } else { 16 }
                 let digits = int_digits(v, base, kind == 'X', sp.prec)
                 let prefix = ""

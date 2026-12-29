@@ -643,29 +643,47 @@ b: MULTI
 b: SCRIPT KILL
 b: PING
 b: EXEC
+b: SCRIPT KILL
 ?
-CONFIG SET requirepass ""
+
+# WATCH, scripts inside EXEC and functions that take long.
+CONFIG SET busy-reply-threshold 50
 SET a 5
-WATCH a
+b: WATCH a
+EVAL "return redis.call('set','a',6)" 0
+b: MULTI
+b: GET a
+b: EXEC
+b: GET a
+
+CONFIG SET busy-reply-threshold 50
+SET a 5
 MULTI
-! EVAL "while true do end" 0
-sleep 0.2
-?
+EVAL "while true do end" 0
 ! EXEC
 sleep 0.2
-b: AUTH secret
-b: MULTI
 b: PING
 b: FUNCTION KILL
 b: SCRIPT KILL
-b: EXEC
-b: SCRIPT KILL
 ?
-CLIENT REPLY OFF
+GET a
+
+CONFIG SET busy-reply-threshold 50
+FUNCTION LOAD "#!lua name=long\nredis.register_function('forever',function() while true do end end)"
+! FCALL forever 0
+sleep 0.2
+b: PING
+b: SCRIPT KILL
+b: FUNCTION KILL
+?
+GET a
+
+# CLIENT REPLY and scripts that take long.
+! CLIENT REPLY OFF
 ! EVAL "local x=0 for i=1,30000000 do x=x+i end return 'late'" 0
 ! CLIENT REPLY ON
 ?
-CLIENT REPLY SKIP
+! CLIENT REPLY SKIP
 ! EVAL "local x=0 for i=1,30000000 do x=x+i end return 'late2'" 0
 ! PING
 ?
@@ -673,6 +691,8 @@ CLIENT REPLY SKIP
 w: BLPOP L 5
 ?
 LLEN L
+
+# Commands called from scripts.
 EVAL "return redis.call('client','no-touch','on')" 0
 EVAL "return redis.call('client','getname')" 0
 EVAL "return redis.call('object','freq','a')" 0
@@ -741,3 +761,140 @@ FUNCTION RESTORE "\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
 FUNCTION LIST
 FCALL f 0
 EVAL "return redis.call('function','list')" 0
+
+# Edge cases in the libraries and host functions.
+EVAL "return redis.sha1hex(nil)" 0
+EVAL "return redis.sha1hex({})" 0
+EVAL "return redis.sha1hex()" 0
+EVAL "return redis.sha1hex('a','b')" 0
+EVAL "return redis.setresp(2.9)" 0
+EVAL "return redis.setresp(3.9)" 0
+EVAL "return redis.setresp(1.9)" 0
+EVAL "return redis.setresp({})" 0
+EVAL "return redis.setresp('x')" 0
+EVAL "redis.setresp(2.5) return redis.call('hgetall','nope')" 0
+EVAL "return redis.set_repl({})" 0
+EVAL "return redis.set_repl('x')" 0
+EVAL "return redis.set_repl(2)" 0
+EVAL "return redis.set_repl(3.9)" 0
+EVAL "return redis.log('2','x')" 0
+EVAL "return redis.log(-0.9,'x')" 0
+EVAL "return redis.log(3.9,'x')" 0
+EVAL "return redis.log(4.9,'x')" 0
+EVAL "local ok,e=pcall(function() return string.gsub('abc','a',function() return {} end) end) return {ok,e}" 0
+EVAL "local f=string.gmatch('') return {f(),f()}" 0
+EVAL "return string.rep('a',2^32+3)" 0
+EVAL "local t={} table.insert(t,1e300,'x') return {#t,t[0]}" 0
+EVAL "return table.concat({1,2,3},'x',2^32+1,2^32+3)" 0
+EVAL "return table.remove({1,2,3},2^32+1)" 0
+EVAL "return math.ldexp(1,2^32+3)" 0
+EVAL "return math.ldexp(1,1e300)" 0
+EVAL "return math.ldexp(1,2^31)" 0
+EVAL "return string.format('%c',0)" 0
+EVAL "return string.format('%3c',0)" 0
+EVAL "return string.format('%-3c',0)" 0
+EVAL "return string.format('%c',256)" 0
+EVAL "return string.format('%c',2^32+65)" 0
+EVAL "return string.format('%x',2^64)" 0
+EVAL "return string.format('%x',-1)" 0
+EVAL "cjson.decode_invalid_numbers(false) local ok,e=pcall(cjson.decode,'NaN') return {ok,e}" 0
+EVAL "cjson.decode_invalid_numbers(false) local ok,e=pcall(cjson.decode,'01') return {ok,e}" 0
+EVAL "return cjson.encode({[2147483647]=1})" 0
+EVAL "return cjson.encode({[2147483648]=1})" 0
+EVAL "cjson.encode_sparse_array(true) return cjson.encode({[1e300]=1})" 0
+EVAL "return cmsgpack.unpack_one(cmsgpack.pack(1),1e300)" 0
+EVAL "return cmsgpack.unpack_one(cmsgpack.pack(1),2^32+1)" 0
+EVAL "return cmsgpack.unpack_limit(cmsgpack.pack(1),1,1e300)" 0
+EVAL "return cmsgpack.unpack_limit(cmsgpack.pack(1),1,2^32+1)" 0
+EVAL "local ok,e=pcall(cmsgpack.unpack,string.rep('\\120',8000)) return {ok,e}" 0
+EVAL "local ok,e=pcall(cmsgpack.unpack_limit) return {ok,e}" 0
+EVAL "local ok,e=pcall(cmsgpack.unpack_limit,'x','y') return {ok,e}" 0
+EVAL "local ok,e=pcall(struct.size,'=') return {ok,e}" 0
+EVAL "local ok,e=pcall(struct.size,'!3 b') return {ok,e}" 0
+EVAL "return struct.pack('i4',1e300)" 0
+EVAL "return struct.pack('i8',2^64)" 0
+EVAL "return struct.pack('I8',2^64)" 0
+EVAL "return struct.unpack('i4 c0','\\255\\255\\255\\255abc')" 0
+EVAL "return struct.unpack('d c0',struct.pack('d',1/0)..'abc')" 0
+EVAL "return struct.unpack('d c0',struct.pack('d',-1)..'abc')" 0
+EVAL "return struct.unpack('i4 c0','\\0\\0\\0\\0')" 0
+EVAL "return cjson.encode({[1]=1,[3]=3})" 0
+
+# SCRIPT DEBUG is per connection, and EVALSHA cannot run in its debug mode.
+SCRIPT DEBUG NO
+SCRIPT DEBUG YES
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+b: EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db -1
+SCRIPT DEBUG SYNC
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT DEBUG BOGUS
+b: SCRIPT LOAD "return 1"
+b: EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT DEBUG NO
+SCRIPT LOAD "return 1"
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT DEBUG YES
+b: SCRIPT DEBUG NO
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+SCRIPT DEBUG NO
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+
+# Memory limits and read-only scripts.
+CONFIG SET maxmemory 1
+EVAL "return 1" 0
+EVAL "return redis.call('get','x')" 0
+EVAL "return redis.call('set','x','1')" 0
+EVAL_RO "return 1" 0
+EVAL_RO "return redis.call('get','x')" 0
+EVAL_RO "return redis.call('set','x','1')" 0
+EVAL "#!lua\nreturn redis.call('set','x','1')" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('get','x')" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('set','x','1')" 0
+EVAL "#!lua flags=allow-oom\nreturn redis.call('set','x','1')" 0
+EVAL "#!lua flags=no-writes,allow-oom\nreturn redis.call('set','x','1')" 0
+CONFIG SET maxmemory 0
+
+# Scripts in transactions.
+MULTI
+EVAL "redis.call('set','c','1') error('x')" 0
+GET c
+EXEC
+GET c
+MULTI
+EVALSHA 0000000000000000000000000000000000000000 0
+PING
+EXEC
+MULTI
+EVAL "this is not lua" 0
+PING
+EXEC
+MULTI
+EVAL "return redis.call('multi')" 0
+PING
+EXEC
+MULTI
+EVAL "redis.call('set','d','1') redis.call('select',1) redis.call('set','d','2')" 0
+GET d
+SELECT 1
+GET d
+SELECT 0
+EXEC
+GET d
+SELECT 1
+GET d
+SELECT 0
+
+# Blocking commands in scripts answer at once.
+RPUSH l a b
+EVAL "return redis.call('blpop','l',5)" 0
+EVAL "return redis.call('blpop','missing',0)" 0
+EVAL "return redis.call('blmove','l','e','LEFT','RIGHT',0)" 0
+EVAL "return redis.call('blmpop',0,1,'l','LEFT')" 0
+ZADD z 1 a 2 b
+EVAL "return redis.call('bzpopmin','z',0)" 0
+EVAL "return redis.call('bzmpop',0,1,'missing','z','MIN')" 0
+XADD s 1-1 f v
+EVAL "return redis.call('xread','block',0,'streams','s','0')" 0
+EVAL "return redis.call('xread','block',100,'streams','s','$')" 0
