@@ -1905,6 +1905,117 @@ def ways_in(ctx):
     ctx.check("steps", len(ours) == len(theirs))
 
 
+@test("client_limits", checks=("steps",), timeout=60)
+def client_limits(ctx):
+    """timeout, buffer limits, maxmemory-clients and tcp-keepalive, compared with Redis."""
+    def run(srv):
+        got = []
+
+        def client(*args):
+            s = socket.create_connection((srv.host, srv.port))
+            s.settimeout(5)
+            if args:
+                s.sendall(resp(*args))
+                got.append((args[0], s.recv(4096)[:1]))
+            return s
+
+        def ended(s, wait=0.2):
+            s.settimeout(wait)
+            try:
+                while s.recv(1 << 20):
+                    pass
+                return True
+            except socket.timeout:
+                return False
+            except OSError:
+                return True
+
+        def count(name):
+            info = admin.command("INFO", "stats")[1][1]
+            return int(re.search(rb"(?m)^%s:(\d+)" % name, info)[1])
+
+        def config(name, value):
+            got.append((name, value, admin.command("CONFIG", "SET", name, value)[0]))
+
+        def wait_closed(s):
+            start = time.monotonic()
+            while time.monotonic() - start < 6:
+                if ended(s, 0.05):
+                    return True
+                # `timeout` must not close this one.
+                admin.command("PING")
+            return False
+
+        with ctx.conn(srv) as admin:
+            # The controller must stay through the timeout and maxmemory-clients tests.
+            admin.command("CLIENT", "NO-EVICT", "ON")
+            idle, multi, sub, monitor = client("PING"), client("MULTI"), client("SUBSCRIBE", "x"), client("MONITOR")
+            blocked = client()
+            blocked.sendall(resp("BLPOP", "none", "0"))
+            config("timeout", "1")
+            got.append((wait_closed(idle), wait_closed(multi)))
+            config("timeout", "0")
+            got.append([ended(s) for s in (sub, monitor, blocked)])
+
+            admin.command("SET", "big", b"x" * 3000000)
+            before = count(b"client_output_buffer_limit_disconnections")
+            config("client-output-buffer-limit", "normal 1000000 0 0")
+            s = client()
+            s.sendall(resp("GET", "big"))
+            got.append(("hard", wait_closed(s)))
+            config("client-output-buffer-limit", "normal 0 0 0 pubsub 0 1000000 1")
+            for seconds in (0, 3):
+                s = client("SUBSCRIBE", "c")
+                for _ in range(20):
+                    admin.command("PUBLISH", "c", b"y" * 900000)
+                time.sleep(seconds)
+                # One that reads in time stays.
+                gone = admin.command("PUBSUB", "NUMSUB", "c")[0]
+                got.append(("soft", seconds, gone))
+                s.close()
+                wait_until(lambda: b":0" in admin.command("PUBSUB", "NUMSUB", "c")[0])
+            got.append(count(b"client_output_buffer_limit_disconnections") > before)
+
+            config("client-query-buffer-limit", "1mb")
+            for parts in ([resp("SET", "q", b"z" * 3000000)], [resp("MULTI")] + [resp("SET", "q", b"m" * 400000)] * 4, [resp("SET", "q", b"z" * 900000)]):
+                s = client()
+                try:
+                    for part in parts:
+                        s.sendall(part)
+                except OSError:
+                    pass
+                got.append(("query", ended(s)))
+            got.append(count(b"client_query_buffer_limit_disconnections"))
+            config("client-query-buffer-limit", "1gb")
+
+            large, kept, victim = client(), client(), client()
+            for s in (large, kept, victim):
+                if s is kept:
+                    s.sendall(resp("CLIENT", "NO-EVICT", "ON"))
+                    s.recv(100)
+                s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nq\r\n$9000000\r\n" + b"z" * (3000000 if s is not victim else 200000))
+            time.sleep(0.3)
+            config("maxmemory-clients", "2mb")
+            # A no-evict client stays, but still counts, so the small normal one goes too.
+            got.append((wait_closed(large), wait_closed(victim), ended(kept), count(b"evicted_clients") > 0))
+            config("maxmemory-clients", "0")
+
+            for value in ("300", "60", "0"):
+                config("tcp-keepalive", value)
+                s = client("PING")
+                line = subprocess.run(["ss", "-tnoH", "state", "established", f"( sport = :{srv.port} and dport = :{s.getsockname()[1]} )"], capture_output=True, text=True).stdout
+                found = re.search(r"keepalive,(?:(\d+)min)?(?:(\d+)sec)?", line)
+                left = int(found[1] or 0) * 60 + int(found[2] or 0) if found else None
+                got.append(("keepalive", left and 0 <= int(value) - left < 5))
+                s.close()
+        return got
+
+    ours, theirs = run(ctx.start_target()), run(ctx.start_redis())
+    wrong = [f"pulse {a} redis {b}" for a, b in zip(ours, theirs) if a != b]
+    assert not wrong, "\n".join(wrong)
+    ctx.check("steps", len(ours) == len(theirs))
+
+
 @test("files_of_commands", checks=("steps",) + tuple(f"step {i}" for i in range(25)), timeout=60)
 def files_of_commands(ctx):
     """ACL SAVE, ACL LOAD and CONFIG REWRITE, compared with Redis."""

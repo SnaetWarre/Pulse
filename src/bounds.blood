@@ -1,0 +1,123 @@
+/// What one client may take: `timeout`, `client-output-buffer-limit`, `client-query-buffer-limit` and
+/// `maxmemory-clients`.
+namespace pulse.bounds
+
+/// How far a client may fall behind with its replies: never over `hard` bytes, and not over `soft` for
+/// longer than `seconds`. 0 is no limit.
+@derive(Copy)
+struct Behind { hard: u64 = 0, soft: u64 = 0, seconds: i64 = 0 }
+
+pub struct Bounds {
+    /// Seconds without a word, 0 for ever.
+    idle: i64 = 0
+    pub query: u64 = 1_073_741_824
+    normal: Behind = Behind {}
+    subscriber: Behind = Behind { hard: 33_554_432, soft: 8_388_608, seconds: 60 }
+    /// What all clients together may take, 0 for any. As a part of `maxmemory` with `percent`.
+    all: u64 = 0
+    percent: bool = false
+    /// Somebody may be over a soft limit.
+    crowded: bool = false
+    /// Clients cut off for each reason.
+    pub cut_output: u64 = 0
+    pub cut_query: u64 = 0
+    pub evicted: u64 = 0
+}
+
+/// Without a limit in the settings, a client with MONITOR still can't fall further behind than this.
+const MONITOR_BEHIND: u64 = 33_554_432
+/// Redis goes no lower with `maxmemory-clients`.
+const ALL_LEAST: u64 = 131_072
+
+/// Takes over the setting `name`, if it is one of these.
+pub fn configure(mut ctx: pulse.ctx.Ctx, name: [u8], value: str) {
+    let number = ctx.config_u64(name)
+    if pulse.ctx.eq_ci(name, "timeout") { ctx.bounds.idle = number.to_i64() }
+    if pulse.ctx.eq_ci(name, "client-query-buffer-limit") { ctx.bounds.query = number }
+    if pulse.ctx.eq_ci(name, "maxmemory-clients") { ctx.bounds.all = number; ctx.bounds.percent = value.ends_with("%") }
+    if !pulse.ctx.eq_ci(name, "client-output-buffer-limit") { return }
+    let w = value.split(" ")
+    let i: u64 = 0
+    while i + 3 < w.len() {
+        let seconds = pulse.cmd.parse_int(std.bytes.of_str(w[i + 3])) ?? 0
+        let b = Behind { hard: size(w[i + 1]), soft: size(w[i + 2]), seconds }
+        if w[i] == "normal" { ctx.bounds.normal = b } else if w[i] == "pubsub" { ctx.bounds.subscriber = b }
+        i += 4
+    }
+}
+
+fn size(text: str) -> u64 { pulse.config.parse_memory_bytes(std.bytes.of_str(text)) ?? 0 }
+
+/// Whether the sweep has to come even if nothing else happens.
+pub fn Bounds.on(b: Bounds) -> bool { b.idle > 0 || b.all > 0 || b.crowded }
+
+/// Whether how much a client has unsent matters now.
+pub fn Bounds.watching(b: Bounds) -> bool { b.all > 0 || b.crowded }
+
+/// Whether a client with `waiting` bytes of replies has to go. Call when it gets more.
+pub fn falls_behind(mut ctx: pulse.ctx.Ctx, slot: u64, monitor: bool, waiting: u64) -> bool {
+    let b = if ctx.is_subscriber(slot) { ctx.bounds.subscriber } else { ctx.bounds.normal }
+    let hard = if monitor && b.hard == 0 { MONITOR_BEHIND } else { b.hard }
+    if b.soft > 0 && waiting > b.soft { ctx.bounds.crowded = true }
+    if hard == 0 || waiting <= hard { return false }
+    ctx.bounds.cut_output += 1
+    true
+}
+
+/// Cuts off who was silent, slow or large for too long. The sweep calls this ten times a second.
+pub fn tend(mut ctx: pulse.ctx.Ctx) {
+    if !ctx.bounds.on() { return }
+    ctx.bounds.crowded = false
+    let total: u64 = 0
+    for i in 0..ctx.clients.len() {
+        if ctx.clients[i].id == 0 { continue }
+        let out = ctx.clients[i].traffic.output
+        let b = if ctx.is_subscriber(i) { ctx.bounds.subscriber } else { ctx.bounds.normal }
+        if b.soft == 0 || out <= b.soft {
+            ctx.clients[i].behind_ms = 0
+        } else {
+            ctx.bounds.crowded = true
+            if ctx.clients[i].behind_ms == 0 { ctx.clients[i].behind_ms = ctx.now_ms }
+            if ctx.now_ms - ctx.clients[i].behind_ms > b.seconds.saturating_mul(1000) {
+                ctx.bounds.cut_output += 1
+                ctx.kill(i)
+                continue
+            }
+        }
+        // Redis counts whole seconds.
+        if ctx.bounds.idle > 0 && ctx.now_ms / 1000 - ctx.clients[i].active_ms / 1000 > ctx.bounds.idle && !waits(ctx, i) {
+            ctx.kill(i)
+            continue
+        }
+        // Redis counts every client here, also those that may not be evicted.
+        total += takes(ctx, i)
+    }
+    if ctx.bounds.all == 0 { return }
+    let most = if ctx.bounds.percent { ctx.config_u64(b"maxmemory") / 100 * ctx.bounds.all } else { ctx.bounds.all }
+    if most == 0 { return }
+    most = pulse.cmd.most(most, ALL_LEAST)
+    if total <= most { return }
+    // The largest go first.
+    let sized: Vec<(u64, u64)> = []
+    for i in 0..ctx.clients.len() { if ctx.clients[i].id != 0 && !ctx.clients[i].no_evict { sized.push((takes(ctx, i), i)) } }
+    sized.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { b.0.cmp(a.0) })
+    for (n, i) in sized {
+        if total <= most { break }
+        total -= n
+        ctx.bounds.evicted += 1
+        ctx.kill(i)
+    }
+}
+
+/// Whether a client has a reason to be silent.
+fn waits(ctx: pulse.ctx.Ctx, slot: u64) -> bool {
+    if ctx.clients[slot].blocked || ctx.is_subscriber(slot) { return true }
+    for m in ctx.monitors { if m.sid == ctx.clients[slot].id { return true } }
+    false
+}
+
+/// The memory of a client's buffers.
+fn takes(ctx: pulse.ctx.Ctx, slot: u64) -> u64 {
+    let t = ctx.clients[slot].traffic
+    t.input_cap + pulse.cmd.most(t.output_cap, t.output) + t.queued
+}

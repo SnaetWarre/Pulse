@@ -56,8 +56,8 @@ test "options: what Pulse adds and what Redis has" {
 
 test "options: only settings without an effect are named" {
     provide { std.sys.SystemFs } {
-        let .Ok(s) = started("--timeout 5 --protected-mode no --stream-node-max-entries 5 --maxmemory 1mb") else { assert false; return }
-        assert pulse.config.idle(s) == "timeout"
+        let .Ok(s) = started("--hz 20 --timeout 5 --protected-mode no --stream-node-max-entries 5 --maxmemory 1mb") else { assert false; return }
+        assert pulse.config.idle(s) == "hz"
     }
 }
 
