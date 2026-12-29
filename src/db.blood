@@ -1308,9 +1308,14 @@ pub fn Db.hash(mut db: Db, k: [u8], now: i64) -> Option<view pulse.dict.Dict> fr
 /// The type of the value at `k`, and its position in the pool of that type. Counts as a use.
 pub fn Db.look_any(mut db: Db, k: [u8], now: i64) -> Option<(Kind, u32)> {
     let .Some(i) = Db.visit(mut db, k, now) else { return .None }
+    let kind = db.entries[i].kind
     let id = db.entries[i].id
-    if id == FOLDED { id = unfold(mut db, i) }
-    .Some((db.entries[i].kind, id))
+    if id == FOLDED {
+        let open = unfold(mut db, i)
+        db.watch_size(kind, open)
+        return .Some((kind, open))
+    }
+    .Some((kind, id))
 }
 
 /// Whether there is a key `k`. Counts as a use.

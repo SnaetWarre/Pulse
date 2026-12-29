@@ -54,6 +54,21 @@ test "a folded hash opens as it was" {
     assert db.hget(b"h", b"f", 0)? is .None
 }
 
+test "a folded value opened by look_any is counted again" {
+    let db = folding_db()
+    let _ = db.hset(b"h", b"f", b"1", 0)?
+    let id = Db.make(mut db, b"s", .Set, 0)?.id
+    let _ = db.hashes.at[id].map.set(b"7", b"")
+    fold_all(mut db)
+    assert is_folded(db, b"h") && is_folded(db, b"s")
+    let (kh, ih) = db.look_any(b"h", 0) ?? (.Str, FOLDED)
+    assert kh == .Hash && ih != FOLDED && !is_folded(db, b"h")
+    audit(mut db)
+    let (ks, sid) = db.look_any(b"s", 0) ?? (.Str, FOLDED)
+    assert ks == .Set && sid != FOLDED && !is_folded(db, b"s")
+    audit(mut db)
+}
+
 test "folded integers keep their width, order and limits" {
     let ends: [i64; 7] = [0, -32_768, 32_767, 32_768, -2_147_483_649, std.i64.MIN, std.i64.MAX]
     for last in 1..8u64 {

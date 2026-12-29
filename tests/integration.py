@@ -2876,6 +2876,67 @@ def aof_databases_and_fields(ctx):
         ctx.check("fields", raw == b"*2\r\n$5\r\nstays\r\n$1\r\n1\r\n", repr(raw[:200]))
 
 
+@test("folded_small_collections", checks=("reads", "writes", "watch", "restart"), pulse_only=True, timeout=60)
+def folded_small_collections(ctx):
+    path = os.path.join(ctx.tmpdir, "folded.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        for i in range(200):
+            c.command("HSET", f"h{i}", "f0", "v0", "f1", "v1", "f2", "v2")
+            c.command("SADD", f"s{i}", str(i), str(i + 1), str(i + 2))
+            c.command("ZADD", f"z{i}", "1.5", "a", "2", "b", "-0", "c")
+        # Older values are folded now; reads and writes must act on the same data.
+        expect_raw(c, ("HGET", "h0", "f1"), b"$2\r\nv1\r\n")
+        expect_raw(c, ("HLEN", "h0"), b":3\r\n")
+        expect_raw(c, ("HGETALL", "h0"), b"*6\r\n$2\r\nf0\r\n$2\r\nv0\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n")
+        expect_raw(c, ("SMEMBERS", "s0"), b"*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n")
+        expect_raw(c, ("SISMEMBER", "s0", "1"), b":1\r\n")
+        expect_raw(c, ("SISMEMBER", "s0", "9"), b":0\r\n")
+        expect_raw(c, ("SCARD", "s0"), b":3\r\n")
+        expect_raw(c, ("ZSCORE", "z0", "a"), b"$3\r\n1.5\r\n")
+        expect_raw(c, ("ZSCORE", "z0", "b"), b"$1\r\n2\r\n")
+        expect_raw(c, ("ZCARD", "z0"), b":3\r\n")
+        expect_raw(c, ("SADD", "s0", "5"), b":1\r\n")
+        expect_raw(c, ("SREM", "s0", "5"), b":1\r\n")
+        expect_raw(c, ("HDEL", "h0", "f0"), b":1\r\n")
+        expect_raw(c, ("HGET", "h0", "f0"), b"$-1\r\n")
+        expect_raw(c, ("ZADD", "z0", "3", "c"), b":0\r\n")
+        expect_raw(c, ("ZSCORE", "z0", "c"), b"$1\r\n3\r\n")
+        expect_raw(c, ("RENAME", "s1", "s1new"), b"+OK\r\n")
+        expect_raw(c, ("SMEMBERS", "s1new"), b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
+        expect_raw(c, ("COPY", "s0", "s0copy"), b":1\r\n")
+        expect_raw(c, ("SMEMBERS", "s0copy"), b"*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n")
+        expect_raw(c, ("DBSIZE",), b":601\r\n")
+    with ctx.conn(srv) as watcher:
+        with ctx.conn(srv) as other:
+            expect_raw(watcher, ("WATCH", "h0"), b"+OK\r\n")
+            expect_raw(other, ("HSET", "h0", "f9", "9"), b":1\r\n")
+            expect_raw(watcher, ("MULTI",), b"+OK\r\n")
+            expect_raw(watcher, ("PING",), b"+QUEUED\r\n")
+            expect_raw(watcher, ("EXEC",), b"*-1\r\n")
+    def state(c):
+        return (
+            c.command("HGETALL", "h0")[0],
+            c.command("SMEMBERS", "s0")[0],
+            c.command("SMEMBERS", "s1new")[0],
+            c.command("SMEMBERS", "s0copy")[0],
+            c.command("ZRANGE", "z0", "0", "-1", "WITHSCORES")[0],
+            c.command("HGETALL", "h199")[0],
+            c.command("SMEMBERS", "s199")[0],
+            c.command("ZRANGE", "z199", "0", "-1", "WITHSCORES")[0],
+        )
+    with ctx.conn(srv) as c:
+        before = state(c)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        after = state(c)
+        ctx.check("reads", c.command("HGET", "h0", "f1")[0] == b"$2\r\nv1\r\n")
+        ctx.check("writes", c.command("SREM", "s0", "0")[0] == b":1\r\n")
+        ctx.check("watch", c.command("HGET", "h0", "f9")[0] == b"$1\r\n9\r\n")
+        ctx.check("restart", after == before, f"differ: {[i for i in range(len(after)) if after[i] != before[i]]}")
+
+
 @test("time_is_wall_clock", checks=("close",))
 def time_is_wall_clock(ctx):
     srv = ctx.start_target()
