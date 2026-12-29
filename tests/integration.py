@@ -4518,6 +4518,38 @@ def snapshot_child_fds(ctx):
         wait_until(lambda: persistence_info(c)["rdb_bgsave_in_progress"] == "0", 20.0)
 
 
+@test("snapshot_child_killed", checks=("failed", "cleaned", "refused"), pulse_only=True, timeout=60)
+def snapshot_child_killed(ctx):
+    """A save child killed by a signal counts as a failed save and its temp file goes."""
+    d = os.path.join(ctx.tmpdir, "killed")
+    os.mkdir(d)
+    srv = ctx.start_pulse(extra_args=in_dir(d, "--save", "100 1"))
+    with ctx.conn(srv) as c:
+        c.command("DEBUG", "POPULATE", 400000)
+        expect_raw(c, ("BGSAVE",), b"+Background saving started\r\n")
+        child = None
+        end = time.time() + 5.0
+        while time.time() < end:
+            try:
+                with open(f"/proc/{srv.proc.pid}/task/{srv.proc.pid}/children") as f:
+                    kids = f.read().split()
+            except OSError:
+                kids = []
+            if kids:
+                child = int(kids[0])
+                break
+            time.sleep(0.005)
+        ctx.check("cleaned", child is not None, "no child process")
+        os.kill(child, signal.SIGKILL)
+        wait_until(lambda: persistence_info(c)["rdb_last_bgsave_status"] == "err", 10.0)
+        info = persistence_info(c)
+        ctx.check("failed", info["rdb_saves_consecutive_failures"] == "1", repr(info))
+        ctx.check("cleaned", os.listdir(d) == [], repr(os.listdir(d)))
+        raw = c.command("SET", "x", "1")[0]
+        ctx.check("refused", raw.startswith(b"-MISCONF "), repr(raw))
+        wait_until(lambda: not os.path.exists(f"/proc/{child}"), 5.0)
+
+
 @test("aof_write_error", checks=("first", "refused", "reads", "info", "alive"), pulse_only=True, timeout=30)
 def aof_write_error(ctx):
     """A full disk leaves the server up and refuses writes with MISCONF, as Redis does."""
@@ -4565,8 +4597,11 @@ def config_dir_and_dbfilename(ctx):
     with ctx.conn(srv) as c:
         expect_raw(c, ("CONFIG", "SET", "dir", other), b"+OK\r\n")
         ctx.check("dir", c.command("CONFIG", "GET", "dir")[1][1] == [(b"$", b"dir"), (b"$", other.encode())])
-        ctx.check("error", c.command("CONFIG", "SET", "dir", missing)[0] ==
-                  b"-ERR CONFIG SET failed (possibly related to argument 'dir') - No such file or directory\r\n")
+        bad = b"-ERR CONFIG SET failed (possibly related to argument 'dir') - No such file or directory\r\n"
+        ctx.check("error", c.command("CONFIG", "SET", "dir", missing)[0] == bad)
+        ctx.check("dir", c.command("CONFIG", "GET", "dir")[1][1] == [(b"$", b"dir"), (b"$", other.encode())])
+        ctx.check("error", c.command("CONFIG", "SET", "maxmemory", "12345", "dir", missing)[0] == bad)
+        ctx.check("error", c.command("CONFIG", "GET", "maxmemory")[1][1] == [(b"$", b"maxmemory"), (b"$", b"0")])
         expect_raw(c, ("CONFIG", "SET", "dbfilename", "x.rdb"), b"+OK\r\n")
         expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
         expect_raw(c, ("SAVE",), b"+OK\r\n")

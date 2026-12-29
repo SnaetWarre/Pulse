@@ -322,7 +322,10 @@ fn read_packed(ctx: pulse.ctx.Ctx, kind: u8, mut r: pulse.rdb.Rd) -> Ready fails
         let z = pulse.db.empty_zset(key)
         z.big = n > ctx.zset_max_entries
         for _ in 0..n {
-            let (m, sc) = (w.next(mut one)?, w.next(mut two)?)
+            r.item()?
+            let m = w.next(mut one)?
+            r.item()?
+            let sc = w.next(mut two)?
             let member = m.bytes(raw, one)
             let score = pulse.num.parse_double(sc.bytes(raw, two)) ?? fail pulse.rdb.Bad {}
             add_scored(mut z, member, score)?
@@ -330,12 +333,19 @@ fn read_packed(ctx: pulse.ctx.Ctx, kind: u8, mut r: pulse.rdb.Rd) -> Ready fails
         return .ZSet(move z)
     }
     let h = ReadyHash { map: pulse.dict.Dict.new(key), set: kind == 20 }
-    h.map.reserve(if kind == 20 { w.n } else { w.n / 2 })
+    let count = if kind == 20 { w.n } else { w.n / 2 }
+    h.map.reserve(if count < 1024u64 { count } else { 1024u64 })
     if kind == 20 {
-        for _ in 0..w.n { h.add(w.next(mut one)?.bytes(raw, one), b"", 0)? }
+        for _ in 0..w.n {
+            r.item()?
+            h.add(w.next(mut one)?.bytes(raw, one), b"", 0)?
+        }
     } else {
         for _ in 0..w.n / 2 {
-            let (field, value) = (w.next(mut one)?, w.next(mut two)?)
+            r.item()?
+            let field = w.next(mut one)?
+            r.item()?
+            let value = w.next(mut two)?
             h.add(field.bytes(raw, one), value.bytes(raw, two), 0)?
         }
     }

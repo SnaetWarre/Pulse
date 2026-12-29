@@ -115,7 +115,7 @@ Pulse keeps its data in `dump.rdb`, in the format of Redis 8.12.2. It loads the 
 
 To move from Redis, stop it with `SHUTDOWN SAVE` and start Pulse with `--dir` set to the directory of its `dump.rdb`. Pulse loads all types except vector sets, arrays, functions and hash templates. When a file holds one of those, or is damaged, Pulse says so and doesn't start, so that it never replaces that file with less.
 
-A save in the background runs in a child process, and clients only wait while Pulse makes that process. With 1,000,000 keys of about 70 bytes the longest wait we saw was 9 ms, and 13 ms with Redis. The new file gets its name only when it is complete and on disk, so a crash or a full disk leaves the old one as it was. When a save fails, Pulse refuses writes until one succeeds, as Redis does (`stop-writes-on-bgsave-error`).
+A save in the background runs in a child process, and clients only wait while Pulse makes that process. With 1,000,000 keys of about 70 bytes the longest wait we saw was 9 ms, and 13 ms with Redis. The new file gets its name only when it is complete and on disk, so a crash or a full disk leaves the old one as it was. When a save in the background fails, Pulse refuses writes until one succeeds, as Redis does (`stop-writes-on-bgsave-error`).
 
 | 1,000,000 keys | Pulse | Redis |
 |---|---:|---:|

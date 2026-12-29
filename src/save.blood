@@ -110,7 +110,8 @@ pub fn configure(mut ctx: pulse.ctx.Ctx) {
 
 /// Decides whether to refuse writes.
 fn judge(mut ctx: pulse.ctx.Ctx) {
-    ctx.save.refusing = !ctx.save.saves.ok && ctx.save.rules.len() > 0 && ctx.config_get(b"stop-writes-on-bgsave-error") != .Some("no")
+    ctx.save.refusing = ctx.save.aof_error.len() > 0
+        || !ctx.save.saves.ok && ctx.save.rules.len() > 0 && ctx.config_get(b"stop-writes-on-bgsave-error") != .Some("no")
 }
 
 pub fn State.running(s: State, job: Job) -> bool { s.work is .Some(w) && w.job == job || job == .Rewrite && s.tail is .Some(_) }
@@ -129,6 +130,7 @@ pub fn aof_failed(mut ctx: pulse.ctx.Ctx, err: std.sys.IoError) {
     b.push_str("MISCONF Errors writing to the AOF file: ")
     b.push_str(io_reason(err.kind))
     ctx.save.aof_error = b.into_vec()
+    judge(mut ctx)
     log(mut ctx, "can't write the append-only file: $err")
 }
 
@@ -136,6 +138,7 @@ pub fn aof_failed(mut ctx: pulse.ctx.Ctx, err: std.sys.IoError) {
 pub fn aof_ok(mut ctx: pulse.ctx.Ctx) {
     if ctx.save.aof_error.len() == 0 { return }
     ctx.save.aof_error = []
+    judge(mut ctx)
     log(mut ctx, "the append-only file can be written again")
 }
 
@@ -300,6 +303,7 @@ fn reload(mut ctx: pulse.ctx.Ctx, save: bool, flush: bool, merge: bool) -> Optio
     // The log doesn't say how the keys came to be what they are now.
     if logging && !(save && flush) {
         ctx.db.journal.clear()
+        if ctx.save.aof_error.len() > 0 { aof_ok(mut ctx) }
         ctx.save.want_rewrite = true
     }
     try {
