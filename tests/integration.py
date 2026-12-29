@@ -1782,6 +1782,240 @@ def hotkeys(ctx):
             c.close()
 
 
+@test("ways_in", checks=("steps", "socket file"), timeout=60)
+def ways_in(ctx):
+    """Unix sockets, IPv6, several addresses, and CONFIG SET of port and bind, compared with Redis."""
+    def run(binary, home, extra):
+        os.mkdir(home)
+        path = os.path.join(home, "s")
+        with open(path, "w") as f:
+            f.write("left over")
+        ports = [free_port() for _ in range(3)]
+        got = []
+
+        def tidy(x):
+            text = x.decode("latin1") if isinstance(x, bytes) else str(x)
+            for i, port in enumerate(ports):
+                text = text.replace(str(port), f"P{i}")
+            return re.sub(r"id=\d+|\bfd=\d+", "", text.replace(path, "PATH").replace(str(taken), "TAKEN"))
+
+        def ask(*args):
+            got.append((tidy(args), tidy(admin.command(*args))))
+
+        def reach():
+            r = []
+            for port in ports:
+                for host, family in (("127.0.0.1", socket.AF_INET), ("127.0.0.2", socket.AF_INET), ("::1", socket.AF_INET6)):
+                    with socket.socket(family, socket.SOCK_STREAM) as c:
+                        c.settimeout(5)
+                        try:
+                            c.connect((host, port))
+                            c.sendall(b"CLIENT INFO\r\n")
+                            text = c.recv(4096).decode()
+                            r.append((tidy(port), host, re.search(r" laddr=\S+", tidy(text))[0], " flags=N " in text))
+                        except OSError:
+                            pass
+            got.append(r)
+            info = admin.command("INFO", "server")[0]
+            text = info.decode() if isinstance(info, bytes) else str(info)
+            got.append([tidy(line) for line in text.replace("\\r\\n", "\n").splitlines() if line.startswith(("listener", "tcp_port"))])
+            # Redis counts differently when it's built without TLS.
+            got[-1] = [line.replace("listener1", "listener2") for line in got[-1]]
+
+        def refused(*args):
+            r = subprocess.run([binary, "--port", str(ports[2]), "--bind", "127.0.0.1", "--save", "", *args], capture_output=True, cwd=home, timeout=5)
+            got.append((args[-1].replace(home, "HOME"), r.returncode))
+
+        conf = os.path.join(home, "r.conf")
+        open(conf, "w").close()
+        proc = subprocess.Popen([binary, conf, "--port", str(ports[0]), "--bind", "127.0.0.1", "--unixsocket", path, "--unixsocketperm", "750", "--save", "", *extra],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=home)
+        try:
+            wait_until(lambda: raw_answers("127.0.0.1", ports[0]))
+            got.append(oct(os.stat(path).st_mode))
+            admin = Conn("127.0.0.1", ports[0])
+            admin.sock.close()
+            admin.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            admin.sock.settimeout(5)
+            admin.sock.connect(path)
+            info = tidy(admin.command("CLIENT", "INFO")[0])
+            got.append([word for word in info.split() if word.startswith(("addr", "laddr", "flags"))])
+            # A start that fails leaves the files of others alone.
+            refused("--unixsocket", path, "--aclfile", "/nope")
+            os.mkdir(os.path.join(home, "dir"))
+            refused("--unixsocket", os.path.join(home, "dir"))
+            refused("--unixsocketperm", "1777")
+            got.append([os.path.exists(os.path.join(home, "dir")), os.path.exists(path)])
+            admin.command("CLIENT", "NO-EVICT", "ON")
+            admin.command("CLIENT", "TRACKING", "ON")
+            got.append([word for word in tidy(admin.command("CLIENT", "INFO")[0]).split() if word.startswith("flags")])
+            reach()
+            old = socket.create_connection(("127.0.0.1", ports[0]))
+            old.settimeout(5)
+            # A connection that Redis hasn't accepted yet ends when `bind` changes.
+            old.sendall(b"PING\r\n")
+            got.append(old.recv(100))
+            for args in (("bind", "127.0.0.1 ::1"), ("bind", "127.0.0.1"), ("port", ports[1]), ("port", taken), ("port", ports[2], "timeout", "7", "bind", "1.2.3.4"),
+                         ("bind", "::1 127.0.0.1 -1.2.3.4"), ("bind", "nowhere.invalid"), ("bind", "127.0.0.1 127.0.0.1"), ("port", ports[2], "bind", "127.0.0.2"), ("bind", "*"),
+                         ("bind", "* -::*"), ("bind", "127.0.0.1"), ("port", 0), ("port", ports[0], "timeout", 9), ("bind", ""), ("bind", "localhost"), ("unixsocket", "x"), ("port", 70000)):
+                ask("CONFIG", "SET", *args)
+                for name in ("bind", "port", "timeout"):
+                    ask("CONFIG", "GET", name)
+                reach()
+            old.sendall(b"PING\r\n")
+            got.append(old.recv(100))
+            old.close()
+            # Each command of a MULTI stands or falls alone.
+            for first, second in ((("port", ports[1], "timeout", 5), ("port", taken)), (("port", taken, "timeout", 6), ("port", ports[2])),
+                                  (("port", taken, "timeout", 7), ("port", taken, "timeout", 8)), (("port", taken), ("bind", "127.0.0.1 ::1"))):
+                for args in (("MULTI",), ("CONFIG", "SET", *first), ("CONFIG", "SET", *second), ("EXEC",), ("CONFIG", "GET", "port"), ("CONFIG", "GET", "bind"), ("CONFIG", "GET", "timeout")):
+                    ask(*args)
+                reach()
+            ask("CONFIG", "SET", "bind", " ".join(f"127.0.0.{i}" for i in range(1, 18)))
+            # Changes don't run out of files, even without a pause between them.
+            resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (64, 64))
+            admin.send(b"".join(resp("CONFIG", "SET", "port", str(ports[i % 2])) for i in range(300)))
+            got.append([admin.read_reply_raw()[0] for _ in range(300)].count(b"+OK\r\n"))
+            crowd = [socket.create_connection(("127.0.0.1", ports[1])) for _ in range(80)]
+            time.sleep(0.1)
+            ask("CONFIG", "SET", "port", ports[2])
+            for c in crowd:
+                c.close()
+            wait_until(lambda: raw_answers("127.0.0.1", ports[2]))
+            reach()
+            ask("CONFIG", "SET", "bind", "")
+            ask("CONFIG", "REWRITE")
+            got.append([line for line in open(conf) if line.startswith("bind")])
+            got.append(tidy(admin.command("CLIENT", "KILL", "ADDR", path + ":0")))
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(10)
+            ctx.check("socket file", not os.path.exists(path))
+        finally:
+            proc.kill()
+            proc.wait()
+        return got
+
+    with socket.create_server(("127.0.0.1", 0)) as busy:
+        taken = busy.getsockname()[1]
+        extra = ["--epoll"] if PULSE_BIN and NETWORK == "epoll" else []
+        ours = run(PULSE_BIN or REDIS_SERVER, os.path.join(ctx.tmpdir, "ours"), extra)
+        theirs = run(REDIS_SERVER, os.path.join(ctx.tmpdir, "theirs"), [])
+    wrong = [f"pulse {a} redis {b}" for a, b in zip(ours, theirs) if a != b]
+    assert not wrong, "\n".join(wrong)
+    ctx.check("steps", len(ours) == len(theirs))
+
+
+@test("client_limits", checks=("steps",), timeout=60)
+def client_limits(ctx):
+    """timeout, buffer limits, maxmemory-clients and tcp-keepalive, compared with Redis."""
+    def run(srv):
+        got = []
+
+        def client(*args):
+            s = socket.create_connection((srv.host, srv.port))
+            s.settimeout(5)
+            if args:
+                s.sendall(resp(*args))
+                got.append((args[0], s.recv(4096)[:1]))
+            return s
+
+        def ended(s, wait=0.2):
+            s.settimeout(wait)
+            try:
+                while s.recv(1 << 20):
+                    pass
+                return True
+            except socket.timeout:
+                return False
+            except OSError:
+                return True
+
+        def count(name):
+            info = admin.command("INFO", "stats")[1][1]
+            return int(re.search(rb"(?m)^%s:(\d+)" % name, info)[1])
+
+        def config(name, value):
+            got.append((name, value, admin.command("CONFIG", "SET", name, value)[0]))
+
+        def wait_closed(s):
+            start = time.monotonic()
+            while time.monotonic() - start < 6:
+                if ended(s, 0.05):
+                    return True
+                # `timeout` must not close this one.
+                admin.command("PING")
+            return False
+
+        with ctx.conn(srv) as admin:
+            # The controller must stay through the timeout and maxmemory-clients tests.
+            admin.command("CLIENT", "NO-EVICT", "ON")
+            idle, multi, sub, monitor = client("PING"), client("MULTI"), client("SUBSCRIBE", "x"), client("MONITOR")
+            blocked = client()
+            blocked.sendall(resp("BLPOP", "none", "0"))
+            config("timeout", "1")
+            got.append((wait_closed(idle), wait_closed(multi)))
+            config("timeout", "0")
+            got.append([ended(s) for s in (sub, monitor, blocked)])
+
+            admin.command("SET", "big", b"x" * 3000000)
+            before = count(b"client_output_buffer_limit_disconnections")
+            config("client-output-buffer-limit", "normal 1000000 0 0")
+            s = client()
+            s.sendall(resp("GET", "big"))
+            got.append(("hard", wait_closed(s)))
+            config("client-output-buffer-limit", "normal 0 0 0 pubsub 0 1000000 1")
+            for seconds in (0, 3):
+                s = client("SUBSCRIBE", "c")
+                for _ in range(20):
+                    admin.command("PUBLISH", "c", b"y" * 900000)
+                time.sleep(seconds)
+                # One that reads in time stays.
+                gone = admin.command("PUBSUB", "NUMSUB", "c")[0]
+                got.append(("soft", seconds, gone))
+                s.close()
+                wait_until(lambda: b":0" in admin.command("PUBSUB", "NUMSUB", "c")[0])
+            got.append(count(b"client_output_buffer_limit_disconnections") > before)
+
+            config("client-query-buffer-limit", "1mb")
+            for parts in ([resp("SET", "q", b"z" * 3000000)], [resp("MULTI")] + [resp("SET", "q", b"m" * 400000)] * 4, [resp("SET", "q", b"z" * 900000)]):
+                s = client()
+                try:
+                    for part in parts:
+                        s.sendall(part)
+                except OSError:
+                    pass
+                got.append(("query", ended(s)))
+            got.append(count(b"client_query_buffer_limit_disconnections"))
+            config("client-query-buffer-limit", "1gb")
+
+            large, kept, victim = client(), client(), client()
+            for s in (large, kept, victim):
+                if s is kept:
+                    s.sendall(resp("CLIENT", "NO-EVICT", "ON"))
+                    s.recv(100)
+                s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nq\r\n$9000000\r\n" + b"z" * (3000000 if s is not victim else 200000))
+            time.sleep(0.3)
+            config("maxmemory-clients", "2mb")
+            # A no-evict client stays, but still counts, so the small normal one goes too.
+            got.append((wait_closed(large), wait_closed(victim), ended(kept), count(b"evicted_clients") > 0))
+            config("maxmemory-clients", "0")
+
+            for value in ("300", "60", "0"):
+                config("tcp-keepalive", value)
+                s = client("PING")
+                line = subprocess.run(["ss", "-tnoH", "state", "established", f"( sport = :{srv.port} and dport = :{s.getsockname()[1]} )"], capture_output=True, text=True).stdout
+                found = re.search(r"keepalive,(?:(\d+)min)?(?:(\d+)sec)?", line)
+                left = int(found[1] or 0) * 60 + int(found[2] or 0) if found else None
+                got.append(("keepalive", left and 0 <= int(value) - left < 5))
+                s.close()
+        return got
+
+    ours, theirs = run(ctx.start_target()), run(ctx.start_redis())
+    wrong = [f"pulse {a} redis {b}" for a, b in zip(ours, theirs) if a != b]
+    assert not wrong, "\n".join(wrong)
+    ctx.check("steps", len(ours) == len(theirs))
+
+
 @test("files_of_commands", checks=("steps",) + tuple(f"step {i}" for i in range(25)), timeout=60)
 def files_of_commands(ctx):
     """ACL SAVE, ACL LOAD and CONFIG REWRITE, compared with Redis."""

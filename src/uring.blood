@@ -21,35 +21,32 @@ priv fn op_data(op: u64, fd: i32) -> u64 {
 
 /// Serves until SIGINT or SIGTERM. Returns false if this kernel can't run it, before serving anyone.
 priv fn serve_uring(
-    cfg: pulse.config.Start,
-    listener: std.os.Fd,
     sig: std.sys.SignalWatcher,
     mut ctx: pulse.ctx.Ctx,
     mut aof: Option<pulse.aof.Aof>,
-    port: u16,
-    laddr: str,
-) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
-    let .Some(lnat) = std.sys.Net.native_fd(listener) else { return false }
+) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
     let .Some(sig_fd) = std.sys.Signals.poll_fd(sig) else { return false }
     let sig_raw = std.os.BorrowedFd.raw_fd(sig_fd)
-    let .Some(ring) = std.sys.Uring.open(lnat) else { return false }
+    let first = std.os.from_raw(ctx.ears[0].fd)
+    let opened: Option<std.sys.Uring> = if std.sys.Net.native_fd(first) is .Some(nat) { std.sys.Uring.open(nat) } else { .None }
+    let _ = std.os.into_raw(move first)
+    let .Some(ring) = opened else { return false }
 
     let conns: Vec<Conn> = Vec.with_capacity(64)
     defer close_ring_conns(mut conns)
     // Defers run last to first: the ring lets go of the sockets before they close.
     defer std.sys.Uring.close(move ring)
-    if !push_signal(mut ring, sig_raw) || !ring.push_accept(lnat, op_data(OP_ACCEPT, 0)) {
+    if !push_signal(mut ring, sig_raw) {
         return false
     }
     ctx.network = "io_uring"
-    std.sys.Stdio.eprintln("pulse: using io_uring\npulse: ready on ${cfg.host.text()}:$port")
+    std.sys.Stdio.eprintln("pulse: using io_uring\npulse: ready on ${pulse.ears.places(ctx)}")
+    hear(mut ring, mut ctx)
 
     let lim = Limits {}
     let client_count: u64 = 0
     // Clients with something to send, receive or close, once this turn's changes are in the AOF.
     let touched: Vec<i32> = Vec.with_capacity(256)
-    let accepting = true
-    let accept_failed = false
     let watching_signals = true
     let timer_set = false
     let start_ns = std.sys.Clock.now()
@@ -60,7 +57,7 @@ priv fn serve_uring(
     while !stopped {
         let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() { 0 } else { 1 }
         if !timer_set {
-            let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
+            let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now())
             let capped = if ctx.next_wake() != 0 {
                 let wall_ms = std.sys.Clock.wall().ns / 1_000_000
                 cap_blocked_timeout(base, ctx, wall_ms)
@@ -89,7 +86,8 @@ priv fn serve_uring(
             ctx.process.refresh()
             let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
-            accept_failed = false
+            retry_ears(mut ctx)
+            pulse.bounds.tend(mut ctx)
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
@@ -111,19 +109,25 @@ priv fn serve_uring(
                 queue_send(mut touched, mut conns[idx])
                 if ctx.db.news { settle(mut ctx, mut conns, mut touched, idx, now_ms, lim) }
             } else if op == OP_ACCEPT {
-                accepting = false
+                let .Some(e) = pulse.ears.find(ctx, idx) else {
+                    // It came in while its way was being closed.
+                    if done.res >= 0 { close_raw(done.res) }
+                    continue
+                }
+                ctx.ears[e].on = false
+                ctx.ears_news = true
                 if done.res < 0 {
-                    accept_failed = true
-                } else if refusal(mut ctx, done.res, client_count) is .Some(why) {
+                    ctx.ears[e].failed = true
+                } else if refusal(mut ctx, done.res, client_count, ctx.ears[e].unix) is .Some(why) {
                     reject_client(done.res, why)
                 } else {
                     let fd = done.res
-                    tune(ring, fd)
+                    if !ctx.ears[e].unix { tune(ring, fd) }
                     while conns.len() <= fd.to_u64() {
                         conns.push(conn_dead())
                     }
                     let nc = conn_new(fd)
-                    nc.session = ctx.new_session(fd, sock_text(fd, false, "?:0"), sock_text(fd, true, laddr))
+                    nc.session = greet(mut ctx, fd, e)
                     conns[fd.to_u64()] = move nc
                     client_count += 1
                     queue_send(mut touched, mut conns[fd.to_u64()])
@@ -166,6 +170,7 @@ priv fn serve_uring(
                 continue
             }
             conns[idx].queued = false
+            if ctx.bounds.watching() { record(mut conns[idx], mut ctx, false) }
             if finished(conns[idx]) {
                 ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
                 close_raw(fd)
@@ -174,10 +179,7 @@ priv fn serve_uring(
             }
         }
         touched.truncate(left)
-        if !accepting && !accept_failed {
-            accepting = ring.push_accept(lnat, op_data(OP_ACCEPT, 0))
-            accept_failed = !accepting
-        }
+        if ctx.ears_news { hear(mut ring, mut ctx) }
         if !watching_signals {
             watching_signals = push_signal(mut ring, sig_raw)
         }
@@ -194,7 +196,22 @@ priv fn serve_uring(
     true
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
+/// Asks the ring for the next client of each socket that waits for them.
+priv fn hear(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx) needs { std.sys.Net } {
+    ctx.ears_news = false
+    let i: u64 = 0
+    while i < ctx.ears.len() {
+        if !ctx.ears[i].on && !ctx.ears[i].failed {
+            let f = std.os.from_raw(ctx.ears[i].fd)
+            if std.sys.Net.native_fd(f) is .Some(nat) { ctx.ears[i].on = ring.push_accept(nat, op_data(OP_ACCEPT, ctx.ears[i].id.to_i32())) }
+            let _ = std.os.into_raw(move f)
+            ctx.ears[i].failed = !ctx.ears[i].on
+        }
+        i += 1
+    }
+}
+
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if !more {
         r.receiving = false
         r.cancelling = false
@@ -219,7 +236,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     let buf = ring.take_send_buf()
     r.sending = false
     r.in_flight = 0
@@ -250,7 +267,7 @@ priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.c
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     // Unsent replies from a short send must go first, or they could grow without limit.
     if r.sending || r.paused || r.closing || r.out_at > 0 {
         return
