@@ -561,6 +561,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
     let run = pulse.stats.begin()
     while !c.closing {
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
+        ctx.db.after = warmed
         if warmed > 0 { warmed -= 1 }
         let step = if plain {
             c.parser.next(c.inbox.view_of())
