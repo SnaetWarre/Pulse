@@ -217,3 +217,7 @@ This is a proof for small cases only: one client that sends four inline `INCR` c
 | [`NOTES.md`](NOTES.md) | What we learned about Blood: patterns that compile, limits and workarounds |
 
 Pulse follows the public Redis documentation. It contains no Redis source code, and it is not affiliated with Redis. The names, limits and descriptions in the command table come from what a running Redis 8.12.2 answers to `COMMAND DOCS`, `COMMAND INFO` and `CONFIG GET`.
+
+## License
+
+Pulse is under the [MIT License](LICENSE).
