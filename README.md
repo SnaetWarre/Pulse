@@ -57,7 +57,7 @@ Press Ctrl+C to stop it. With `--aof` on, Pulse writes everything to disk before
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--host <address>` | `127.0.0.1` | IPv4 address to listen on, or `localhost` |
+| `--host <address>` | `127.0.0.1` | IP address to listen on, or `localhost` |
 | `--port <port>` | `6379` | Port to listen on, or `0` to pick a free one |
 | `--aof <path>` | off | Record changes in this file and replay it on startup |
 | `--epoll` | off | Use epoll even if `io_uring` works |
@@ -68,7 +68,7 @@ Pulse also starts with a Redis configuration file, with settings as options, or 
 ./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
 ```
 
-It refuses a setting that asks for something it can't do yet, such as `appendonly yes` or `replicaof`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one IPv4 address.
+It refuses a setting that asks for something it can't do yet, such as `appendonly yes` or `replicaof`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind` and `port` while Pulse runs.
 
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 

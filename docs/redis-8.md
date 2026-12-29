@@ -142,15 +142,16 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `SLOWLOG` hides the arguments of a malformed `AUTH`, `HELLO` or `CONFIG SET requirepass` as well.
 - A command that waits counts in `total_commands_processed` when it begins to wait. In Redis it counts when its wait ends.
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
-- Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
-- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default.
+- Pulse listens on 127.0.0.1 unless told otherwise. `bind` takes IP addresses, `*`, `::*` and `localhost`, but no other host names. It takes at most 16,384 databases.
+- A `CONFIG SET` of `port` or `bind` inside a transaction replies in its place, but the change comes after `EXEC`, so a `CONFIG GET` after it in the same transaction shows the new value even if it then fails. A connection that no one accepted yet when `bind` changes ends in Redis, and stays in Pulse if its address does.
+- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default.
 - `CONFIG REWRITE` and `ACL LOAD` inside a transaction do their work after `EXEC`, so the commands after them in it still see the old users.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
 - An `aclfile` that is a directory, or that has a zero byte in a line, is an error. Redis takes the directory for an empty file. An unmatched parenthesis in the file is an error too, and crashes Redis 8.12.2.
 - An inline request can be up to 64 KiB, and a zero byte in it counts as a space. Redis takes longer ones, and stops answering that client after a zero byte.
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
 - `CONFIG GET dir` keeps symbolic links as they were given.
-- `--port 0` picks a free port. Redis refuses to start.
+- `--port 0` without a `unixsocket` picks a free port. Redis refuses to start.
 - Redis checks a few values more at startup: `array-slice-size`, `proc-title-template` and `locale-collate`.
 - A client with `MONITOR` that falls more than 32 MiB behind is disconnected, as a subscriber is. Redis has no limit for it by default.
 - `MODULE LIST` names `vectorset`, as Redis does, but Pulse can't load modules.

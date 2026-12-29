@@ -80,6 +80,8 @@ pub struct Client {
     pub fd: i32 = -1
     pub addr: str = ""
     pub laddr: str = ""
+    /// It came through the Unix socket.
+    pub unix: bool = false
     pub name: Vec<u8> = []
     pub lib_name: Vec<u8> = []
     pub lib_version: Vec<u8> = []
@@ -370,8 +372,17 @@ pub struct Ctx {
     pub start_ms: i64 = 0
     pub now_ms: i64 = 0
     pub now_us: i64 = 0
+    /// The port for TCP, 0 without one.
     pub port: u16 = 6379
-    pub host: str = "127.0.0.1"
+    /// The sockets that wait for clients.
+    pub ears: Vec<pulse.ears.Ear> = []
+    /// The words of `bind` that they are for.
+    pub hosts: Vec<str> = []
+    /// There has been a TCP listener. Redis omits listener0 for a server that never had one.
+    pub tcp_ever: bool = false
+    pub last_ear: u64 = 0
+    /// Set when `ears` changed, for the loop of the server.
+    pub ears_news: bool = false
     pub max_clients: u64 = 10_000
     pub run_id: str = ""
     /// The path of the configuration file.
