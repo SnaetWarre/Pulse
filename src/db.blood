@@ -1475,7 +1475,7 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
 
 /// Result of COPY.
 @derive(Copy, Eq)
-pub enum CopyResult { Copied, Missing, Exists, OutOfRange, SameKey }
+pub enum CopyResult { Copied, Missing, Exists, OutOfRange, SameKey, Unsupported }
 
 /// Copies `src` from the active database to `dst` in `dest_db`, optionally replacing an existing
 /// destination. The copy is independent: every container, field and member is duplicated.
@@ -1496,7 +1496,14 @@ pub fn Db.copy_key(mut db: Db, src: [u8], dst: [u8], dest_db: u64, replace: bool
             if dest_db != orig { let _ = Db.use_db(mut db, orig) }
             return .Exists
         }
+        if kind == .Vector {
+            if dest_db != orig { let _ = Db.use_db(mut db, orig) }
+            return .Unsupported
+        }
         remove_at(mut db, di)
+    } else if kind == .Vector {
+        if dest_db != orig { let _ = Db.use_db(mut db, orig) }
+        return .Unsupported
     }
     if kind == .Str {
         add(mut db, Entry {
