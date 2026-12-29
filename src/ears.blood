@@ -69,7 +69,8 @@ pub fn address(word: str) -> Option<std.sys.IpAddr> {
 
 /// Makes the TCP sockets those of `words`, or none with port 0. With `any`, port 0 is one that is free.
 /// If one can't be had, everything stays as it was. Gives the word that failed, and why.
-pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool) -> Result<(), (str, str)> needs { Sockets, std.sys.Stdio } {
+pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool) -> Result<(), (str, str)> needs { Sockets } {
+    if port > 0 || any { ctx.tcp_ever = true }
     let wanted: Vec<(str, std.sys.IpAddr)> = []
     if port > 0 || any {
         for w in words {
@@ -125,10 +126,8 @@ pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool
     for word in stopped {
         let .Some(ip) = address(word) else { continue }
         let again = ctx.port
-        try { let _ = open(mut ctx, word, ip, mut again)? } catch {
-            // Only if another process was quick to take it.
-            err => std.sys.Stdio.eprintln("pulse: can't listen on $word, port $again any more: ${err.kind}"),
-        }
+        // Only another process quick to take it makes this fail.
+        let _ = open(mut ctx, word, ip, mut again) ?? 0
     }
     .Err(why)
 }
@@ -165,10 +164,11 @@ fn may_miss(kind: std.sys.IoKind) -> bool {
     }
 }
 
-/// The words of a value of `bind`.
+/// The words of a value of `bind`. A run of spaces leaves one empty word, which is no address.
 pub fn words(value: str) -> Vec<str> {
     let r: Vec<str> = []
-    for w in value.split(" ") { if w.len > 0 { r.push(w.clone()) } }
+    if value.len == 0 { return r }
+    for w in value.split(" ") { r.push(w.clone()) }
     r
 }
 

@@ -76,6 +76,7 @@ priv fn choices_of(name: [u8]) -> str {
 
 /// How Redis spells `val`, which has to be one of `choices`, or several for the shutdown settings.
 priv fn chosen(name: [u8], val: [u8], choices: str) -> Option<str> {
+    if choices.len == 0 { return .None }
     let several = pulse.ctx.eq_ci(name, "shutdown-on-sigint") || pulse.ctx.eq_ci(name, "shutdown-on-sigterm")
     let given = pulse.ctx.bytes_to_str(val)
     let known: u64 = 0

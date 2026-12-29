@@ -30,7 +30,7 @@ pub fn wish_listen(mut ctx: pulse.ctx.Ctx, move changed: Vec<(str, str, str)>, m
 }
 
 /// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
-pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio } {
+pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.ears.Sockets } {
     let gone = false
     let wishes = std.mem.take(mut ctx.wishes)
     for i in 0..wishes.len() {
@@ -75,7 +75,7 @@ pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs 
     pulse.cmd_acl.parse(text, name, pulse.cmd_acl.open_channels(ctx))
 }
 
-fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets, std.sys.Stdio } {
+fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets } {
     // What this command didn't name stays as it is, even if a later one in the same MULTI does.
     let hosts = ctx.hosts.clone()
     let port = ctx.port
