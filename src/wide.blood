@@ -450,16 +450,19 @@ fn Wide.at(d: Wide, i: u64) -> ([u8], [u8]) from { d } {
     (data[0..klen], data[klen..data.len])
 }
 
+/// Returns a mutable slice unchanged, so `mut` subslice arguments stay writable.
+priv fn keep_mut(mut s: [u8]) -> [u8] from { s } { s }
+
 /// Writable view of `k`'s value bytes for same-length in-place replacement.
 fn Wide.value_mut_hashed(mut d: Wide, k: [u8], h: u64) -> Option<[u8]> from { d } {
     let .Some(i) = seek(d, k, h) else { return .None }
     let klen = klen_at(d, i)
     if d.entries[i].blob.len() == 0 {
         let total = d.entries[i].meta >> 56
-        .Some(d.entries[i].inline[klen..total])
+        .Some(keep_mut(mut d.entries[i].inline[klen..total]))
     } else {
-        let blob: [u8] = d.entries[i].blob.view_of_mut()
-        .Some(blob[klen..blob.len])
+        let end = d.entries[i].blob.len()
+        .Some(d.entries[i].blob.slice_mut(klen, end))
     }
 }
 
