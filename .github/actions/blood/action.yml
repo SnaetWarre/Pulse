@@ -1,5 +1,5 @@
 name: Blood
-description: Puts Blood 0.0.21 on PATH and fetches the packages in package.lock
+description: Puts Blood 0.0.26 on PATH and fetches the packages in package.lock
 runs:
   using: composite
   steps:
@@ -8,13 +8,13 @@ runs:
       with:
         path: |
           ~/.blood
-          .blood/pkgs
-        key: blood-0.0.21-ubuntu-24.04-${{ hashFiles('.github/actions/blood/action.yml', 'package.lock') }}
+          ~/.cache/blood
+        key: blood-0.0.26-ubuntu-24.04-${{ hashFiles('.github/actions/blood/action.yml', 'package.lock') }}
     - if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        curl -fsSLO https://github.com/anomalyco/blood/raw/d6cd9adce8456e9d58f76d82a2e7a7ff00c560d9/tools/install/install.sh
-        sh install.sh --version 0.0.21
+        curl -fsSLO https://github.com/anomalyco/blood/raw/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh
+        sh install.sh --version 0.0.26
         rm install.sh
     - shell: bash
       run: |
@@ -30,5 +30,5 @@ runs:
       with:
         path: |
           ~/.blood
-          .blood/pkgs
+          ~/.cache/blood
         key: ${{ steps.cache.outputs.cache-primary-key }}

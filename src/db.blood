@@ -1150,8 +1150,8 @@ pub fn Db.str_mut(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fai
     let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
     let klen = db.entries[i].klen.to_u64()
-    let blob = db.entries[i].blob.view_of_mut()
-    .Some(blob[klen..blob.len()])
+    let end = db.entries[i].blob.len()
+    .Some(db.entries[i].blob.slice_mut(klen, end))
 }
 
 /// Makes the string at `k`, which has just been set, `raw`, or else text that is no number.
