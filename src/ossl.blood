@@ -393,8 +393,8 @@ pub layer OsslLayer: Crypto needs { std.Unsafe, Dl, Raw } {
 
     fn ctx_set_session_cache_mode(o: Ossl, ctx: u64, mode: i64) -> Result<(), str> {
         clear_errors(o)
-        // SSL_CTX_set_session_cache_mode(3) is CTRL_SET_SESS_CACHE_MODE.
-        if raw_ctx_ctrl(o.ctx_ctrl, ctx, CTRL_SET_SESS_CACHE_MODE, mode, 0) != 1 { return .Err(error_text_now(o)) }
+        // SSL_CTX_set_session_cache_mode(3) is CTRL_SET_SESS_CACHE_MODE and returns the old mode.
+        let _ = raw_ctx_ctrl(o.ctx_ctrl, ctx, CTRL_SET_SESS_CACHE_MODE, mode, 0)
         .Ok(())
     }
 

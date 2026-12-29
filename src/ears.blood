@@ -16,6 +16,10 @@ pub struct Ear {
     pub on: bool = false
     /// Accepting went wrong, for example because too many files are open. The next sweep tries again.
     pub failed: bool = false
+    /// This socket expects TLS.
+    pub tls: bool = false
+    /// The port it listens on (0 for a Unix socket).
+    pub port: u16 = 0
 }
 
 /// What the module needs of the system.
@@ -85,33 +89,41 @@ pub fn address(word: str) -> Option<std.sys.IpAddr> {
     try { .Some(std.sys.IpAddr.parse(name)?) } catch { std.Malformed { .. } => .None }
 }
 
-/// Makes the TCP sockets those of `words`, or none with port 0. With `any`, port 0 is one that is free.
-/// If one can't be had, everything stays as it was. Gives the word that failed, and why.
-pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool) -> Result<(), (str, str)> needs { Sockets } {
+/// Makes the TCP sockets those of `words`: plain ones on `port` and TLS ones on `tls_port`,
+/// or none for a zero port. With `any`, plain port 0 is a free port. If one can't be had,
+/// everything stays as it was. Gives the word that failed, and why.
+pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, tls_port: u16, any: bool) -> Result<(), (str, str)> needs { Sockets } {
     if port > 0 || any { ctx.tcp_ever = true }
-    let wanted: Vec<(str, std.sys.IpAddr)> = []
+    if tls_port > 0 { ctx.tls_ever = true }
+    let wanted: Vec<(str, std.sys.IpAddr, bool, u16)> = []
     if port > 0 || any {
         for w in words {
             let ip = address(w) ?? return .Err((w.clone(), "this is no address"))
-            wanted.push((w.clone(), ip))
+            wanted.push((w.clone(), ip, false, port))
+        }
+    }
+    if tls_port > 0 {
+        for w in words {
+            let ip = address(w) ?? return .Err((w.clone(), "this is no address"))
+            wanted.push((w.clone(), ip, true, tls_port))
         }
     }
     // The old ones go first: a new one can cover their address, and there may be no room for more files.
     let kept: Vec<u64> = Vec.filled(wanted.len(), 0)
-    let stopped: Vec<str> = []
+    let stopped: Vec<(str, bool, u16)> = []
     let i: u64 = 0
     while i < ctx.ears.len() {
         let stays = ctx.ears[i].unix
         for j in 0..wanted.len() {
             if stays { break }
-            if kept[j] == 0 && ctx.ears[i].place == place(wanted[j].1, port) {
+            if kept[j] == 0 && !ctx.ears[i].tls == !wanted[j].2 && ctx.ears[i].place == place(wanted[j].1, wanted[j].3) {
                 kept[j] = ctx.ears[i].id
                 stays = true
                 Sockets.keep_alive(ctx.ears[i].fd, ctx.config_u64(b"tcp-keepalive").to_i32())
             }
         }
         if stays { i += 1; continue }
-        stopped.push(ctx.ears[i].word.clone())
+        stopped.push((ctx.ears[i].word.clone(), ctx.ears[i].tls, ctx.ears[i].port))
         stop(mut ctx, i)
     }
     let last = ctx.last_ear
@@ -119,9 +131,13 @@ pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool
     let wrong: Option<(str, str)> = .None
     for j in 0..wanted.len() {
         if kept[j] != 0 { continue }
-        let (word, ip) = wanted[j]
+        let (word, ip, tls, want_port) = wanted[j]
+        let use_port = if tls { want_port } else { actual }
         let failed: Option<std.sys.IoError> = try {
-            let _ = open(mut ctx, word, ip, mut actual)?
+            let (fd, got) = Sockets.tcp(ip, use_port, backlog(ctx))?
+            Sockets.keep_alive(fd, ctx.config_u64(b"tcp-keepalive").to_i32())
+            add(mut ctx, Ear { id: 0, fd, word: word.clone(), place: place(ip, got), tls, port: got })
+            if !tls && actual == 0 { actual = got }
             .None
         } catch {
             err => .Some(err)
@@ -136,17 +152,18 @@ pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool
             if kept[j] == 0 { continue }
             if find(ctx, kept[j]) is .Some(e) { ctx.ears[e].word = wanted[j].0.clone() }
         }
-        ctx.port = actual
+        if port > 0 || any { ctx.port = actual }
+        ctx.tls_port = tls_port
         ctx.hosts = words
         return .Ok(())
     }
     i = 0
     while i < ctx.ears.len() { if ctx.ears[i].id > last { stop(mut ctx, i) } else { i += 1 } }
-    for word in stopped {
+    for (word, tls, old_port) in stopped {
         let .Some(ip) = address(word) else { continue }
-        let again = ctx.port
+        let again = old_port
         // Only another process quick to take it makes this fail.
-        let _ = open(mut ctx, word, ip, mut again) ?? 0
+        let _ = open_raw(mut ctx, word, ip, again, tls) ?? 0
     }
     .Err(why)
 }
@@ -158,11 +175,15 @@ fn stop(mut ctx: pulse.ctx.Ctx, i: u64) needs { Sockets } {
     let _ = ctx.ears.try_remove(i)
 }
 
-fn open(mut ctx: pulse.ctx.Ctx, word: str, ip: std.sys.IpAddr, mut port: u16) -> u64 needs { Sockets } fails { std.sys.IoError } {
-    let (fd, got) = Sockets.tcp(ip, port, backlog(ctx))?
-    port = got
-    Sockets.keep_alive(fd, ctx.config_u64(b"tcp-keepalive").to_i32())
-    add(mut ctx, Ear { id: 0, fd, word: word.clone(), place: place(ip, got) })
+fn open_raw(mut ctx: pulse.ctx.Ctx, word: str, ip: std.sys.IpAddr, port: u16, tls: bool) -> Option<u16> needs { Sockets } {
+    try {
+        let (fd, got) = Sockets.tcp(ip, port, backlog(ctx))?
+        Sockets.keep_alive(fd, ctx.config_u64(b"tcp-keepalive").to_i32())
+        add(mut ctx, Ear { id: 0, fd, word: word.clone(), place: place(ip, got), tls, port: got })
+        Option.Some(got)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
 }
 
 /// Adds one that listens. Returns its place in the list.
