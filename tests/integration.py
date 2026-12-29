@@ -4319,6 +4319,226 @@ def aof_second_server_fails(ctx):
         expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
 
 
+@test(
+    "aof_runtime_and_settings",
+    checks=("off", "on", "file", "restart", "custom", "rewrite"),
+    pulse_only=True,
+    timeout=60,
+)
+def aof_runtime_and_settings(ctx):
+    """appendonly, appendfilename and appenddirname work from settings, and at runtime."""
+    d = os.path.join(ctx.tmpdir, "runtime-aof")
+    os.mkdir(d)
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "a", "1"), b"+OK\r\n")
+        ctx.check("off", persistence_info(c)["aof_enabled"] == "0")
+        expect_raw(c, ("CONFIG", "SET", "appendonly", "yes"), b"+OK\r\n")
+        path = os.path.join(d, "appendonlydir", "appendonly.aof")
+        ctx.check("on", persistence_info(c)["aof_enabled"] == "1")
+        ctx.check("file", os.path.isfile(path), repr(os.listdir(d)))
+        expect_raw(c, ("SET", "b", "2"), b"+OK\r\n")
+        expect_raw(c, ("CONFIG", "SET", "appendonly", "no"), b"+OK\r\n")
+        ctx.check("on", persistence_info(c)["aof_enabled"] == "0")
+        expect_raw(c, ("SET", "c", "3"), b"+OK\r\n")
+        expect_raw(c, ("CONFIG", "SET", "appendonly", "yes"), b"+OK\r\n")
+        expect_raw(c, ("SET", "dd", "4"), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    srv2 = ctx.start_pulse(extra_args=in_dir(d, "--appendonly", "yes"))
+    with ctx.conn(srv2) as c:
+        for key, val in ((b"a", b"1"), (b"b", b"2"), (b"c", b"3"), (b"dd", b"4")):
+            expect_raw(c, ("GET", key), reply_bulk(val))
+        ctx.check("restart", persistence_info(c)["aof_enabled"] == "1")
+    srv2.signal_and_wait(signal.SIGTERM, 3.0)
+
+    d2 = os.path.join(ctx.tmpdir, "named-aof")
+    os.mkdir(d2)
+    flags = in_dir(d2, "--appendonly", "yes", "--appendfilename", "custom.log", "--appenddirname", "logs")
+    srv = ctx.start_pulse(extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    ctx.check("custom", os.path.isfile(os.path.join(d2, "logs", "custom.log")), repr(os.listdir(d2)))
+    srv = ctx.start_pulse(extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    d3 = os.path.join(ctx.tmpdir, "rewrite-no-aof")
+    os.mkdir(d3)
+    srv = ctx.start_pulse(extra_args=in_dir(d3))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+        expect_raw(c, ("BGREWRITEAOF",), b"+Background append only file rewriting started\r\n")
+        target = os.path.join(d3, "appendonlydir", "appendonly.aof")
+        ctx.check("rewrite", wait_until(lambda: os.path.exists(target) and persistence_info(c)["aof_rewrite_in_progress"] == "0", 10.0))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    srv = ctx.start_pulse(extra_args=in_dir(d3, "--appendonly", "yes"))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "aof_transaction_atomic",
+    checks=("marked", "complete", "cut_mid", "cut_exec"),
+    pulse_only=True,
+    timeout=60,
+)
+def aof_transaction_atomic(ctx):
+    """A transaction in the log is replayed whole, or dropped whole when a crash cuts its end."""
+    d = os.path.join(ctx.tmpdir, "tx-aof")
+    os.mkdir(d)
+    path = os.path.join(d, "a.aof")
+    srv = ctx.start_pulse(aof=path, extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "pre", "yes"), b"+OK\r\n")
+        expect_raw(c, ("MULTI",), b"+OK\r\n")
+        expect_raw(c, ("SET", "tx", "value"), b"+QUEUED\r\n")
+        expect_raw(c, ("INCR", "count"), b"+QUEUED\r\n")
+        expect_raw(c, ("EXEC",), b"*2\r\n+OK\r\n:1\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    with open(path, "rb") as f:
+        orig = f.read()
+    spans = split_resp_requests(orig)
+    multi = [i for i, (a, b) in enumerate(spans) if orig[a:b].startswith(b"*1\r\n$5\r\nMULTI\r\n")]
+    ctx.check("marked", len(multi) == 1 and multi[0] + 3 < len(spans))
+    i = multi[0]
+    ctx.check("marked", orig[spans[i + 1][0]:spans[i + 1][1]].startswith(b"*3\r\n$3\r\nSET\r\n"))
+    ctx.check("marked", orig[spans[i + 3][0]:spans[i + 3][1]].startswith(b"*1\r\n$4\r\nEXEC\r\n"))
+
+    # A complete file has the whole transaction.
+    full = os.path.join(d, "full.aof")
+    with open(full, "wb") as f:
+        f.write(orig)
+    srv = ctx.start_pulse(aof=full, extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "pre"), reply_bulk(b"yes"))
+        expect_raw(c, ("GET", "tx"), reply_bulk(b"value"))
+        ctx.check("complete", c.command("GET", "count")[0] == b"$1\r\n1\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    # Cut after the first command of the transaction, and in the middle of EXEC.
+    for check, cut in (("cut_mid", spans[i + 2][0]), ("cut_exec", spans[i + 3][0] + 3)):
+        cut_path = os.path.join(d, f"{check}.aof")
+        with open(cut_path, "wb") as f:
+            f.write(orig[:cut])
+        srv = ctx.start_pulse(aof=cut_path, extra_args=in_dir(d))
+        with ctx.conn(srv) as c:
+            expect_raw(c, ("GET", "pre"), reply_bulk(b"yes"))
+            expect_raw(c, ("GET", "tx"), b"$-1\r\n")
+            expect_raw(c, ("GET", "count"), b"$-1\r\n")
+            expect_raw(c, ("SET", "after", "ok"), b"+OK\r\n")
+            ctx.check(check, os.path.getsize(cut_path) > spans[i][0])
+        srv.signal_and_wait(signal.SIGTERM, 3.0)
+        with open(cut_path, "rb") as f:
+            data = f.read()
+        ctx.check(check, data.startswith(orig[:spans[i][0]]), f"transaction start at {spans[i][0]}")
+        ctx.check(check, not any(b"SET\r\nafter" in data[a:b] for a, b in split_resp_requests(data)[len(split_resp_requests(orig[:spans[i][0]])):]))
+        srv = ctx.start_pulse(aof=cut_path, extra_args=in_dir(d))
+        with ctx.conn(srv) as c:
+            expect_raw(c, ("GET", "pre"), reply_bulk(b"yes"))
+            expect_raw(c, ("GET", "tx"), b"$-1\r\n")
+            expect_raw(c, ("GET", "after"), reply_bulk(b"ok"))
+        srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "backup_online",
+    checks=("idle", "incrementing", "sealed", "restore", "cleanup", "aborted", "ttl", "errors"),
+    pulse_only=True,
+    timeout=90,
+)
+def backup_online(ctx):
+    """BACKUP makes a restorable base plus increment, seals it, and cleans up."""
+    d = os.path.join(ctx.tmpdir, "backup-test")
+    os.mkdir(d)
+
+    def state_of(c):
+        raw, _ = c.command("BACKUP", "STATUS")
+        for name in (b"idle", b"pending", b"snapshotting", b"incrementing", b"sealed", b"failed"):
+            if b"$%d\r\n%s\r\n" % (len(name), name) in raw:
+                return name.decode()
+        raise AssertionError(f"no state in {raw!r}")
+
+    def paths_of(c):
+        _, parsed = c.command("BACKUP", "LIST")
+        return [p[1].decode() if isinstance(p, tuple) else p.decode() for p in (parsed[1] or [])]
+
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k0", "v0"), b"+OK\r\n")
+        ctx.check("idle", state_of(c) == "idle" and paths_of(c) == [])
+        ctx.check("errors", c.command("BACKUP", "SEAL")[0] == b"-ERR No backup ready to seal (must be in the incrementing state)\r\n")
+        ctx.check("errors", c.command("BACKUP", "ABORT")[0] == b"-ERR No backup in progress\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("errors", c.command("BACKUP", "START")[0] == b"-ERR A backup is already in progress, ABORT it first\r\n")
+        ctx.check("incrementing", wait_until(lambda: state_of(c) == "incrementing", 10.0))
+        ctx.check("incrementing", persistence_info(c)["backup_in_progress"] == "1")
+        base_paths = paths_of(c)
+        ctx.check("incrementing", len(base_paths) == 1 and os.path.isabs(base_paths[0]) and os.path.isfile(base_paths[0]), repr(base_paths))
+        ctx.check("errors", c.command("BACKUP", "CLEANUP")[0] == b"-ERR Backup is in progress\r\n")
+        expect_raw(c, ("SET", "k1", "v1"), b"+OK\r\n")
+        expect_raw(c, ("MULTI",), b"+OK\r\n")
+        expect_raw(c, ("SET", "k2", "v2"), b"+QUEUED\r\n")
+        expect_raw(c, ("INCR", "n"), b"+QUEUED\r\n")
+        expect_raw(c, ("EXEC",), b"*2\r\n+OK\r\n:1\r\n")
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        ctx.check("sealed", state_of(c) == "sealed" and persistence_info(c)["backup_in_progress"] == "0")
+        sealed = paths_of(c)
+        ctx.check("sealed", len(sealed) == 3 and all(os.path.isfile(p) for p in sealed), repr(sealed))
+        with open(sealed[0], "rb") as f:
+            base = f.read()
+        with open(sealed[1], "rb") as f:
+            incr = f.read()
+        with open(sealed[2], "r") as f:
+            manifest = f.read()
+        ctx.check("sealed", base.startswith(b"REDIS") and b"SET" in incr and b"MULTI" in incr and b"EXEC" in incr, repr(incr[:120]))
+        ctx.check("sealed", os.path.basename(sealed[0]) in manifest and os.path.basename(sealed[1]) in manifest, repr(manifest))
+        ctx.check("errors", c.command("BACKUP", "START")[0] == b"-ERR A sealed backup exists, CLEANUP it first\r\n")
+    # Restore the sealed base and increment as one AOF.
+    combined = os.path.join(ctx.tmpdir, "restored.aof")
+    with open(combined, "wb") as f:
+        f.write(base)
+        f.write(incr)
+    srv2 = ctx.start_pulse(aof=combined, extra_args=in_dir(d))
+    with ctx.conn(srv2) as c:
+        expect_raw(c, ("GET", "k0"), reply_bulk(b"v0"))
+        expect_raw(c, ("GET", "k1"), reply_bulk(b"v1"))
+        expect_raw(c, ("GET", "k2"), reply_bulk(b"v2"))
+        expect_raw(c, ("GET", "n"), reply_bulk(b"1"))
+        ctx.check("restore", True)
+    srv2.signal_and_wait(signal.SIGTERM, 3.0)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+        ctx.check("cleanup", state_of(c) == "idle" and paths_of(c) == [] and not any(os.path.exists(p) for p in sealed))
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("aborted", wait_until(lambda: state_of(c) == "incrementing", 10.0))
+        expect_raw(c, ("SET", "later", "x"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "ABORT"), b"+OK\r\n")
+        raw, _ = c.command("BACKUP", "STATUS")
+        ctx.check("aborted", state_of(c) == "failed" and b"aborted by user" in raw and paths_of(c) == [])
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+        ctx.check("aborted", state_of(c) == "idle")
+        expect_raw(c, ("CONFIG", "SET", "backup-sealed-ttl", "1"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("ttl", wait_until(lambda: state_of(c) == "incrementing", 10.0))
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        sealed = paths_of(c)
+        ctx.check("ttl", len(sealed) == 3)
+        ctx.check("ttl", wait_until(lambda: state_of(c) == "idle" and paths_of(c) == [] and not any(os.path.exists(p) for p in sealed), 5.0))
+        expect_raw(c, ("CONFIG", "SET", "backup-sealed-ttl", "0"), b"+OK\r\n")
+        bdir = os.path.join(d, "backupdir")
+        os.makedirs(bdir, exist_ok=True)
+        with open(os.path.join(bdir, "junk"), "w") as f:
+            f.write("x")
+        raw, _ = c.command("BACKUP", "START")
+        ctx.check("errors", raw == b"-ERR Backup directory backupdir is not empty, CLEANUP it first\r\n", repr(raw))
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+        ctx.check("errors", not os.path.exists(os.path.join(bdir, "junk")))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
 # ---------------------------------------------------------------------------
 # Snapshots and log rewrites
 
@@ -4697,7 +4917,8 @@ def log_rewrite(ctx):
         ctx.check("switch", got == b"*2\r\n$5\r\nredis\r\n$1\r\n1\r\n", repr(got))
     with ctx.conn(ctx.start_pulse()) as c:
         got = c.command("BGREWRITEAOF")[0]
-        ctx.check("replies", got.startswith(b"-ERR there is no append-only file"), repr(got))
+        ctx.check("replies", got == b"+Background append only file rewriting started\r\n", repr(got))
+        wait_until(lambda: persistence_info(c)["aof_rewrite_in_progress"] == "0" and persistence_info(c)["aof_rewrites"] != "0", 10.0)
 
 
 @test("snapshot_child_fds", checks=("closed", "files"), pulse_only=True, timeout=60)

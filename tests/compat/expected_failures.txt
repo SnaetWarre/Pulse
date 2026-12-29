@@ -4,17 +4,3 @@ keys/migrate-errors
 server/lolwut
 # Redis reports on jemalloc, its default allocator. Pulse uses another one.
 server/memory|malloc-stats/basic
-# Pulse has no BACKUP yet, and rewrites only a log that it was started with.
-persistence/backup-lifecycle
-persistence/backup/errors
-persistence/backup|abort/error-0
-persistence/backup|cleanup/error-0
-persistence/backup|help/basic
-persistence/backup|help/errors
-persistence/backup|list/basic
-persistence/backup|list/errors
-persistence/backup|seal/error-0
-persistence/backup|start/error-0
-persistence/backup|status/basic
-persistence/backup|status/errors
-persistence/rewrite

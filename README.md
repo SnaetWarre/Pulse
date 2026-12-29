@@ -68,7 +68,7 @@ Pulse also starts with a Redis configuration file, with settings as options, or 
 ./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
 ```
 
-It refuses a setting that asks for something it can't do yet, such as `appendonly yes` or `replicaof`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind` and `port` while Pulse runs.
+It refuses a setting that asks for something it can't do yet, such as `replicaof` or `cluster-enabled yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port` and `appendonly` while Pulse runs.
 
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
@@ -127,7 +127,9 @@ A save in the background runs in a child process, and clients only wait while Pu
 
 With `--aof`, Pulse appends each batch of changes to the file before it sends the replies, and calls `fsync` about once a second by default (`appendfsync everysec`). `appendfsync always` calls it before every reply, and `appendfsync no` leaves it to the operating system. A crash of Pulse alone should lose nothing it has confirmed. A power cut can lose about the last second. If appending a request fails, for example because the disk is full, Pulse keeps the old file and refuses commands that may change data until it can write again. If the last request in the file was cut short, Pulse drops it and says so on startup. If the file is damaged earlier than that, Pulse refuses to start. A damaged length that points past the end of the file looks like a cut-short request, so everything after it is dropped. Expiry times are stored as absolute times, so a key keeps its deadline across a restart.
 
-`BGREWRITEAOF` makes the file as short as it can be, while clients go on. Pulse also does that by itself when the file is over 64 MB and twice as long as after the last time (`auto-aof-rewrite-min-size`, `auto-aof-rewrite-percentage`). With `--aof` the snapshot is only read when the append-only file is empty, and its keys then go into that file.
+`appendonly yes` turns the log on, in the configuration or at runtime with `CONFIG SET`, and its file is `dir/appenddirname/appendfilename`. `BGREWRITEAOF` makes the file as short as it can be, while clients go on, and starts a log even when AOF is off. Pulse also rewrites by itself when the file is over 64 MB and twice as long as after the last time (`auto-aof-rewrite-min-size`, `auto-aof-rewrite-percentage`).
+
+`BACKUP START`, `BACKUP LIST`, `BACKUP SEAL`, `BACKUP STATUS`, `BACKUP ABORT` and `BACKUP CLEANUP` make an online backup in `backupdirname`: a base snapshot, the writes that followed it, and a manifest. A sealed backup is kept until `BACKUP CLEANUP` or `backup-sealed-ttl` seconds pass.
 
 ## Benchmarks
 
@@ -187,7 +189,6 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - Arrays, vector sets, Lua, replication, clustering and TLS are not supported yet.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
-- `CONFIG SET appendonly` does nothing. Start Pulse with `--aof <path>` to write a log.
 - If syncing the append-only file fails, Pulse stops.
 - The key table shrinks only when three quarters of it are empty, or a quarter when memory is short under `maxmemory`.
 - Without `maxmemory` Pulse keeps accepting keys until the machine runs out of memory. With it, Pulse evicts keys or refuses writes, as `maxmemory-policy` says. It goes by its own total of what keys and client buffers take, which was 1% to 33% below what the system counted in our tests.
@@ -195,7 +196,6 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
 - The commands queued by `MULTI` can take up to `client-query-buffer-limit`, 1 GiB unless you set it.
-- The append-only file does not mark where a transaction starts and ends. If a crash cuts off the end of the file inside one, the restart brings back the first part of that transaction.
 - A subscriber that falls more than 32 MiB behind, or more than 8 MiB for a minute, is disconnected, as `client-output-buffer-limit` says. So is a client with `MONITOR` after 32 MiB.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
@@ -228,6 +228,7 @@ This is a proof for small cases only: one client that sends four inline `INCR` c
 | [`src/cmd.blood`](src/cmd.blood), `src/cmd_*.blood` | Command checks and dispatch, and one file per command group |
 | [`src/table.blood`](src/table.blood) | Every Redis 8.12.2 command, generated by `tools/gen_table.py` |
 | [`src/aof.blood`](src/aof.blood) | Append-only file |
+| [`src/backup.blood`](src/backup.blood) | Online backups and their files |
 | [`src/snapshot.blood`](src/snapshot.blood) | Writing and loading `dump.rdb` |
 | [`src/save.blood`](src/save.blood) | When to save, and the child processes that do it |
 | [`src/server.blood`](src/server.blood) | Clients and the epoll loop |

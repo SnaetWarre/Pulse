@@ -649,3 +649,64 @@ test "a log with an item larger than any request opens" {
         assert db.len() == 1
     }
 }
+
+test "a transaction cut off before EXEC is dropped whole and leaves earlier writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "tx.aof")?
+        let now: i64 = 1_000_000
+        let prefix = req3(b"SET", b"pre", b"1")
+        let multi = req1(b"MULTI")
+        let set1 = req3(b"SET", b"tx", b"2")
+        let set2 = req3(b"SET", b"tx2", b"3")
+        let exec = req1(b"EXEC")
+        let whole = std.bytes.Bytes.new()
+        whole.push_bytes(prefix.view_of())
+        whole.push_bytes(multi.view_of())
+        whole.push_bytes(set1.view_of())
+        whole.push_bytes(set2.view_of())
+        whole.push_bytes(exec.view_of())
+        std.sys.Fs.write(path, whole.into_vec())?
+        let db = new_db()
+        {
+            let (aof, dropped) = Aof.open(path, mut db)?
+            defer Aof.close(move aof)
+            assert dropped == 0
+            get_is(mut db, b"pre", b"1", now)
+            get_is(mut db, b"tx", b"2", now)
+            get_is(mut db, b"tx2", b"3", now)
+        }
+
+        let cut = std.bytes.Bytes.new()
+        cut.push_bytes(prefix.view_of())
+        cut.push_bytes(multi.view_of())
+        cut.push_bytes(set1.view_of())
+        std.sys.Fs.write(path, cut.view_of().to_vec())?
+        let db2 = new_db()
+        {
+            let (aof2, dropped2) = Aof.open(path, mut db2)?
+            defer Aof.close(move aof2)
+            assert dropped2 == multi.len() + set1.len()
+            get_is(mut db2, b"pre", b"1", now)
+            get_none(mut db2, b"tx", now)
+            assert std.sys.Fs.read(path)?.view_of().eq(prefix.view_of())
+        }
+
+        let partial = std.bytes.Bytes.new()
+        partial.push_bytes(prefix.view_of())
+        partial.push_bytes(multi.view_of())
+        partial.push_bytes(set1.view_of())
+        partial.push_bytes(exec.view_of()[0..3])
+        std.sys.Fs.write(path, partial.view_of().to_vec())?
+        let db3 = new_db()
+        {
+            let (aof3, dropped3) = Aof.open(path, mut db3)?
+            defer Aof.close(move aof3)
+            assert dropped3 == multi.len() + set1.len() + 3
+            get_is(mut db3, b"pre", b"1", now)
+            get_none(mut db3, b"tx", now)
+            assert std.sys.Fs.read(path)?.view_of().eq(prefix.view_of())
+        }
+    }
+}

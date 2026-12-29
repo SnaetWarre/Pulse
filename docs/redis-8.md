@@ -126,9 +126,10 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `MIGRATE` is missing.
 - Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
 - There is no cluster mode. `CLUSTER`, `ASKING`, `READONLY` and `READWRITE` give the error that Redis gives when it is off.
-- Pulse refuses to start with a `dump.rdb` that holds vector sets, arrays, functions or hash templates, and names what it found. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2. `BACKUP` is missing.
-- `BGREWRITEAOF` gives an error without `--aof`. Redis then writes a log that it doesn't use.
-- `CONFIG SET appendonly` is accepted and does nothing, also when it changes between `yes` and `no`. Start Pulse with `--aof <path>` instead.
+- Pulse refuses to start with a `dump.rdb` that holds vector sets, arrays, functions or hash templates, and names what it found. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2.
+- `appendonly`, `appendfilename` and `appenddirname` choose the log file (`dir/appenddirname/appendfilename`). `BGREWRITEAOF` without AOF writes a log that the next start only loads with `appendonly yes`.
+- `BACKUP` writes a base RDB, an incremental RESP log and a manifest in `backupdirname`. `backup-sealed-ttl` removes sealed files automatically. Pulse doesn't have Redis's `preload-file` setting to load a manifest.
+- A transaction is marked by `MULTI` and `EXEC` in the log, so a crash that cuts its end off doesn't apply part of it.
 - If syncing the append-only file fails, Pulse stops. Redis keeps running.
 - When the append-only file is empty and there is a `dump.rdb`, Pulse loads that and puts its keys into the log. Redis starts empty.
 - A server that never had any keys doesn't replace an existing `dump.rdb` when it stops by itself. Redis does. `SAVE` and `SHUTDOWN SAVE` do in both.
@@ -153,7 +154,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
 - Pulse listens on 127.0.0.1 unless told otherwise. `bind` takes IP addresses, `*`, `::*` and `localhost`, but no other host names. It takes at most 16,384 databases.
 - A `CONFIG SET` of `port`, `bind` or `dir` inside a transaction replies in its place, but what it asks of the system comes after `EXEC`. A `CONFIG GET` after it in the same transaction shows the new value even if it then fails. A connection that no one accepted yet when `bind` changes ends in Redis, and stays in Pulse if its address does.
-- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet.
+- At startup Pulse refuses the settings `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet.
 - `CONFIG REWRITE` and `ACL LOAD` inside a transaction do their work after `EXEC`, so the commands after them in it still see the old users.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `RELOAD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
 - An `aclfile` that is a directory, or that has a zero byte in a line, is an error. Redis takes the directory for an empty file. An unmatched parenthesis in the file is an error too, and crashes Redis 8.12.2.

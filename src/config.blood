@@ -423,7 +423,8 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         }
         let places = seen.contains("port") || seen.contains("bind") || seen.contains("tcp-keepalive")
         let has_dir = seen.contains("dir")
-        let watch = places || has_dir
+        let has_aof = seen.contains("appendonly")
+        let watch = places || has_dir || has_aof
         let changed: Vec<(str, str, str)> = []
         let j: u64 = 2
         while j < argc {
@@ -708,7 +709,6 @@ fn take(mut s: Start, w: Vec<Vec<u8>>) -> Option<str> {
                 for (k, v) in s.values { if k == "save" { text = if v.len == 0 { text.clone() } else { "$v $text" } } }
             }
         },
-        "appendonly" => if text == "yes" { return .Some("Pulse can't do this yet. Use '--aof <path>'") },
         "cluster-enabled" | "daemonize" | "syslog-enabled" => if text == "yes" { return .Some("Pulse does not support this yet") },
         "tls-port" => if text != "0" { return .Some("Pulse does not support this yet") },
         "replicaof" | "slaveof" => {

@@ -14,6 +14,9 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         },
         pulse.table.C_BGSAVE => bgsave(mut ctx, ses, p, buf, mut out),
         pulse.table.C_BGREWRITEAOF => rewrite(mut ctx, ses, mut out),
+        pulse.table.C_BACKUP_HELP | pulse.table.C_BACKUP_STATUS | pulse.table.C_BACKUP_LIST
+            | pulse.table.C_BACKUP_START | pulse.table.C_BACKUP_ABORT | pulse.table.C_BACKUP_SEAL | pulse.table.C_BACKUP_CLEANUP =>
+            return .Some(pulse.cmd_backup.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)),
         _ => return .None,
     })
 }
@@ -37,8 +40,7 @@ fn bgsave(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, 
 }
 
 fn rewrite(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if !ctx.aof_on { return pulse.cmd.fail_with(mut out, "ERR there is no append-only file. Start Pulse with '--aof <path>' to have one") }
-    if !ctx.save.log_whole { return pulse.cmd.fail_with(mut out, "ERR the append-only file is not an ordinary file, so it can't be replaced") }
+    if ctx.aof_on && !ctx.save.log_whole { return pulse.cmd.fail_with(mut out, "ERR the append-only file is not an ordinary file, so it can't be replaced") }
     let waits = ses.in_exec || ctx.save.running(.Save)
     if ctx.save.running(.Rewrite) || ctx.save.want_rewrite && !waits { return pulse.cmd.fail_with(mut out, "ERR Background append only file rewriting already in progress") }
     ctx.save.want_rewrite = true

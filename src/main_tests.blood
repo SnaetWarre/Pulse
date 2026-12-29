@@ -68,7 +68,12 @@ test "options: what is wrong" {
         assert refused("--port 12x") == "$head'port \"12x\"'\nargument couldn't be parsed into an integer"
         assert refused("--port") == "$head'port'\nwrong number of arguments"
         assert refused("--bogus") == "$head'bogus'\nBad directive or wrong number of arguments"
-        assert refused("--appendonly yes") == "$head'appendonly \"yes\"'\nPulse can't do this yet. Use '--aof <path>'"
+        assert refused("--appendonly yes") == ""
+        assert refused("--cluster-enabled yes").contains("Pulse does not support this yet")
+        let .Ok(aofcfg) = started("--appendonly yes") else { assert false; return }
+        let aofon = false
+        for (name, value) in aofcfg.values { if name == "appendonly" { assert value == "yes"; aofon = true } }
+        assert aofon
         assert refused("--bind 10.0.0.1 nowhere").len > 0
         assert refused("--aof") == "missing value for --aof"
         assert refused("--host 300.1.1.1") == "invalid host: 300.1.1.1"

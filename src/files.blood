@@ -104,11 +104,12 @@ pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs 
     pulse.cmd_acl.parse(text, name, pulse.cmd_acl.open_channels(ctx))
 }
 
-fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets, std.sys.Fs } {
+fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets, std.sys.Fs, pulse.save.Disk } {
     // What this command didn't name stays as it is, even if a later one in the same MULTI does.
     let hosts = ctx.hosts.clone()
     let port = ctx.port
     let places = false
+    let aof: Option<bool> = .None
     // Redis blames the first of the two.
     let blamed = ""
     let dir: Option<str> = .None
@@ -117,6 +118,7 @@ fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> 
         else if name == "port" { port = (pulse.cmd.parse_int(std.bytes.of_str(new)) ?? 0).to_u16(); places = true }
         else if name == "tcp-keepalive" { places = true; continue }
         else if name == "dir" { dir = .Some(new.clone()); continue }
+        else if name == "appendonly" { aof = .Some(new == "yes"); continue }
         else { continue }
         if blamed == "" { blamed = name.clone() }
     }
@@ -124,9 +126,18 @@ fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> 
         let why: Option<str> = if path.len == 0 { .Some("No such file or directory") } else { why_not_dir(path) }
         if why is .Some(text) { return .Some(config_set_failed(std.bytes.of_str("dir"), text)) }
     }
-    if !places { return .None }
-    if pulse.ears.listen(mut ctx, move hosts, port, false) is .Ok(_) { return .None }
-    .Some("ERR CONFIG SET failed (possibly related to argument '$blamed') - ${if blamed == "bind" { "Failed to bind to specified addresses." } else { "Unable to listen on this port. Check server logs." }}")
+    if places {
+        if pulse.ears.listen(mut ctx, move hosts, port, false) is .Err(_) {
+            return .Some("ERR CONFIG SET failed (possibly related to argument '$blamed') - ${if blamed == "bind" { "Failed to bind to specified addresses." } else { "Unable to listen on this port. Check server logs." }}")
+        }
+    }
+    if aof is .Some(on) {
+        match pulse.save.Disk.perform(mut ctx, .Aof { on }) {
+            .None => {},
+            .Some(why) => return .Some(config_set_failed(std.bytes.of_str("appendonly"), why)),
+        }
+    }
+    .None
 }
 
 /// Takes back what the command of wish `i` changed, unless a later one has changed it again. That one then

@@ -195,6 +195,20 @@ fn reply_unknown(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8]) {
     pulse.resp.error(mut out, b.view_of())
 }
 
+/// Marks the start of a transaction in the log. Commands between it and `journal_end` are replayed
+/// together, or not at all when a crash leaves the end off.
+pub fn journal_begin(mut ctx: pulse.ctx.Ctx) {
+    if !ctx.db.journaling || ctx.replay { return }
+    ctx.db.journal_here()
+    ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
+}
+
+/// Marks the end of a transaction in the log.
+pub fn journal_end(mut ctx: pulse.ctx.Ctx) {
+    if !ctx.db.journaling || ctx.replay { return }
+    ctx.db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
+}
+
 fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
     if buf[p.start] == 42u8 {
         db.journal.push_bytes(buf[p.start..p.pos])
@@ -399,7 +413,7 @@ pub fn is_confirmation(p: pulse.resp.Parser, buf: [u8]) -> bool { confirms(resol
 fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, top: u64) -> Option<u64> {
     let argc = p.argc()
     let id = top
-    if arity_ok(id, argc) && pulse.table.SUBS[top] != 0 && argc >= 2 {
+    if pulse.table.SUBS[top] != 0 && argc >= 2 {
         let sub = p.arg(buf, 1)
         let .Some(found) = pulse.table.lookup_sub(top, sub) else {
             let b = std.bytes.Bytes.new()
