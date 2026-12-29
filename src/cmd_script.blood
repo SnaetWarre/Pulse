@@ -223,7 +223,7 @@ fn flush_scripts(mut ctx: pulse.ctx.Ctx) {
     ctx.scripts.by_sha = []
     ctx.scripts.recent = []
     ctx.scripts.fleeting = []
-    ctx.scripts.engine[0].vm.collect()
+    ctx.scripts.engine[0].vm.clean()
 }
 
 fn script_load(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
@@ -311,7 +311,7 @@ fn change(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, codes: [Vec<u8>], af
     let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
     let eng = move e
     let wrong = add_libraries(mut ctx, mut eng, codes, after, policy)
-    if policy != .Append || eng.vm.heap.wants_gc() { eng.vm.collect() }
+    if policy != .Append || eng.vm.heap.wants_gc() { eng.vm.clean() }
     put(mut ctx, move eng)
     if wrong is .Some(text) { return pulse.cmd.fail_with(mut out, text) }
     ctx.touched()
@@ -341,7 +341,7 @@ fn function_delete(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut 
     let eng = move e
     drop_library(mut ctx, mut eng, at)
     index_functions(mut ctx)
-    eng.vm.collect()
+    eng.vm.clean()
     put(mut ctx, move eng)
     ctx.touched()
     ok(mut out)

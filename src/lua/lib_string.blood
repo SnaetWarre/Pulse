@@ -130,6 +130,7 @@ fn Vm.string_find(mut vm: Vm, c: Args, s: u32, find: bool) -> Did fails { Raise 
         let steps: u64 = 0
         let r = find_text(vm.heap.bytes(s), from, vm.heap.bytes(p), mut steps)
         vm.heap.work((steps + len - from) / 16)
+        if steps > MAX_STEPS { fail vm.heap.fail("pattern too complex") }
         let .Some(at) = r else { return vm.ret(c, .Nil) }
         vm.stack[c.at] = .Num((at + 1).to_f64())
         vm.stack[c.at + 1] = .Num((at + vm.heap.bytes(p).len()).to_f64())

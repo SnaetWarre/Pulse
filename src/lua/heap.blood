@@ -21,6 +21,10 @@ pub struct Heap {
     pub used: u64
     /// Collect once `used` is above this.
     pub threshold: u64
+    /// Something did not fit since the last collection.
+    pub short: bool
+    /// What was in use after the last `Vm.clean`.
+    pub kept: u64
     /// A script that needs more gets an error.
     pub limit: u64
     /// Steps left until the VM asks the host whether to go on. Slow work takes extra steps.
@@ -53,6 +57,7 @@ pub fn Heap.new(seed: u64) -> Heap {
         seed,
         used: 0,
         threshold: MIN_THRESHOLD,
+        short: false, kept: 0,
         limit: DEFAULT_LIMIT,
         fuel: 0,
         err: .Nil,
@@ -103,7 +108,10 @@ fn Heap.message(mut h: Heap, text: str) -> Value { .Str(h.intern(text)) }
 /// Fails when `more` bytes don't fit.
 @inline(always)
 pub fn Heap.reserve(mut h: Heap, more: u64) fails { Raise } {
-    if more > h.limit || h.used > h.limit - more { fail h.fail_plain("not enough memory") }
+    if more > h.limit || h.used > h.limit - more {
+        h.short = true
+        fail h.fail_plain("not enough memory")
+    }
 }
 
 @inline(always)
@@ -385,5 +393,9 @@ fn Heap.give_back(mut h: Heap) {
 /// Sets when to collect next, after `extra` bytes that the heap doesn't count itself.
 pub fn Heap.set_threshold(mut h: Heap, extra: u64) {
     h.used += extra
-    h.threshold = std.num.max(h.used * 2, MIN_THRESHOLD)
+    h.short = false
+    // Near the limit it collects before a script fails because of garbage, but not all the time.
+    let free = if h.limit > h.used { h.limit - h.used } else { 0 }
+    let more = std.num.min(h.used, std.num.max(free / 2, h.limit / 16))
+    h.threshold = std.num.max(h.used + more, MIN_THRESHOLD)
 }

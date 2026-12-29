@@ -304,6 +304,7 @@ fn Vm.base_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             let n = e.saturating_sub(i)
             if n < 0 || n >= MAX_UNPACK { fail vm.heap.fail("too many results to unpack") }
             vm.room(c.at + n.to_u64() + 1)?
+            vm.heap.work(n.to_u64() / 4)
             for j in 0..n.to_u64() + 1 { vm.stack[c.at + j] = vm.heap.get_num(t, (i + j.to_i64()).to_f64()) }
             .Ret(n.to_u64() + 1)
         },

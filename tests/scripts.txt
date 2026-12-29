@@ -1,0 +1,743 @@
+# Requests about scripts, which tests/integration.py sends to Pulse and to Redis. Both must answer the
+# same. Words can be in quotes, as in redis-cli. `x: CMD` comes from another client than the one before,
+# `! CMD` does not wait for the answer, `?` does, `??` takes all there is after a while, and `sleep S`
+# waits S seconds. A blank line begins again without data, scripts or settings.
+
+# What a script returns, and what it gets from commands, in RESP2 and RESP3.
+EVAL "return {1,2.7,'x',true,false,nil,5}" 0
+EVAL "return {double=3.5}" 0
+EVAL "return {double='x'}" 0
+EVAL "return {big_number='123'}" 0
+EVAL "return {verbatim_string={string='abc',format='txt'}}" 0
+EVAL "return {verbatim_string={string='abc',format='t'}}" 0
+EVAL "return {map={a=1,b={1,2}}}" 0
+EVAL "return {set={a=true,b=true}}" 0
+EVAL "return {err='x',ok='y'}" 0
+EVAL "return {ok=5}" 0
+EVAL "return {err=5}" 0
+EVAL "return {ok='x',1,2}" 0
+EVAL "return {{ok='x'},{err='y'},{err='FOO y'}}" 0
+EVAL "return function() end" 0
+EVAL "return coroutine.create(print or type)" 0
+EVAL "return cjson.null" 0
+EVAL "local t={} for i=1,8 do t={t} end return t" 0
+EVAL "local t={} t[1]=t return t" 0
+HSET h f v
+SADD s a
+ZADD z 1.5 a
+SET str abc
+EVAL "return redis.call('hgetall','h')" 0
+EVAL "redis.setresp(3) return redis.call('hgetall','h')" 0
+EVAL "redis.setresp(3) return redis.call('smembers','s')" 0
+EVAL "redis.setresp(3) return redis.call('zscore','z','a')" 0
+EVAL "redis.setresp(3) return type(redis.call('zscore','z','a').double)" 0
+EVAL "redis.setresp(3) return redis.call('get','nokey')" 0
+EVAL "redis.setresp(3) return type(redis.call('get','nokey'))" 0
+EVAL "redis.setresp(2) return type(redis.call('get','nokey'))" 0
+EVAL "redis.setresp(3) return type(redis.call('blpop','nokey',1))" 0
+EVAL "redis.setresp(3) local r=redis.call('zrange','z',0,-1,'withscores') return {type(r[1][2]),r}" 0
+EVAL "redis.setresp(3) local r=redis.call('debug','protocol','double')" 0
+EVAL "redis.setresp(3) return redis.call('xautoclaim','nos','g','c',0,0)" 0
+EVAL "redis.setresp(3) return redis.call('zscore','z','a')" 0
+EVAL "return redis.call('zscore','z','a')" 0
+EVAL "return redis.call('ping')" 0
+EVAL "return redis.call('ping').ok" 0
+EVAL "redis.setresp(3) return redis.call('config','get','x')" 0
+EVAL "redis.setresp(3) return redis.call('hrandfield','h',1,'withvalues')" 0
+EVAL "redis.setresp(3) return {redis.call('exists','h'),redis.call('sismember','s','a'),redis.call('zmscore','z','a','b')}" 0
+EVAL "redis.setresp(3) return redis.call('zmscore','z','a','b')" 0
+EVAL "redis.setresp(3) return true" 0
+EVAL "redis.setresp(3) return false" 0
+EVAL "redis.setresp(3) return nil" 0
+EVAL "redis.setresp(3) return {map={a=true}}" 0
+# resp3 client
+r3: HELLO 3
+r3: EVAL "return {1,2.7,'x',true,false,nil,5}" 0
+r3: EVAL "return {double=3.5}" 0
+r3: EVAL "return {double=1/0}" 0
+r3: EVAL "return {double=-1/0}" 0
+r3: EVAL "return {double=0/0}" 0
+r3: EVAL "return {double=1e100}" 0
+r3: EVAL "return {double=0.1}" 0
+r3: EVAL "return {double=3}" 0
+r3: EVAL "return {double='x'}" 0
+r3: EVAL "return {big_number='123'}" 0
+r3: EVAL "return {big_number='1\r\n23'}" 0
+r3: EVAL "return {big_number=123}" 0
+r3: EVAL "return {verbatim_string={string='abc',format='txt'}}" 0
+r3: EVAL "return {verbatim_string={string='abc',format='t'}}" 0
+r3: EVAL "return {verbatim_string={string='abc',format='txtxx'}}" 0
+r3: EVAL "return {verbatim_string={string='abc'}}" 0
+r3: EVAL "return {verbatim_string='abc'}" 0
+r3: EVAL "return {map={a=1}}" 0
+r3: EVAL "return {map={[1]={1,2}}}" 0
+r3: EVAL "return {map={}}" 0
+r3: EVAL "return {map=1}" 0
+r3: EVAL "return {set={a=true}}" 0
+r3: EVAL "return {set={a=false}}" 0
+r3: EVAL "return {set={}}" 0
+r3: EVAL "return true" 0
+r3: EVAL "return false" 0
+r3: EVAL "return nil" 0
+r3: EVAL "return" 0
+r3: EVAL "return {false,true,nil}" 0
+r3: EVAL "redis.setresp(3) return true" 0
+r3: EVAL "redis.setresp(3) return false" 0
+r3: EVAL "redis.setresp(3) return nil" 0
+r3: EVAL "redis.setresp(3) return {true,false,nil}" 0
+r3: EVAL "redis.setresp(3) return redis.call('hgetall','h')" 0
+r3: EVAL "return redis.call('hgetall','h')" 0
+r3: EVAL "redis.setresp(3) return redis.call('smembers','s')" 0
+r3: EVAL "redis.setresp(3) return redis.call('zscore','z','a')" 0
+r3: EVAL "redis.setresp(3) return redis.call('get','nokey')" 0
+r3: EVAL "return redis.call('get','nokey')" 0
+r3: EVAL "redis.setresp(3) return redis.call('blpop','nokey',1)" 0
+r3: EVAL "return redis.call('blpop','nokey',1)" 0
+r3: EVAL "redis.setresp(3) return redis.call('zrange','z',0,-1,'withscores')" 0
+r3: EVAL "redis.setresp(3) return redis.call('memory','doctor')" 0
+r3: EVAL "redis.setresp(3) local r=redis.call('memory','doctor') local t={} for k,v in pairs(r) do t[#t+1]=k t[#t+1]=type(v) end return t" 0
+r3: EVAL "return cjson.null" 0
+r3: EVAL "redis.setresp(3) return redis.call('get','nokey')==cjson.null" 0
+r3: EVAL "return {ok='x\r\ny'}" 0
+r3: EVAL "redis.setresp(3) local t={} for i,v in pairs(redis.call('hgetall','h')) do t[#t+1]=i for a,b in pairs(v) do t[#t+1]=a t[#t+1]=tostring(b) end end return t" 0
+r3: EVAL "redis.setresp(3) local t={} for i,v in pairs(redis.call('smembers','s')) do t[#t+1]=i for a,b in pairs(v) do t[#t+1]=a t[#t+1]=tostring(b) end end return t" 0
+r3: EVAL "return {map={a=1},set={a=1},double=1,ok='o'}" 0
+r3: EVAL "return {set={a=1},double=1}" 0
+r3: EVAL "return {double=1,big_number='1'}" 0
+r3: EVAL "return {map={a=1},double=1}" 0
+r3: EVAL "return {map={a=1},set={b=1}}" 0
+r3: EVAL "return {big_number='1',verbatim_string={string='a',format='txt'}}" 0
+r3: EVAL "return {map={a=1},big_number='1'}" 0
+r3: EVAL "return {set={a=1},verbatim_string={string='a',format='txt'}}" 0
+r3: EVAL "return {double=1,verbatim_string={string='a',format='txt'}}" 0
+r3: EVAL "return {double=1,ok='a'}" 0
+r3: EVAL "return {double=1,err='a'}" 0
+
+# Errors, the cache of scripts and scripts that only read.
+EVAL "return 1" -1
+EVAL "return 1" x
+EVAL "return 1" 1
+EVAL "return 1" 9999999999999999999
+EVAL "return 1"
+EVAL "return 1" 01
+EVALSHA abc 0
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVAL "return 1" 0
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVALSHA E0E1F9FABFC9D4800C877A703B823AC0578FF8DB 0
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db -1
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db x
+EVALSHA e0e1f9fabfc9d4800c877a703b823ac0578ff8db 3
+EVALSHA_RO e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+EVAL "x x" 0
+EVAL "x x" 5
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db E0E1F9FABFC9D4800C877A703B823AC0578FF8DB abc
+SCRIPT EXISTS
+SCRIPT LOAD "return 2"
+SCRIPT LOAD "x x"
+SCRIPT LOAD "#!lua flags=bogus\nreturn 1"
+SCRIPT LOAD
+SCRIPT LOAD a b
+SCRIPT
+SCRIPT NOPE
+SCRIPT FLUSH x
+SCRIPT FLUSH ASYNC
+SCRIPT FLUSH SYNC
+SCRIPT FLUSH SYNC x
+SCRIPT FLUSH
+SCRIPT EXISTS e0e1f9fabfc9d4800c877a703b823ac0578ff8db
+SCRIPT KILL
+dbg: SCRIPT DEBUG NO
+dbg: SCRIPT DEBUG x
+SCRIPT HELP
+FUNCTION HELP
+FUNCTION
+FUNCTION NOPE
+FUNCTION KILL
+FUNCTION STATS
+FUNCTION LIST
+# readonly
+SET a 1
+EVAL_RO "return redis.call('get','a')" 0
+EVAL_RO "return redis.call('set','a',2)" 0
+EVAL_RO "return redis.pcall('set','a',2)" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('set','a',2)" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('get','a')" 0
+EVAL_RO "#!lua\nreturn redis.call('get','a')" 0
+EVAL_RO "#!lua flags=no-writes\nreturn redis.call('get','a')" 0
+EVAL_RO "return redis.call('publish','a','b')" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('publish','a','b')" 0
+EVAL_RO "return redis.call('pfcount','a')" 0
+EVAL_RO "return redis.call('expire','a',5)" 0
+EVAL_RO "return redis.call('nosuch')" 0
+EVAL_RO "return redis.call('set')" 0
+EVAL_RO "return redis.call('multi')" 0
+# script body state
+EVAL "redis.call('select',3) return redis.call('dbsize')" 0
+DBSIZE
+EVAL "redis.setresp(3) return 1" 0
+EVAL "return type(redis.call('get','nokey'))" 0
+EVAL "x=1" 0
+EVAL "local a=KEYS KEYS=nil return 1" 0
+EVAL "rawset(_G,'zz',1) return zz" 0
+EVAL "return zz" 0
+EVAL "KEYS[1]=5 KEYS.foo=1 return #KEYS" 1 a
+EVAL "return #KEYS" 0
+EVAL "return {KEYS,ARGV}" 2 a b c d e
+# errors with nested
+EVAL "local function f() return redis.call('lpush','a','x') end\n\nreturn f()" 0
+EVAL "\n\nreturn redis.call('lpush','a','x')" 0
+EVAL "return {pcall(redis.call,'lpush','a','x')}" 0
+EVAL "local ok,e=pcall(function() return redis.call('lpush','a','x') end) return {type(e),e}" 0
+EVAL "local ok,e=pcall(function() return redis.call('lpush','a','x') end) return {type(e),type(e)=='table' and {e.err,e.source,e.line,tostring(e.ignore_error_stats_update)}}" 0
+EVAL "local ok,e=pcall(function() return redis.call('nosuch') end) return {type(e),type(e)=='table' and {e.err,e.source,e.line,tostring(e.ignore_error_stats_update)}}" 0
+EVAL "local ok,e=pcall(function() local x=nil+1 end) return {type(e),e}" 0
+EVAL "local ok,e=pcall(redis.call,'nosuch') return {type(e),e}" 0
+EVAL "local ok,e=xpcall(function() return redis.call('lpush','a','x') end, function(e) return {type(e),e} end) return e" 0
+EVAL "local ok,e=pcall(redis.call,'lpush','a','x') error(e)" 0
+EVAL "local ok,e=pcall(function() return redis.call('lpush','a','x') end) error(e)" 0
+EVAL "local ok,e=pcall(function() error({err='FOO bar',x=1}) end) return {e.err,tostring(e.source),tostring(e.line),e.x}" 0
+EVAL "error({err='FOO bar',source='s',line=7})" 0
+EVAL "error({err='FOO bar',ignore_error_stats_update=true})" 0
+EVAL "error({ok='FOO bar'})" 0
+EVAL "error('FOO bar')" 0
+EVAL "error('-FOO bar',0)" 0
+EVAL "error(redis.error_reply('FOO bar'))" 0
+EVAL "error(redis.error_reply('bar'))" 0
+EVAL "return redis.call('incr','h1','2')" 0
+EVAL "local t=setmetatable({},{__index=function(t,k) return k=='err' and 'MM x' or nil end}) return t" 0
+EVAL "local t=setmetatable({},{__index=function(t,k) error('boom') end}) return t" 0
+EVAL "local t=setmetatable({},{__index={err='MM y'}}) error(t)" 0
+EVAL "local c=coroutine.wrap(function() return redis.call('get','a') end) return c()" 0
+EVAL "local c=coroutine.wrap(function() return redis.call('lpush','a','x') end) return c()" 0
+EVAL "local c=coroutine.create(function() return redis.call('lpush','a','x') end) local ok,e=coroutine.resume(c) return {type(e),e}" 0
+EVAL "return string.gsub('abc','%w',function(x) return redis.call('get','a') end)" 0
+EVAL "coroutine.yield(1) return 2" 0
+EVAL "return redis.acl_check_cmd('get','a')" 0
+EVAL "return redis.acl_check_cmd('nosuch','a')" 0
+EVAL "redis.set_repl(redis.REPL_NONE) redis.call('set','n1','x') redis.set_repl(redis.REPL_ALL) return redis.call('get','n1')" 0
+EVAL "return redis.breakpoint()" 0
+EVAL "return redis.debug('x')" 0
+EVAL "return redis.replicate_commands()" 0
+CONFIG RESETSTAT
+EVAL "return redis.call('nosuch')" 0
+EVAL "return redis.pcall('nosuch')" 0
+EVAL "return redis.call('get')" 0
+EVAL "return redis.call('lpush','a','x')" 0
+EVAL "redis.pcall('lpush','a','x') return 1" 0
+EVAL "return redis.pcall('lpush','a','x')" 0
+EVAL "error('x')" 0
+EVAL "error({err='FOO x'})" 0
+EVAL "return {err='BAR x'}" 0
+EVAL "return redis.call('get','a')" 0
+EVAL "x x" 0
+EVALSHA nope 0
+
+# Libraries of functions.
+FUNCTION LOAD "return 1"
+FUNCTION LOAD ""
+FUNCTION LOAD "#!lua\nreturn 1"
+FUNCTION LOAD "#!lua name=\nreturn 1"
+FUNCTION LOAD "#!lua name=a-b\nreturn 1"
+FUNCTION LOAD "#!lua name=a name=b\nreturn 1"
+FUNCTION LOAD "#!lua name=a foo=b\nreturn 1"
+FUNCTION LOAD "#!js name=a\nreturn 1"
+FUNCTION LOAD "#!LUA name=a\nreturn 1"
+FUNCTION LOAD "#!lua name=a"
+FUNCTION LOAD "#!lua name=a\n"
+FUNCTION LOAD "#!lua name=a\nreturn 1"
+FUNCTION LOAD "#!lua name=a\nx x"
+FUNCTION LOAD "#!lua name=a\nerror('x')"
+FUNCTION LOAD "#!lua name=a\nerror({err='FOO x'})"
+FUNCTION LOAD "#!lua name=a\nerror({1})"
+FUNCTION LOAD "#!lua name=a\nredis.call('get','a')"
+FUNCTION LOAD "#!lua name=a\nreturn nope"
+FUNCTION LOAD "#!lua name=a\nx=1"
+FUNCTION LOAD "#!lua name=a\nreturn KEYS"
+FUNCTION LOAD "#!lua name=a\nredis.setresp(3)"
+FUNCTION LOAD "#!lua name=a\nredis.pcall('get','a')"
+FUNCTION LOAD "#!lua name=a\nredis.log(redis.LOG_WARNING,'x') redis.register_function('f1',function() end)"
+FUNCTION LOAD "#!lua name=a\nredis.register_function('f1',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal t={} for k,v in pairs(redis) do t[#t+1]=k end table.sort(t) error(table.concat(t,' '))"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal t={} for k,v in pairs(_G) do t[#t+1]=k end table.sort(t) error(table.concat(t,' '))"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function()"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('x')"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('x',1)"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function(1,function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function({},function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('x',function() end,1)"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('x-y',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('x',function() end) redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x'}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{callback=function() end}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name=1,callback=function() end}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name={},callback=function() end}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=1}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=function() end,flags=1}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=function() end,flags={'x'}}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=function() end,flags={1}}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=function() end,description=1}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=function() end,description={}}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=function() end,nope=1}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=function() end,[1]=1}"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function{function_name='x',callback=redis.log}"
+FUNCTION LIST
+FUNCTION LOAD FOO "#!lua name=b\nredis.register_function('f1',function() end)"
+FUNCTION LOAD REPLACE REPLACE "#!lua name=b\nredis.register_function('f1',function() end)"
+FUNCTION LOAD "#!lua name=b\nredis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=b\nredis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE
+FUNCTION LOAD "#!lua name=c\nredis.register_function{function_name='all',callback=function(k,a) return {k,a} end,flags={'no-writes','allow-oom','allow-stale','no-cluster','allow-cross-slot-keys'},description='desc'} redis.register_function('two',function(...) return select('#',...) end)"
+FUNCTION LIST LIBRARYNAME b*
+FUNCTION LIST LIBRARYNAME b* WITHCODE
+FUNCTION LIST LIBRARYNAME
+FUNCTION LIST WITHCODE WITHCODE
+FUNCTION LIST LIBRARYNAME a LIBRARYNAME b
+FUNCTION LIST FOO
+r3: HELLO 3
+r3: FUNCTION STATS
+FUNCTION STATS
+FCALL all 1 a b
+FCALL ALL 1 a b
+FCALL two 0
+FCALL nope 0
+FCALL all -1
+FCALL all x
+FCALL all 3 a
+FCALL_RO all 0
+FCALL_RO two 0
+FUNCTION DELETE nope
+FUNCTION DELETE b
+FUNCTION DELETE C
+FUNCTION LOAD "#!lua name=d\nlocal n=0 local function g() return redis.call('incr','k') end\nredis.register_function('cnt',function() n=n+1 return n end)\nredis.register_function('g',function() return g() end)\nredis.register_function('bad',function()\n return redis.call('lpush','k','x') end)\nredis.register_function('err',function() error('boom') end)\nredis.register_function('err2',function() error({err='FOO boom'}) end)\nredis.register_function('glob',function() x=1 end)\nredis.register_function('glob2',function() return KEYS end)\nredis.register_function('reg',function() return redis.register_function end)\nredis.register_function('reg2',function() redis.register_function('q',function() end) end)\nredis.register_function{function_name='ro',callback=function() return redis.call('set','k',1) end,flags={'no-writes'}}\nredis.register_function('mod',function(k) k[1]=5 k.x=1 return k end)\nredis.register_function('tab',function() local t={} for k,v in pairs(redis) do t[#t+1]=k end table.sort(t) return t end)\nredis.register_function('r3',function() redis.setresp(3) return true end)"
+FCALL cnt 0
+FCALL cnt 0
+FCALL g 0
+FCALL bad 0
+FCALL err 0
+FCALL err2 0
+FCALL glob 0
+FCALL glob2 0
+FCALL reg 0
+FCALL reg2 0
+FCALL ro 0
+FCALL mod 0
+FCALL tab 0
+FCALL r3 0
+FCALL_RO g 0
+FCALL_RO ro 0
+EVAL "return redis.call('fcall','g',0)" 0
+FUNCTION RESTORE x
+FUNCTION RESTORE x FOO
+FUNCTION RESTORE x APPEND y
+FUNCTION FLUSH x
+FUNCTION FLUSH SYNC x
+SCRIPT FLUSH
+FCALL cnt 0
+FUNCTION FLUSH ASYNC
+FUNCTION LIST
+FUNCTION DUMP
+
+# What a library sees while it loads, and first lines.
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=_G redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=_VERSION redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=assert redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=bit redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=cjson redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=cmsgpack redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=collectgarbage redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=coroutine redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=error redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=gcinfo redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=getmetatable redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=ipairs redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=load redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=loadstring redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=math redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=next redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=os redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=pairs redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=pcall redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=rawequal redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=rawget redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=rawset redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=select redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=setmetatable redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=string redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=struct redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=table redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=tonumber redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=tostring redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=type redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=unpack redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=xpcall redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=KEYS redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=ARGV redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=__redis__err__handler redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.LOG_DEBUG redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.LOG_WARNING redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.REDIS_VERSION redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.REDIS_VERSION_NUM redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.REPL_ALL redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.acl_check_cmd redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.breakpoint redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.call redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.debug redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.error_reply redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.log redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.pcall redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.set_repl redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.setresp redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.sha1hex redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.status_reply redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.register_function redis.register_function('x',function() end)"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal x=redis.replicate_commands redis.register_function('x',function() end)"
+EVAL "local ok,v=pcall(function() return _G end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return _VERSION end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return assert end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return bit end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return cjson end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return cmsgpack end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return collectgarbage end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return coroutine end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return error end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return gcinfo end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return getmetatable end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return ipairs end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return load end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return loadstring end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return math end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return next end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return os end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return pairs end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return pcall end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return rawequal end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return rawget end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return rawset end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return redis end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return select end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return setmetatable end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return string end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return struct end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return table end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return tonumber end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return tostring end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return type end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return unpack end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return xpcall end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return KEYS end) return {tostring(ok),type(v)}" 0
+EVAL "local ok,v=pcall(function() return ARGV end) return {tostring(ok),type(v)}" 0
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('gl',function() local r={} for k,v in pairs(_G) do r[#r+1]=k end table.sort(r) return table.concat(r,' ') end)"
+FCALL gl 0
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal v=redis.REDIS_VERSION_NUM redis.x=1"
+FUNCTION LOAD REPLACE "#!lua name=a\nlocal function f() end\n\nf.x=1"
+FUNCTION LOAD REPLACE "#!lua name=a\nwhile true do end"
+FUNCTION LOAD REPLACE "#!lua name=a\nredis.register_function('x',function() end)\nlocal x=nil+1"
+FUNCTION LIST
+FUNCTION LOAD "#!lua name=a\nredis.register_function('x',function() end)\nredis.register_function('X',function() end)"
+FUNCTION LOAD "  #!lua name=a\nredis.register_function('x',function() end)"
+FUNCTION LOAD "#!lua   name=a2  \nredis.register_function('x2',function() end)"
+FUNCTION LOAD "#! lua name=a3\nredis.register_function('x3',function() end)"
+FUNCTION LOAD "#!lua name='a4'\nredis.register_function('x4',function() end)"
+FUNCTION LOAD "#!lua name=\"a5\"\nredis.register_function('x5',function() end)"
+FUNCTION LOAD "#!lua name=a6\r\nredis.register_function('x6',function() end)"
+FUNCTION LOAD "#!lua NAME=a7\nredis.register_function('x7',function() end)"
+FUNCTION LOAD "#!lua\tname=a8\nredis.register_function('x8',function() end)"
+FUNCTION LOAD "#!\nredis.register_function('x8',function() end)"
+FUNCTION LOAD "#!lua name=\"a9\nredis.register_function('x9',function() end)"
+FUNCTION LOAD "#!lua name\nredis.register_function('x9',function() end)"
+EVAL "#!lua   flags=no-writes  \nreturn 1" 0
+EVAL "#!lua flags=no-writes, allow-oom\nreturn 1" 0
+EVAL "#!lua flags=no-writes,\nreturn 1" 0
+EVAL "#!lua flags=,no-writes\nreturn 1" 0
+EVAL "#!lua FLAGS=no-writes\nreturn 1" 0
+EVAL "#!lua flags=NO-WRITES\nreturn 1" 0
+EVAL "#!LUA\nreturn 1" 0
+EVAL "#! lua\nreturn 1" 0
+EVAL "#!lua\r\nreturn 1" 0
+EVAL "#!lua \"flags=no-writes\"\nreturn 1" 0
+EVAL "#!lua \"flags=no-writes\nreturn 1" 0
+EVAL "#!lua a\nreturn 1" 0
+EVAL "#!luaa\nreturn 1" 0
+EVAL "#!lua flags=no-writes" 0
+
+# Numbers as arguments, subcommands, where errors come up, names of functions.
+EVAL "local r={} for i,v in ipairs{1e15,1e16,1e17,1e18,9e18,9.3e18,1e19,-1e18,-1e19,123456789.125,0.1,1/3,1e-7,2^63,-2^63,2^62,1e300,0/0,-1/0,3.0,1e21} do redis.call('set','a',v) r[#r+1]=redis.call('get','a') end return r" 0
+EVAL "return redis.call('config')" 0
+EVAL "return redis.call('object')" 0
+EVAL "return redis.call('object','nope','a')" 0
+EVAL "return redis.call('object','help')" 0
+EVAL "return redis.call('config','nope')" 0
+EVAL "return redis.call('config','get')" 0
+EVAL "return redis.call('')" 0
+EVAL "return redis.call('GET\r\nX','a')" 0
+EVAL "return redis.call(1)" 0
+CONFIG RESETSTAT
+EVAL "return redis.call()" 0
+EVAL "return redis.pcall()" 0
+EVAL "redis.pcall() redis.pcall({}) redis.pcall('nosuch') return 1" 0
+EVAL "return redis.call({})" 0
+EVAL "return redis.call('multi')" 0
+EVAL "redis.pcall('multi') return 1" 0
+EVAL "return redis.sha1hex()" 0
+EVAL "return redis.error_reply('Q x')" 0
+EVAL_RO "return redis.call('set','a',1)" 0
+EVAL "return {1,{err='W x'}}" 0
+t: HELLO 3
+t: CLIENT TRACKING ON
+t: EVAL "return redis.call('get','k1')" 0
+SET k1 1
+t: ??
+t: EVAL "return redis.call('mget','k2','k3')" 1 k4
+SET k4 1
+SET k3 1
+t: ??
+t: EVAL "redis.call('get','k5') return redis.call('set','k5',1)" 1 k5
+t: PING
+t: ??
+SET k5 1
+t: ??
+t: EVAL_RO "return 1" 1 k6
+SET k6 1
+t: ??
+t: MULTI
+t: EVAL "return redis.call('get','k7')" 1 k7
+t: EXEC
+SET k7 1
+t: ??
+EVALSHA abc x
+EVALSHA abc -1
+EVALSHA abc 5
+EVALSHA_RO abc 5
+EVAL "return loadstring('error(\"x\")')()" 0
+EVAL "\nlocal f=loadstring('\\n\\nerror(\"x\")')\n\nreturn f()" 0
+EVAL "\nlocal f=loadstring('\\n\\nerror(\"x\")','@foo')\n\nreturn f()" 0
+EVAL "\nlocal f=loadstring('\\n\\nerror({err=[[A b]]})','=foo')\n\nreturn f()" 0
+EVAL "\nlocal function f()\n error('x')\nend\n\nlocal x=f()\nreturn x" 0
+EVAL "\nlocal function f()\n error('x',2)\nend\n\nlocal x=f()\nreturn x" 0
+EVAL "\nlocal function f()\n return string.rep()\nend\n\nlocal x=f()\nreturn x" 0
+EVAL "\nlocal t=setmetatable({},{__index=function(t,k)\n error('x') end})\n\nlocal x=t.y\nreturn x" 0
+EVAL "\ntable.sort({3,2,1},function(a,b)\n error('x') end)\n\nreturn x" 0
+EVAL "\nlocal c=coroutine.wrap(function()\n error('x') end)\n\nc()\nreturn x" 0
+EVAL "\nlocal c=coroutine.wrap(function()\n redis.call('nosuch') end)\n\nc()\nreturn x" 0
+EVAL "\nlocal c=coroutine.create(function()\n redis.call('nosuch') end)\n\nlocal ok,e=coroutine.resume(c)\nerror(e)" 0
+EVAL "\nlocal ok,e=pcall(function()\n error('x') end)\n\n\nerror(e,0)" 0
+EVAL "return error" 0
+EVAL "error(error)" 0
+EVAL "error(1.5)" 0
+EVAL "error(false)" 0
+EVAL "error({err={}})" 0
+EVAL "error({err=12})" 0
+EVAL "error('a\nb\rc')" 0
+EVAL "return {err='a\nb\rc'}" 0
+EVAL "return {ok='a\nb\rc'}" 0
+EVAL "error('')" 0
+EVAL "error({err=''})" 0
+EVAL "return {err=''}" 0
+EVAL "return redis.status_reply('a\nb')" 0
+EVAL "return redis.error_reply('a\nb')" 0
+EVAL "return redis.error_reply('-a')" 0
+EVAL "return redis.error_reply('- a b')" 0
+EVAL "return redis.error_reply(' a b')" 0
+EVAL "return redis.error_reply('a b')" 0
+EVAL "return redis.error_reply('Ab cd')" 0
+EVAL "return redis.error_reply('AB')" 0
+EVAL "return redis.error_reply('A1 b')" 0
+EVAL "return redis.error_reply('A_B c')" 0
+EVAL "return redis.error_reply('ab CD')" 0
+FUNCTION LOAD "#!lua name=a\nredis.register_function('x',function() return 1 end)\nredis.register_function('x',function() return 2 end)"
+FUNCTION LIST
+FCALL x 0
+FUNCTION STATS
+FUNCTION LOAD "#!lua name=b\nredis.register_function('y',function() return 1 end)\nredis.register_function('Y',function() return 2 end)"
+FCALL y 0
+FCALL Y 0
+FUNCTION LOAD "#!lua name=c\nredis.register_function('X',function() return 1 end)"
+FUNCTION LOAD "#!lua name=B\nredis.register_function('zz',function() return 1 end)"
+FUNCTION LIST LIBRARYNAME a
+EVAL "return redis.log(redis.LOG_WARNING,'hello','x',1,nil,true)" 0
+EVAL "local t={1} for i=1,12 do t={t,t} end return #cjson.encode(t)" 0
+EVAL "return redis.call('hello','3')" 0
+EVAL "return redis.call('debug','sleep','0')" 0
+EVAL "return redis.call('latency','reset')" 0
+EVAL "return redis.call('flushall')" 0
+EVAL "return redis.call('memory','usage','a')" 0
+EVAL "return redis.call('role')" 0
+EVAL "return redis.call('acl','cat')" 0
+EVAL "return redis.call('keys','*')" 0
+EVAL "return redis.call('subscribe','a')" 0
+EVAL "return redis.call('swapdb',0,1)" 0
+EVAL "return redis.call('move','a',1)" 0
+EVAL "redis.call('select',1) redis.call('set','inone','1') return redis.call('dbsize')" 0
+EVAL "return redis.call('dbsize')" 0
+EVAL "return redis.call('select','99')" 0
+EVAL "return redis.call('bgsave')" 0
+
+# CLIENT TRACKING and what scripts read.
+t0: HELLO 3
+t1: HELLO 3
+t2: HELLO 3
+t3: HELLO 3
+t8: HELLO 3
+t9: HELLO 3
+
+# Errors as tables, FUNCTION RESTORE, scripts that take long, commands in scripts.
+FUNCTION LOAD "#!js name=a-b\nreturn 1"
+FUNCTION LOAD "#!js\nreturn 1"
+EVAL "local ok,e=pcall(function() error({err=12}) end) return {type(e),tostring(e)}" 0
+EVAL "local ok,e=pcall(function() error({err={}}) end) return {type(e)}" 0
+EVAL "local ok,e=pcall(function() error(setmetatable({},{__index={err='x'}})) end) return {type(e)}" 0
+EVAL "error(setmetatable({},{__index={err='FOO x'}}))" 0
+EVAL "local ok,e=xpcall(function() error({err='E x'}) end,function(e) return e end) return {type(e)}" 0
+EVAL "local ok,e=xpcall(function() return redis.call('nosuch') end,function(e) return e.err end) return {type(e),e}" 0
+EVAL "local c=coroutine.create(function() return redis.call('nosuch') end) local ok,e=coroutine.resume(c) return {type(e)}" 0
+EVAL "local c=coroutine.wrap(function() return redis.call('nosuch') end) local ok,e=pcall(c) return {type(e),e}" 0
+EVAL_RO "x x" 5
+EVAL_RO "#!lua\nreturn 1" 5
+EVAL_RO "#!lua\nreturn 1" 0
+EVALSHA_RO e0e1f9fabfc9d4800c877a703b823ac0578ff8db 0
+FUNCTION LOAD "#!lua name=a\nredis.register_function('f',function() return 1 end)"
+FCALL_RO f 5
+FCALL_RO f x
+SET s 1
+SET str 1
+DUMP str
+FUNCTION RESTORE "\x00\x01\x31\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+FUNCTION RESTORE "\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+FUNCTION RESTORE "\xf6\x01\x31\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+FUNCTION RESTORE "\xf5\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+FUNCTION RESTORE "\xf5\x01\x31\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+FUNCTION LIST
+FUNCTION RESTORE "\xf5\x3d#!lua name=a\nredis.register_function('f',function() return 2 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+FUNCTION RESTORE "\xf5\x40\x3e#!lua name=a\nredis.register_function('f',function() return 22 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+FUNCTION RESTORE "\xf5\x40\x3e#!lua name=a\nredis.register_function('f',function() return 22 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x3e#!lua name=b\nredis.register_function('f',function() return 22 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
+FUNCTION RESTORE "\xf5\x40\x3e#!lua name=b\nredis.register_function('f',function() return 33 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FCALL f 0
+FUNCTION LIST
+FUNCTION RESTORE "\xf5\x40\x3e#!lua name=b\nredis.register_function('f',function() return 33 end)\xf5\x40\x3e#!lua name=b\nredis.register_function('f',function() return 33 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FUNCTION RESTORE "\xf5\x40\x3e#!lua name=b\nredis.register_function('f',function() return 33 end)\xf5\x40\x3e#!lua name=c\nredis.register_function('f',function() return 33 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FUNCTION RESTORE "\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FUNCTION LIST
+ACL SETUSER low on >p ~* -@all +ping
+low: AUTH low p
+low: FUNCTION LIST
+CONFIG SET busy-reply-threshold 50
+low: PING
+CONFIG SET requirepass secret
+! EVAL "while true do end" 0
+sleep 0.2
+low: GET a
+low: PING
+b: PING
+b: HELLO 3 SETNAME x
+b: MULTI
+b: AUTH secret
+b: MULTI
+b: PING
+b: MULTI
+b: SCRIPT KILL
+b: PING
+b: EXEC
+?
+CONFIG SET requirepass ""
+SET a 5
+WATCH a
+MULTI
+! EVAL "while true do end" 0
+sleep 0.2
+?
+! EXEC
+sleep 0.2
+b: AUTH secret
+b: MULTI
+b: PING
+b: FUNCTION KILL
+b: SCRIPT KILL
+b: EXEC
+b: SCRIPT KILL
+?
+CLIENT REPLY OFF
+! EVAL "local x=0 for i=1,30000000 do x=x+i end return 'late'" 0
+! CLIENT REPLY ON
+?
+CLIENT REPLY SKIP
+! EVAL "local x=0 for i=1,30000000 do x=x+i end return 'late2'" 0
+! PING
+?
+! EVAL "redis.call('lpush','L','v') local x=0 for i=1,30000000 do x=x+i end return 'late3'" 0
+w: BLPOP L 5
+?
+LLEN L
+EVAL "return redis.call('client','no-touch','on')" 0
+EVAL "return redis.call('client','getname')" 0
+EVAL "return redis.call('object','freq','a')" 0
+EVAL "return redis.call('wait',0,0)" 0
+EVAL "return redis.call('waitaof',0,0,0)" 0
+EVAL "return redis.call('publish','a','b')" 0
+EVAL "return redis.call('pubsub','channels')" 0
+EVAL "return redis.call('ping')" 0
+EVAL "return redis.call('echo','a')" 0
+EVAL "return redis.call('reset')" 0
+EVAL "return redis.call('quit')" 0
+EVAL "return redis.call('auth','a')" 0
+EVAL "return redis.call('config','get','port')" 0
+EVAL "return redis.call('dump','a')" 0
+EVAL "return redis.call('restore','a2',0,redis.call('dump','a'))" 0
+EVAL "return redis.call('copy','a','a3')" 0
+EVAL "return redis.call('sort','L')" 0
+EVAL "return redis.call('scan',0)" 0
+EVAL "return redis.call('xadd','st','1-1','a','b')" 0
+EVAL "return redis.call('xread','block',0,'streams','st','$')" 0
+EVAL "return redis.call('xread','block',0,'streams','st','0')" 0
+EVAL "return redis.call('unwatch')" 0
+EVAL "return redis.call('readonly')" 0
+EVAL "return redis.call('asking')" 0
+EVAL "return redis.call('slowlog','len')" 0
+EVAL "return redis.call('latency','doctor')" 0
+EVAL "return redis.call('memory','doctor')" 0
+EVAL "return redis.call('failover')" 0
+EVAL "return redis.call('module','list')" 0
+EVAL "return redis.call('monitor')" 0
+EVAL "return redis.call('pfadd','hll','a')" 0
+EVAL_RO "return redis.call('pfcount','hll')" 0
+EVAL_RO "return redis.call('publish','a','b')" 0
+EVAL_RO "return redis.call('get','a')" 0
+EVAL_RO "return redis.pcall('set','a','1')" 0
+EVAL "return redis.call('pfdebug','encoding','hll')" 0
+
+# FUNCTION RESTORE with more than one library.
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('f',function() return 22 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FUNCTION LIST
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('f',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('g',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
+FUNCTION LIST
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=b\nredis.register_function('g',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=b\nredis.register_function('g',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
+FUNCTION LIST
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 2 end)\xf5\x40\x41#!lua name=b\nredis.register_function('g',function() return 2 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FUNCTION LIST
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 2 end)\xf5\x40\x41#!lua name=c\nredis.register_function('f',function() return 2 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FUNCTION LIST
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 2 end)\xf5\x40\x41#!lua name=c\nredis.register_function('g',function() return 2 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x41#!lua name=d\nredis.register_function('h',function() return 2 end)\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 9 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x41#!lua name=d\nredis.register_function('h',function() return 2 end)\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 9 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
+FCALL f 0
+FUNCTION RESTORE "\xf5\x40\x41#!lua name=b\nredis.register_function('g',function() return 2 end)\xf5\x40\x41#!lua name=c\nredis.register_function('f',function() return 9 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
+FUNCTION LIST
+FCALL f 0
+FUNCTION RESTORE "\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
+FUNCTION LIST
+FCALL f 0
+EVAL "return redis.call('function','list')" 0

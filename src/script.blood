@@ -409,7 +409,8 @@ fn end(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
     }
     eng.vm.stop()
     // Don't keep much garbage until the next script.
-    if eng.vm.heap.used > KEEP && eng.vm.heap.wants_gc() { eng.vm.collect() }
+    let much = std.num.max(eng.vm.heap.kept * 2, 16 * KEEP)
+    if eng.vm.heap.short || eng.vm.heap.used > much { eng.vm.clean() }
     if eng.args.cap() > KEEP { eng.args = std.bytes.Bytes.new() }
     if eng.reply.cap() > KEEP { eng.reply = std.bytes.Bytes.new() }
     ctx.scripts.kill = false

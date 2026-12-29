@@ -6,8 +6,9 @@ const POSITION: u64 = 0xffff_ffff_ffff_fffe
 const FAILED: u64 = 0xffff_ffff_ffff_ffff
 const MAX_CAPTURES: u64 = 32
 const MAX_LEVELS: u32 = 220
-/// Some patterns take forever on some strings. This many steps are about a second.
-const MAX_STEPS: u64 = 300_000_000
+/// Some patterns take forever on some strings, and nothing else runs meanwhile. This many steps are
+/// less than a second.
+const MAX_STEPS: u64 = 60_000_000
 
 @derive(Copy)
 struct Capture { from: u64 = 0, len: u64 = 0 }
@@ -248,7 +249,7 @@ fn Match.search(mut m: Match, s: [u8], from: u64, p: [u8]) -> Option<(u64, u64)>
     }
 }
 
-/// Finds plain text at or after `from`.
+/// Finds plain text at or after `from`. It gives up after more than `MAX_STEPS` steps.
 fn find_text(s: [u8], from: u64, what: [u8], mut steps: u64) -> Option<u64> {
     let n = what.len()
     if n == 0 { return .Some(from) }

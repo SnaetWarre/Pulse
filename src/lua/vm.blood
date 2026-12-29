@@ -780,6 +780,7 @@ fn Vm.enter(mut vm: Vm, id: u32, args: Args, tail: bool) fails { Raise } {
     let vararg = vm.protos.at[proto.to_u64()].vararg
     if tail {
         // The caller is done, so its slots are free.
+        vm.heap.work(c.n / 8)
         let fr = vm.frames[vm.frames.len() - 1]
         let to = fr.at.to_u64()
         let j: u64 = 0
@@ -1515,6 +1516,7 @@ fn Vm.slow(mut vm: Vm, i: Instr, base: u64) -> Option<Exit> fails { Raise } {
             let have = fr.extra.to_u64()
             let n = if i.b == 0 { have } else { i.b.to_u64() - 1 }
             vm.room(a + n)?
+            vm.heap.work(n / 8)
             for j in 0..n { vm.stack[a + j] = if j < have { vm.stack[base - have + j] } else { .Nil } }
             if i.b == 0 { vm.top = a + n }
         },
@@ -1545,6 +1547,13 @@ pub fn Vm.start(mut vm: Vm, func: Value, args: [Value]) fails { Raise } {
     let .Func(id) = func else { return }
     if vm.heap.wants_gc() { vm.collect() }
     vm.enter(id, Args { at: 0, n: args.len(), want: 0 }, false)?
+}
+
+/// Collects after a script, when nothing that it left on the stack is in use.
+pub fn Vm.clean(mut vm: Vm) {
+    for i in 0..vm.stack.len() { vm.stack[i] = .Nil }
+    vm.collect()
+    vm.heap.kept = vm.heap.used
 }
 
 /// Drops whatever is running, for the end of a script or a kill.
