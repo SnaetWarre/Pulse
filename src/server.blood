@@ -1048,7 +1048,7 @@ priv fn leave(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
 }
 
 /// Lets the script that keeps everyone waiting go on for a moment.
-priv fn keep_on(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn keep_on(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if !ctx.scripts.busy { return }
     ctx.actor = ctx.scripts.owner
     if std.mem.replace(mut ctx.scripts.orphan, .None) is .Some(s) {
