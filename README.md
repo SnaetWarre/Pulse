@@ -171,7 +171,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - The append-only file is never rewritten, so it only grows.
 - The key table shrinks only when three quarters of it are empty, or a quarter when memory is short under `maxmemory`.
 - Without `maxmemory` Pulse keeps accepting keys until the machine runs out of memory. With it, Pulse evicts keys or refuses writes, as `maxmemory-policy` says. It goes by its own total of what keys and client buffers take, which was 1% to 33% below what the system counted in our tests.
-- Collections take more memory than in Redis. 200,000 fields in one hash took 46 MB instead of 16 MB, and 50,000 hashes of three short fields 36 MB instead of 5 MB. Strings of 100 bytes took 48 MB instead of 34 MB.
+- Collections take more memory than in Redis. Measured by `used_memory` after loading 50,000 collections of three short elements each, small lists took 13 MB instead of 4 MB, hashes 8 MB instead of 5 MB, sets 7 MB instead of 4 MB and sorted sets 7 MB instead of 4 MB. Strings of 100 bytes took 12 MB instead of 8 MB, and 200,000 fields in one hash took 20 MB instead of 9 MB.
 - If writing the append-only file fails, for example because the disk is full, Pulse stops.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
