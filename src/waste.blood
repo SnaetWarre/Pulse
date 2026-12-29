@@ -19,7 +19,6 @@ struct Waste {
     hashes: Vec<Hash> = []
     zsets: Vec<ZSet> = []
     streams: Vec<pulse.stream.Stream> = []
-    arrays: Vec<pulse.array.Array> = []
     /// About how many elements all of them hold.
     waiting: u64 = 0
 }
@@ -32,7 +31,7 @@ fn Waste.takes(mut w: Waste, n: u64) -> bool {
 }
 
 fn Waste.empty(w: Waste) -> bool {
-    w.entries.len() == 0 && w.lists.len() == 0 && w.hashes.len() == 0 && w.zsets.len() == 0 && w.streams.len() == 0 && w.arrays.len() == 0
+    w.entries.len() == 0 && w.lists.len() == 0 && w.hashes.len() == 0 && w.zsets.len() == 0 && w.streams.len() == 0
 }
 
 /// Adds `more` to what waits in `held`.
@@ -48,7 +47,7 @@ fn waste_pools(mut db: Db) {
     pile(mut db.waste.hashes, std.mem.take(mut db.hashes.at))
     pile(mut db.waste.zsets, std.mem.take(mut db.zsets.at))
     pile(mut db.waste.streams, std.mem.take(mut db.streams.at))
-    pile(mut db.waste.arrays, std.mem.take(mut db.arrays.at))
+    pile(mut db.waste_arrays, std.mem.take(mut db.arrays.at))
     db.lists.free = []
     db.hashes.free = []
     db.zsets.free = []
@@ -66,8 +65,10 @@ pub fn Db.free_some(mut db: Db) {
     let share = db.waste.waiting / STEP_SHARE
     let budget = if share > FREE_STEP { share } else { FREE_STEP }
     let left = budget
-    while left > 0 && !db.waste.empty() { left -= free_one(mut db.waste, left) }
-    if db.waste.empty() { db.waste = Waste {}; return }
+    while left > 0 && (!db.waste.empty() || db.waste_arrays.len() > 0) {
+        if !db.waste.empty() { left -= free_one(mut db.waste, left) } else { left -= free_array(mut db.waste_arrays, left) }
+    }
+    if db.waste.empty() && db.waste_arrays.len() == 0 { db.waste = Waste {}; return }
     let done = budget - left
     // Never zero while something is left, since `wasting` looks only at this.
     db.waste.waiting = if db.waste.waiting > done { db.waste.waiting - done } else { 1 }
@@ -95,14 +96,16 @@ priv fn free_one(mut w: Waste, most: u64) -> u64 {
         return m + 1
     }
     if w.lists.len() > 0 { return shorten(mut w.lists, most) }
-    if w.arrays.len() > 0 {
-        let i = w.arrays.len() - 1
-        if w.arrays[i].count() >= most { return pulse.cmd.least(w.arrays[i].free_some(most), most) }
-        let n = w.arrays[i].count()
-        w.arrays.truncate(i)
-        return n + 1
-    }
     shorten(mut w.streams, 1)
+}
+
+/// Frees one array, or as much of it as `most` elements, and returns how much work that was.
+priv fn free_array(mut arrays: Vec<pulse.array.Array>, most: u64) -> u64 {
+    let i = arrays.len() - 1
+    if arrays[i].count() >= most { return pulse.cmd.least(arrays[i].free_some(most), most) }
+    let n = arrays[i].count()
+    arrays.truncate(i)
+    n + 1
 }
 
 /// Drops the last `n` items of `v`, and its memory with the last one.

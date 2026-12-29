@@ -173,6 +173,18 @@ test "a short decimal is the number that the long way finds" {
     assert(Decimal.read(b"-12.75") is .Some(d) && d.double() == -12.75)
 }
 
+test "a copy or a resize keeps what was counted for the array" {
+    let shape = Shape {}
+    let a = Array.new(shape)
+    for i in 0..6u64 { let _ = a.set(i, b"x", shape) }
+    a.counted = 12345
+    let b = a.duplicate()
+    assert b.counted == 12345
+    let old = a.resize(3, shape)
+    assert a.counted == 12345 && old.counted == 12345
+    assert a.count() == 3 && b.count() == 6
+}
+
 test "integers are found in short texts as well" {
     let shape = Shape {}
     let a = Array.new(shape)

@@ -61,6 +61,23 @@ fn Decimal.double(d: Decimal) -> f64 {
     if d.neg { -x } else { x }
 }
 
+/// Whether `v` is a decimal text with a point and only digits around it, of any length.
+priv fn point_decimal(v: [u8]) -> bool {
+    let n = v.len()
+    let i: u64 = if n > 0 && v[0] == '-' { 1 } else { 0 }
+    if i >= n || v[i] == '.' { return false }
+    let dot = false
+    while i < n {
+        let c = v[i]
+        if c == '.' {
+            if dot { return false }
+            dot = true
+        } else if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    dot
+}
+
 /// The number that Redis takes `v` for in a sum. It keeps some as doubles, which are a little off, and
 /// reads the others with more digits.
 pub fn number(v: [u8], mut scratch: Vec<u8>) -> Option<pulse.num.Ext> {
@@ -71,7 +88,9 @@ pub fn number(v: [u8], mut scratch: Vec<u8>) -> Option<pulse.num.Ext> {
         if exact.sig & 2047 == 0 { return .Some(exact) }
         return .Some(if as_double(v, mut scratch) is .Some(x) { pulse.num.Ext.from_double(x) } else { exact })
     }
-    if as_double(v, mut scratch) is .Some(x) { return .Some(pulse.num.Ext.from_double(x)) }
+    if point_decimal(v) {
+        if as_double(v, mut scratch) is .Some(x) { return .Some(pulse.num.Ext.from_double(x)) }
+    }
     pulse.num.parse_ext(v)
 }
 

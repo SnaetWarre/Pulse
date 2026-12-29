@@ -314,13 +314,15 @@ pub struct Db {
     pub hashes: Pool<Hash> = Pool { at: [] }
     pub zsets: Pool<ZSet> = Pool { at: [] }
     pub streams: Pool<pulse.stream.Stream> = Pool { at: [] }
-    pub arrays: Pool<pulse.array.Array> = Pool { at: [] }
     /// Min-heap of hash field expiries for the active database: earliest expiry first.
     hash_heap: HashHeap = HashHeap {}
     /// Fresh sequence for heap entries so stale ones are skipped.
     hash_seq: u64 = 0
     /// What expired since `take_pending_expired`, kept only while `hooked`.
     pending_expired: Vec<PendingExpire> = []
+    pub arrays: Pool<pulse.array.Array> = Pool { at: [] }
+    /// Arrays waiting to be freed in steps, after `waste` itself.
+    waste_arrays: Vec<pulse.array.Array> = []
 }
 
 /// The key holds another kind of value.
@@ -377,7 +379,7 @@ priv fn release(mut db: Db, kind: Kind, id: u32) {
 
 /// Frees an array that no key holds any more. A large one goes in steps.
 pub fn Db.discard_array(mut db: Db, move a: pulse.array.Array) {
-    if db.waste.takes(a.count()) { db.waste.arrays.push(move a) }
+    if db.waste.takes(a.count()) { db.waste_arrays.push(move a) }
 }
 
 fn empty_zset(key: std.crypto.SipKey) -> ZSet {
