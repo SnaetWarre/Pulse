@@ -1,10 +1,10 @@
 /// The TCP server: one thread that uses io_uring (uring.blood), or epoll and kqueue without it.
 namespace pulse.server
 
-/// Sentinel token for the listening socket (raw descriptors stay below 2^31).
+/// What the tokens of listening sockets begin with, before their `id` (raw descriptors stay below 2^31).
 priv const LISTENER: u64 = 9223372036854775808
 /// Sentinel token for the signal watcher's descriptor.
-priv const SIGNALS: u64 = 9223372036854775809
+priv const SIGNALS: u64 = 4611686018427387904
 
 /// Bounds on one client's buffers, in bytes. The model checker runs the same code with tiny ones.
 @derive(Copy)
@@ -17,8 +17,6 @@ priv struct Limits {
     run: u64 = 262_144
     /// Input a paused client may still buffer. A blocked one that sends more is cut off.
     input: u64 = pulse.resp.MAX_REQUEST
-    /// Messages a subscriber may fall behind before it is cut off.
-    behind: u64 = 33_554_432
 }
 priv const SWEEP_NS: u64 = 100_000_000
 /// How soon the next sweep comes when the last one could not finish, and how many keys one removes.
@@ -109,12 +107,12 @@ priv enum SendStep {
 }
 
 /// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
-pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.config.Fault } {
+pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.config.Fault } {
     serve(cfg)?
     std.sys.Stdio.eprintln("pulse: stopped")
 }
 
-priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.config.Fault } {
+priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.config.Fault } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
 
@@ -146,20 +144,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
 
     let loading = std.perf.heap_bytes() - unloaded
 
-    let listener = try {
-        std.sys.Net.listen(std.sys.SocketAddr.v4(cfg.host, cfg.port), std.sys.ListenOptions {})?
-    } catch {
-        err => fail std.sys.IoError { kind: err.kind, path: "can't listen on ${cfg.host.text()}:${cfg.port}" }
-    }
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
-    let port = std.sys.Net.local_port(listener)?
-
     let start_ms = std.sys.Clock.wall().ns / 1_000_000
     let ctx = pulse.ctx.Ctx.new(move db, start_ms)
     if ctx.db.loaded.try_pop() is .Some(s) { ctx.scripts = move s }
-    ctx.port = port
-    ctx.host = cfg.host.text()
     ctx.aof_on = cfg.aof is .Some(_)
     if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
     ctx.process = pulse.process.Facts.read()
@@ -170,14 +157,14 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     ctx.replid = ctx.new_run_id()
     let random = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
     for i in 0..pulse.cmd.least(random.len(), 32) { ctx.secret[i] = random[i] }
-    let laddr = make_laddr(ctx.host, port)
     ctx.config_file = if cfg.file.len == 0 || cfg.file.starts_with("/") { cfg.file.clone() } else { "${ctx.process.dir}/${cfg.file}" }
     let _ = ctx.config_set(b"dir", ctx.process.dir.clone())
     for (name, value) in cfg.values {
         let _ = ctx.config_set(std.bytes.of_str(name), if name == "dir" { pulse.config.absolute(value, ctx.process.dir) } else { value.clone() })
     }
-    let _ = ctx.config_set(b"bind", ctx.host.clone())
-    let _ = ctx.config_set(b"port", "$port")
+    let hosts = std.bytes.Bytes.new()
+    for h in cfg.hosts { if hosts.len() > 0 { hosts.push_byte(32) }; hosts.push_str(h) }
+    let _ = ctx.config_set(b"bind", hosts.to_str() ?? "")
     let _ = ctx.config_set(b"databases", "${cfg.databases}")
     if (ctx.config_get(b"aclfile") ?? "").len > 0 {
         if cfg.users.len() > 0 { fail pulse.config.Fault { text: "Configuring Redis with users defined in redis.conf and at the same setting an ACL file path is invalid. This setup is very likely to lead to configuration errors and security holes, please define either an ACL file or declare users directly in your redis.conf, but not both." } }
@@ -187,10 +174,20 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         }
     }
     pulse.cmd_acl.add_declared(mut ctx, cfg.users)
+    // Last, because it takes the place of the Unix socket of a server that still runs.
+    open_ears(mut ctx, cfg)?
+    defer close_ears(mut ctx)
+    let _ = ctx.config_set(b"port", "${ctx.port}")
+    let pid_file = ctx.config_get(b"pidfile") ?? ""
+    if pid_file.len > 0 {
+        pid_file = pulse.config.absolute(pid_file, ctx.process.dir)
+        if !pulse.files.note_id(pid_file, ctx.process.id) { std.sys.Stdio.eprintln("pulse: can't write $pid_file") }
+    }
+    defer drop_file(pid_file)
     let idle = pulse.config.idle(cfg)
     if idle.len > 0 { std.sys.Stdio.eprintln("pulse: these settings have no effect yet: $idle") }
 
-    if !cfg.epoll && serve_uring(cfg, listener, sig, mut ctx, mut aof, port, laddr)? {
+    if !cfg.epoll && serve_uring(sig, mut ctx, mut aof)? {
         return
     }
 
@@ -203,13 +200,11 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let send_list: Vec<i32> = Vec.with_capacity(256)
     let closed_batch: Vec<i32> = Vec.with_capacity(32)
 
-    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    let listener_watched = true
     if std.sys.Signals.poll_fd(sig) is .Some(sig_fd) {
         std.sys.Poll.register_fd(mut poll, sig_fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
     }
 
-    std.sys.Stdio.eprintln("pulse: using ${if std.os.linux() { "epoll" } else { "kqueue" }}\npulse: ready on ${cfg.host.text()}:$port")
+    std.sys.Stdio.eprintln("pulse: using ${if std.os.linux() { "epoll" } else { "kqueue" }}\npulse: ready on ${pulse.ears.places(ctx)}")
 
     let start_ns = std.sys.Clock.now()
     let next_sweep = start_ns + SWEEP_NS
@@ -217,7 +212,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let stopped = false
 
     while true {
-        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.scripts.busy { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now()) }
+        if ctx.ears_news { watch_ears(mut poll, mut ctx) }
+        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.scripts.busy { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -237,10 +233,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
             ctx.process.refresh()
             let behind = ctx.pause_until_ms == 0 && !ctx.scripts.busy && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
-            if !listener_watched {
-                std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-                listener_watched = true
-            }
+            retry_ears(mut ctx)
+            pulse.bounds.tend(mut ctx)
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
@@ -253,20 +247,20 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
                     stopped = true
                     break
                 }
-            } else if ev.token.raw == LISTENER {
-                if !listener_watched {
-                    continue
-                }
+            } else if ev.token.raw >= LISTENER {
+                let .Some(e) = pulse.ears.find(ctx, ev.token.raw - LISTENER) else { continue }
                 loop {
-                    match accept_some(listener) {
+                    if !ctx.ears[e].on { break }
+                    match accept_some(ctx.ears[e].fd) {
                         .Blocked => break,
                         .Failed => {
-                            std.sys.Poll.deregister_fd(mut poll, listener.borrow()) ?? ()
-                            listener_watched = false
+                            std.sys.Poll.deregister(mut poll, ctx.ears[e].fd) ?? ()
+                            ctx.ears[e].on = false
+                            ctx.ears[e].failed = true
                             break
                         },
                         .Client(fd) => {
-                            if refusal(mut ctx, fd, client_count) is .Some(why) {
+                            if refusal(mut ctx, fd, client_count, ctx.ears[e].unix) is .Some(why) {
                                 reject_client(fd, why)
                             } else {
                                 let ok = try {
@@ -280,7 +274,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
                                         conns.push(conn_dead())
                                     }
                                     let nc = conn_new(fd)
-                                    nc.session = ctx.new_session(fd, sock_text(fd, false, "?:0"), sock_text(fd, true, laddr))
+                                    nc.session = greet(mut ctx, fd, e)
                                     conns[fd.to_u64()] = move nc
                                     client_count += 1
                                 } else {
@@ -368,7 +362,7 @@ priv fn handle_client(
     failed: bool,
     mut send_list: Vec<i32>,
     lim: Limits,
-) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, pulse.ears.Sockets } {
     let old = std.mem.replace(mut db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
     let ctx = pulse.ctx.Ctx.new(move old, now)
     let keep = handle_client_impl(mut poll, mut c, mut ctx, now, readable, writable, hangup, failed, mut send_list, lim)
@@ -388,7 +382,7 @@ priv fn handle_client_impl(
     failed: bool,
     mut send_list: Vec<i32>,
     lim: Limits,
-) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net } {
+) -> bool needs { std.sys.Fs, pulse.ears.Sockets, std.sys.Poll, std.sys.Net } {
     if failed {
         return false
     }
@@ -492,13 +486,20 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
     sync_interest(mut poll, mut c, lim)
 }
 
+/// Fewer replies than this are never too many.
+priv const SMALL: u64 = 4096
+
 /// Runs the commands in `inbox`, up to the end of the client's turn.
-priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if !c.yielded { c.turn_from = c.parser.start }
     c.yielded = false
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
     run_inbox(mut c, mut ctx, now, lim)
+    if !c.closing && !c.dropped && unsent(c) > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, unsent(c)) { drop_client(mut c) }
+    // While it is paused or yields, the rest of its input may be commands that wait for their turn.
+    let asked = if c.paused || c.yielded { 0 } else { c.inbox.len() - c.parser.start }
+    if !c.closing && !c.dropped && asked + c.session.traffic.queued > ctx.bounds.query { ctx.bounds.cut_query += 1; drop_client(mut c) }
     record(mut c, mut ctx, true)
     if c.eof && !c.paused && !c.yielded { c.closing = true }
 }
@@ -522,13 +523,13 @@ priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, reque
 priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
-    c.session.traffic.output = if c.paused || c.write_wanted || c.sending { unsent(c) + c.in_flight } else { 0 }
+    c.session.traffic.output = if c.paused || c.write_wanted || c.sending || unsent(c) > 0 || c.in_flight > 0 { unsent(c) + c.in_flight } else { 0 }
     c.session.traffic.output_cap = c.outbox.cap()
     ctx.note(c.session, active)
 }
 
 @inline(never)
-priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if c.session.blocked { return }
     ctx.actor = c.session.id
     let from = c.turn_from
@@ -679,13 +680,15 @@ priv fn flush(mut c: Conn, lim: Limits) -> Flush needs { std.sys.Net } {
     .Done
 }
 
-priv fn accept_some(listener: std.os.Fd) -> Accept needs { std.sys.Net } {
+priv fn accept_some(listener: i32) -> Accept needs { std.sys.Net } {
+    let l = std.os.from_raw(listener)
     let got: Accept = try {
-        let fd = std.sys.Net.accept_nonblocking(listener)?
+        let fd = std.sys.Net.accept_nonblocking(l)?
         .Client(std.os.into_raw(move fd))
     } catch {
         std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Blocked } else { .Failed }
     }
+    let _ = std.os.into_raw(move l)
     got
 }
 
@@ -736,12 +739,15 @@ priv fn system_memory() -> u64 needs { std.sys.Fs } {
 priv const PROTECTED: str = "-DENIED Redis is running in protected mode because protected mode is enabled and no password is set for the default user. In this mode only clients on the same machine can connect. To allow others, set a password with 'requirepass', or turn this off with 'protected-mode no'. Without a password anyone who reaches the port can read and delete everything.\r\n"
 
 /// Why a client that just connected can't stay, or nothing.
-priv fn refusal(mut ctx: pulse.ctx.Ctx, fd: i32, clients: u64) -> Option<str> needs { std.os.Libc } {
+priv fn refusal(mut ctx: pulse.ctx.Ctx, fd: i32, clients: u64, unix: bool) -> Option<str> needs { std.os.Libc } {
     let full = clients >= ctx.max_clients
-    if !full && (!ctx.users.open() || sock_text(fd, false, "").starts_with("127.") || (ctx.config_get(b"protected-mode") ?? "yes") == "no") { return .None }
+    if !full && (!ctx.users.open() || unix || is_near(sock_text(fd, false, "")) || (ctx.config_get(b"protected-mode") ?? "yes") == "no") { return .None }
     ctx.refused += 1
     .Some(if full { "-ERR max number of clients reached\r\n" } else { PROTECTED })
 }
+
+/// Whether an address is one of this machine that no other can use.
+fn is_near(addr: str) -> bool { addr.starts_with("127.") || addr.starts_with("[::1]:") }
 
 priv fn reject_client(fd: i32, why: str) needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
@@ -845,13 +851,79 @@ priv fn sync_aof(mut aof: Option<pulse.aof.Aof>) needs { std.sys.Fs } fails { st
 }
 
 
-/// Builds the local address string for CLIENT INFO.
-priv fn make_laddr(host: str, port: u16) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str(host)
-    b.push_byte(58u8)
-    b.push_u64(port.to_u64())
-    b.to_str() ?? "127.0.0.1:6379"
+/// Opens the sockets that wait for clients.
+priv fn open_ears(mut ctx: pulse.ctx.Ctx, cfg: pulse.config.Start) needs { std.os.Libc, std.sys.Stdio, std.sys.Unix, std.sys.Net, pulse.ears.Sockets } fails { std.sys.IoError, pulse.config.Fault } {
+    let path = ctx.config_get(b"unixsocket") ?? ""
+    // Port 0 asks for any free port, but turns TCP off when there is another way in.
+    let any = cfg.port == 0 && path.len == 0
+    if pulse.ears.listen(mut ctx, cfg.hosts.clone(), cfg.port, any) is .Err((word, why)) {
+        fail pulse.config.Fault { text: "can't listen on $word, port ${cfg.port}: $why" }
+    }
+    if path.len > 0 {
+        let whole = pulse.config.absolute(path, ctx.config_get(b"dir") ?? "/")
+        // Left over from a server that was killed. This leaves a directory alone.
+        let _ = std.os.Libc.unlink(whole) ?? 0
+        // The system takes no long paths, but a short one can stand for them.
+        let near = if ctx.config_get(b"dir") == .Some(ctx.process.dir.clone()) { path } else { whole }
+        let mode: u32 = 0
+        for c in std.bytes.of_str(ctx.config_get(b"unixsocketperm") ?? "0") { mode = (mode * 8 + (c - '0').to_u32()) & 511 }
+        let backlog = pulse.ears.backlog(ctx)
+        let fd = try {
+            if mode == 0 { std.sys.Unix.listen(near, backlog)? } else { std.sys.Unix.listen_with_mode(near, backlog, mode)? }
+        } catch {
+            err => fail pulse.config.Fault { text: "can't listen on $path: ${err.kind}" }
+        }
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        let _ = pulse.ears.add(mut ctx, pulse.ears.Ear { id: 0, fd: std.os.into_raw(move fd), word: path.clone(), place: whole, unix: true })
+    }
+    if ctx.ears.len() == 0 { fail pulse.config.Fault { text: "Configured to not listen anywhere, exiting." } }
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } { if path.len > 0 { std.sys.Fs.remove(path) ?? () } }
+
+priv fn close_ears(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.sys.Net } {
+    for e in ctx.ears {
+        close_raw(e.fd)
+        if e.unix { std.sys.Fs.remove(e.place) ?? () }
+    }
+    ctx.ears.clear()
+}
+
+/// Begins with new sockets that wait for clients. The poller forgets those that were closed by itself.
+priv fn watch_ears(mut poll: std.sys.Poller, mut ctx: pulse.ctx.Ctx) needs { std.sys.Poll, std.sys.Net } {
+    ctx.ears_news = false
+    let i: u64 = 0
+    while i < ctx.ears.len() {
+        let fd = ctx.ears[i].fd
+        if !ctx.ears[i].on && !ctx.ears[i].failed {
+            ctx.ears[i].on = try {
+                std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: LISTENER + ctx.ears[i].id }, std.sys.Interest.of(.Readable))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            ctx.ears[i].failed = !ctx.ears[i].on
+        }
+        i += 1
+    }
+}
+
+priv fn ears_failed(ctx: pulse.ctx.Ctx) -> bool {
+    for e in ctx.ears { if e.failed { return true } }
+    false
+}
+
+/// Has the loop try again where accepting failed.
+priv fn retry_ears(mut ctx: pulse.ctx.Ctx) {
+    for i in 0..ctx.ears.len() { if ctx.ears[i].failed { ctx.ears[i].failed = false; ctx.ears_news = true } }
+}
+
+/// The session of a client that came through `ctx.ears[e]`.
+priv fn greet(mut ctx: pulse.ctx.Ctx, fd: i32, e: u64) -> pulse.ctx.Session needs { std.os.Libc } {
+    let unix = ctx.ears[e].unix
+    let ours = if unix { "${ctx.ears[e].word}:0" } else { ctx.ears[e].place.clone() }
+    let theirs = if unix { ours.clone() } else { sock_text(fd, false, "?:0") }
+    let ses = ctx.new_session(fd, theirs, if unix { ours } else { sock_text(fd, true, ours) })
+    ctx.clients[ses.slot].unix = unix
+    ses
 }
 
 /// Our or the other end's address of a connected socket, or `fallback`.
@@ -898,7 +970,7 @@ priv fn blocked_request(ses: pulse.ctx.Session) -> Vec<u8> {
 }
 
 /// Runs one request that isn't in the client's input.
-priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) needs { std.sys.Fs } {
+priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) needs { std.sys.Fs, pulse.ears.Sockets } {
     ctx.actor = c.session.id
     let p = pulse.resp.Parser.new()
     if p.next(req) is .Ready && pulse.cmd.exec_ctx(mut ctx, mut c.session, p, req, now_ms, mut c.outbox) is .Close { c.closing = true }
@@ -906,7 +978,7 @@ priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64)
 }
 
 /// Runs the command of a blocked client again. Returns whether its wait is over.
-priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool needs { std.sys.Fs } {
+priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool needs { std.sys.Fs, pulse.ears.Sockets } {
     let req = blocked_request(c.session)
     c.session.blocked = false
     c.session.retrying = true
@@ -931,7 +1003,7 @@ priv fn end_wait(mut ctx: pulse.ctx.Ctx, mut c: Conn, from: u64) {
 }
 
 /// Runs the command that a pause held back.
-priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) needs { std.sys.Fs } {
+priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) needs { std.sys.Fs, pulse.ears.Sockets } {
     let req = blocked_request(c.session)
     c.session.block_args.clear()
     ctx.unblock(mut c.session)
@@ -1010,7 +1082,7 @@ priv fn keep_on(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>
 }
 
 /// Ends the waits whose time is up.
-priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     ctx.count_turn()
     // Nothing happens to anyone while a script runs.
     if ctx.scripts.busy { return }
@@ -1035,7 +1107,7 @@ priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
 }
 
 /// Runs what a client has sent, unless something holds it up. Then it gets its turn another way.
-priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if !c.paused && !c.sending && !c.closing { process(mut c, mut ctx, now_ms, lim) } else { c.yielded = false }
     queue_send(mut list, mut c)
 }
@@ -1043,7 +1115,7 @@ priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms
 /// Sees to `Db.news`: sends out messages, serves the clients that waited for what just changed, and
 /// lets them and connection `first` carry on. As in Redis, all that comes before the next command
 /// of `first`, and the clients served carry on after it.
-priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) needs { std.sys.Fs } {
+priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     let served: std.VecDeque<u64> = std.VecDeque.new()
     let resumed: Option<u64> = .None
     let at = first
@@ -1145,9 +1217,8 @@ priv fn deliver(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>
 
 /// Sees to a client that just got something it didn't ask for now.
 priv fn pushed(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, lim: Limits) {
-    // Only subscribers and clients with MONITOR have a limit. Any other client may be reading a large reply.
-    if unsent(c) + c.in_flight > lim.behind && (c.session.monitor || ctx.is_subscriber(c.session.slot)) { drop_client(mut c) }
-    if c.sending || c.write_wanted { record(mut c, mut ctx, false) }
+    if !c.closing && !c.dropped && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, unsent(c) + c.in_flight) { drop_client(mut c) }
+    if c.sending || c.write_wanted || ctx.bounds.watching() { record(mut c, mut ctx, false) }
     queue_send(mut list, mut c)
 }
 

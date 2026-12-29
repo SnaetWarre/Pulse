@@ -1,0 +1,39 @@
+namespace pulse.bounds
+
+test "configure reads each client limit" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let _ = ctx.config_set(b"timeout", "7")
+    let _ = ctx.config_set(b"client-query-buffer-limit", "2097152")
+    let _ = ctx.config_set(b"client-output-buffer-limit", "normal 1000 500 2 pubsub 3000 1500 4")
+    let _ = ctx.config_set(b"maxmemory-clients", "5%")
+    assert ctx.bounds.idle == 7
+    assert ctx.bounds.query == 2_097_152
+    assert ctx.bounds.normal.hard == 1000 && ctx.bounds.normal.soft == 500 && ctx.bounds.normal.seconds == 2
+    assert ctx.bounds.subscriber.hard == 3000 && ctx.bounds.subscriber.soft == 1500 && ctx.bounds.subscriber.seconds == 4
+    assert ctx.bounds.all == 5 && ctx.bounds.percent
+    assert ctx.bounds.on() && ctx.bounds.watching()
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+test "a no-evict client counts toward maxmemory-clients" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let big = ctx.new_session(1, "", "")
+    let kept = ctx.new_session(2, "", "")
+    let small = ctx.new_session(3, "", "")
+    big.traffic.input_cap = 3_000_000
+    ctx.note(big, false)
+    kept.traffic.input_cap = 3_000_000
+    kept.no_evict = true
+    ctx.note(kept, false)
+    small.traffic.input_cap = 200_000
+    ctx.note(small, false)
+    let _ = ctx.config_set(b"maxmemory-clients", "2mb")
+    tend(mut ctx)
+    assert ctx.clients[big.slot].id == 0
+    assert ctx.clients[small.slot].id == 0
+    assert ctx.clients[kept.slot].id == kept.id
+    assert ctx.bounds.evicted == 2
+    pulse.cmd.give_back(mut ctx, mut db)
+}

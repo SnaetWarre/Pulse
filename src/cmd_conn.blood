@@ -193,6 +193,7 @@ pub fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64) {
     if c.tracking.on { b.push_byte('t') }
     if c.tracking.broken { b.push_byte('R') }
     if c.tracking.bcast { b.push_byte('B') }
+    if c.unix { b.push_byte('U') }
     if c.spoiled { b.push_byte('d') }
     if c.no_evict { b.push_byte('e') }
     if c.no_touch { b.push_byte('T') }

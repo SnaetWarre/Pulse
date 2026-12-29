@@ -80,6 +80,10 @@ pub struct Client {
     pub fd: i32 = -1
     pub addr: str = ""
     pub laddr: str = ""
+    /// It came through the Unix socket.
+    pub unix: bool = false
+    /// Since when its replies are over the soft limit, 0 when they aren't.
+    pub behind_ms: i64 = 0
     pub name: Vec<u8> = []
     pub lib_name: Vec<u8> = []
     pub lib_version: Vec<u8> = []
@@ -128,6 +132,8 @@ pub struct Traffic {
     /// Replies not sent yet, and the size of their buffer.
     pub output: u64 = 0
     pub output_cap: u64 = 0
+    /// The commands that MULTI holds.
+    pub queued: u64 = 0
 }
 
 /// The same for all connections since the start or CONFIG RESETSTAT, and how fast it goes.
@@ -374,9 +380,19 @@ pub struct Ctx {
     pub start_ms: i64 = 0
     pub now_ms: i64 = 0
     pub now_us: i64 = 0
+    /// The port for TCP, 0 without one.
     pub port: u16 = 6379
-    pub host: str = "127.0.0.1"
+    /// The sockets that wait for clients.
+    pub ears: Vec<pulse.ears.Ear> = []
+    /// The words of `bind` that they are for.
+    pub hosts: Vec<str> = []
+    /// There has been a TCP listener. Redis omits listener0 for a server that never had one.
+    pub tcp_ever: bool = false
+    pub last_ear: u64 = 0
+    /// Set when `ears` changed, for the loop of the server.
+    pub ears_news: bool = false
     pub max_clients: u64 = 10_000
+    pub bounds: pulse.bounds.Bounds = pulse.bounds.Bounds {}
     pub run_id: str = ""
     /// The path of the configuration file.
     pub config_file: str = ""
@@ -537,6 +553,7 @@ pub fn Ctx.config_set(mut ctx: Ctx, name: [u8], value: str) -> bool {
 /// Refreshes what is cached from the configuration after `name` was set to `value`.
 priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "notify-keyspace-events") { ctx.refresh_notify() }
+    pulse.bounds.configure(mut ctx, name, value)
     if eq_ci(name, "maxclients") { ctx.max_clients = ctx.config_u64(name) }
     if eq_ci(name, "proto-max-bulk-len") { ctx.max_bulk_len = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-entries") { ctx.hash_lp_entries = ctx.config_u64(name) }
@@ -657,7 +674,7 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
     ctx.net.bytes_out += ses.traffic.bytes_out - was.bytes_out
     ctx.net.reads += ses.traffic.reads - was.reads
     ctx.net.writes += ses.traffic.writes - was.writes
-    ctx.db.other = ctx.db.other + ses.traffic.input_cap + ses.traffic.output_cap - was.input_cap - was.output_cap
+    ctx.db.other = ctx.db.other + ses.traffic.input_cap + ses.traffic.output_cap + ses.traffic.queued - was.input_cap - was.output_cap - was.queued
     ctx.clients[i].traffic = ses.traffic
     if active { ctx.clients[i].active_ms = ctx.now_ms }
 }
@@ -670,7 +687,7 @@ pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }
     pulse.track.stop(mut ctx, slot)
     ctx.stop_monitor(sid)
-    ctx.db.other -= ctx.clients[slot].traffic.input_cap + ctx.clients[slot].traffic.output_cap
+    ctx.db.other -= ctx.clients[slot].traffic.input_cap + ctx.clients[slot].traffic.output_cap + ctx.clients[slot].traffic.queued
     ctx.clients[slot] = Client {}
     ctx.free_clients.push(slot)
 }
