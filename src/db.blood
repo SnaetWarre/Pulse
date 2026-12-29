@@ -320,6 +320,9 @@ pub struct Db {
     hash_seq: u64 = 0
     /// What expired since `take_pending_expired`, kept only while `hooked`.
     pending_expired: Vec<PendingExpire> = []
+    pub arrays: Pool<pulse.array.Array> = Pool { at: [] }
+    /// Arrays waiting to be freed in steps, after `waste` itself.
+    waste_arrays: Vec<pulse.array.Array> = []
 }
 
 /// The key holds another kind of value.
@@ -353,7 +356,7 @@ priv fn release(mut db: Db, kind: Kind, id: u32) {
     if db.open_id == id && same_pool(db.open_kind, kind) { db.open_kind = .Str }
     db.held -= counted(db, kind, id)
     match kind {
-        .Str | .Array | .Json => {},
+        .Str | .Json => {},
         .List => { db.lists.at[id] = List {}; db.lists.free.push(id) },
         .Hash | .Set => {
             let gone = std.mem.replace(mut db.hashes.at[id], Hash { map: pulse.dict.Dict.new(db.key) })
@@ -366,7 +369,17 @@ priv fn release(mut db: Db, kind: Kind, id: u32) {
             if db.waste.takes(gone.scores.len()) { db.waste.zsets.push(move gone) }
         },
         .Stream => { db.streams.at[id] = pulse.stream.Stream.new(db.key); db.streams.free.push(id) },
+        .Array => {
+            let gone = std.mem.replace(mut db.arrays.at[id], pulse.array.Array.new(pulse.array.Shape {}))
+            db.arrays.free.push(id)
+            db.discard_array(move gone)
+        },
     }
+}
+
+/// Frees an array that no key holds any more. A large one goes in steps.
+pub fn Db.discard_array(mut db: Db, move a: pulse.array.Array) {
+    if db.waste.takes(a.count()) { db.waste_arrays.push(move a) }
 }
 
 fn empty_zset(key: std.crypto.SipKey) -> ZSet {
@@ -377,12 +390,14 @@ fn empty_zset(key: std.crypto.SipKey) -> ZSet {
 priv fn new_value(mut db: Db, kind: Kind, owner: u64) -> u32 {
     let key = db.key
     match kind {
-        .Str | .Array | .Json => 0,
+        .Str | .Json => 0,
         .List => db.lists.put(List {}),
         .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner }),
         .Set => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner, set: true, ints: true }),
         .ZSet => db.zsets.put(empty_zset(key)),
         .Stream => db.streams.put(pulse.stream.Stream.new(key)),
+        // The command that asks for it knows the size of slices.
+        .Array => db.arrays.put(pulse.array.Array.new(pulse.array.Shape {})),
     }
 }
 
@@ -1496,7 +1511,7 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
     db.count_open()
     db.held += counted(db, kind, id)
     match kind {
-        .Str | .Array | .Json => 0,
+        .Str | .Json => 0,
         .List => db.lists.put(db.lists.at[id].clone()),
         .Hash | .Set => {
             let h = db.hashes.at[id].clone()
@@ -1507,6 +1522,7 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
         },
         .ZSet => db.zsets.put(db.zsets.at[id].clone()),
         .Stream => db.streams.put(db.streams.at[id].clone()),
+        .Array => db.arrays.put(db.arrays.at[id].duplicate()),
     }
 }
 
@@ -1866,7 +1882,7 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64) -> Option<str> {
         return .Some(if db.zsets.at[db.entries[i].id].big { "btree" } else { "listpack" })
     }
     if kind == .Stream { return .Some("stream") }
-    if kind == .Array { return .Some("array") }
+    if kind == .Array { return .Some("sliced-array") }
     .Some("json")
 }
 

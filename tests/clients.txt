@@ -1441,3 +1441,34 @@ Z CONFIG SET requirepass x
 A PING
 Z CONFIG SET requirepass ""
 A< PING ; HELLO 3 ; HELLO 3 AUTH default x
+
+# Arrays: their events, what counts as a change, and the key that goes with the last value.
+Z CONFIG SET notify-keyspace-events KEA
+Z CONFIG GET notify-keyspace-events
+S PSUBSCRIBE __key*@0__:*
+A< ARSET a 5 x y ; ARMSET a 1 z 9 w ; ARINSERT a 1 2 ; ARSEEK a 0 ; ARSEEK a 0 ; ARSEEK nokey 3 ; ARRING a 3 1 2 3 4
+A< ARDEL a 77 ; ARDELRANGE a 50 60 ; ARDEL a 0 ; COPY a b ; RENAME b c ; ARDELRANGE a 0 100 ; EXISTS a ; ARDEL c 0 1 2 3 4 5
+Z CONFIG SET notify-keyspace-events Ka
+A< ARSET a 0 x ; SET s 1 ; ARGET a 0 ; DEL a
+
+# WATCH sees every change to an array, and nothing else.
+A< ARSET a 0 x ; WATCH a ; MULTI ; ARLEN a
+B< ARGET a 0 ; ARDEL a 5 ; ARINFO a FULL
+A EXEC
+A< WATCH a ; MULTI ; ARLEN a
+B ARSET a 0 x
+A EXEC
+A< WATCH a ; MULTI ; ARLEN a
+B ARSEEK a 0
+A EXEC
+
+A HELLO 3
+A CLIENT TRACKING ON
+A< ARSET a 0 x y z ; ARGETRANGE a 0 2 ; ARGREP a - + RE [xy] WITHVALUES ; ARINFO a FULL
+B ARSET a 1 w
+A< ARSCAN a 0 9 ; AROP a 0 9 SUM ; ARGET a 7
+B ARDEL a 0 1 2
+A ARGET a 0
+
+A< ARSET a 18446744073709551614 end ; TYPE a ; OBJECT ENCODING a ; SCAN 0 TYPE array ; ARLEN a ; ARINSERT a x ; ARNEXT a ; ARSEEK a 18446744073709551615 ; ARNEXT a ; ARINSERT a y
+A< SET s x ; ARGET s 0 ; GET a ; LPUSH a x ; SORT a ; EXPIRE a 100 ; ARSET a 1 x ; TTL a ; PERSIST a

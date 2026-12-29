@@ -424,6 +424,8 @@ pub struct Ctx {
     pub override: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Keyspace events emitted since the last drain.
     pub event_count: u64 = 0
+    /// The `array-` settings.
+    pub shape: pulse.array.Shape = pulse.array.Shape {}
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
@@ -558,6 +560,9 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
+    if eq_ci(name, "array-slice-size") { ctx.shape.slice = ctx.config_u64(name) }
+    if eq_ci(name, "array-sparse-kmin") { ctx.shape.kmin = ctx.config_u64(name) }
+    if eq_ci(name, "array-sparse-kmax") { ctx.shape.kmax = ctx.config_u64(name) }
     if eq_ci(name, "maxmemory-policy") { ctx.db.set_policy(value) }
     if eq_ci(name, "maxmemory") { ctx.db.set_limit(ctx.config_u64(name)); ctx.evicting = true }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
@@ -610,6 +615,7 @@ priv fn Ctx.refresh_notify(mut ctx: Ctx) {
         if c == 'x' { f |= 256u32 }
         if c == 'e' { f |= 512u32 }
         if c == 't' { f |= 1024u32 }
+        if c == 'a' { f |= EV_ARRAY }
         if c == 'm' { f |= EV_MISSED }
         if c == 'n' { f |= EV_NEW }
         if c == 'o' { f |= EV_OVER }
@@ -618,7 +624,7 @@ priv fn Ctx.refresh_notify(mut ctx: Ctx) {
         if c == 'T' { f |= SUB_EVENT }
         if c == 'I' { f |= SUB_ITEM }
         if c == 'V' { f |= SUB_BOTH }
-        if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 }
+        if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 | EV_ARRAY }
         i += 1
     }
     ctx.notify_flags = f
@@ -924,6 +930,7 @@ pub const EV_MISSED: u32 = 2048
 pub const EV_NEW: u32 = 4096
 pub const EV_OVER: u32 = 8192
 pub const EV_RETYPED: u32 = 16384
+pub const EV_ARRAY: u32 = 32768
 /// The four channels that name the fields an event is about.
 priv const SUB_KEY: u32 = 65536
 priv const SUB_EVENT: u32 = 131072

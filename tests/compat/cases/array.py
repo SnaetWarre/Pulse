@@ -202,4 +202,17 @@ def build():
         cmd("ARSCAN", "big", "0", "9223372036854775807"),
     ]))
 
+    cases.append(C("array-argument-order-numbers", "arscan", [
+        cmd("ARSET", "a", "0", "x", "1", "y"),
+        cmd("ARSCAN", "a", "bad", "1", "extra"),
+        cmd("ARSCAN", "a", "0", "1", "bad"),
+        cmd("ARLASTITEMS", "missing", "-1", "FOO"),
+        cmd("ARLASTITEMS", "missing", "-1", "a", "b", "c"),
+        cmd("ARSET", "big", "1000000", "x"),
+        cmd("ARLASTITEMS", "big", "1000001"),
+        cmd("ARSET", "n", "0", "1e-30", "3.141592653589793"),
+        cmd("AROP", "n", "0", "1", "MAX"),
+        cmd("AROP", "n", "0", "0", "MAX"),
+    ]))
+
     return cases
