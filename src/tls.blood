@@ -26,6 +26,8 @@ pub struct Conn {
     pub fatal: bool = false,
     pub deadline_ms: i64 = 0,
     pub fed: u64 = 0,
+    pub protected_pending: bool = false,
+    pub protected_sent: bool = false,
 }
 
 pub fn Conn.new() -> Conn { Conn {} }
@@ -370,6 +372,8 @@ priv fn do_alloc_server(mut ctx: pulse.ctx.Ctx, now_ms: i64) -> Result<u32, str>
     ctx.tls.conns[slot].fatal = false
     ctx.tls.conns[slot].deadline_ms = now_ms + HANDSHAKE_TIMEOUT_MS
     ctx.tls.conns[slot].fed = 0
+    ctx.tls.conns[slot].protected_pending = false
+    ctx.tls.conns[slot].protected_sent = false
     ctx.tls.handshakes += 1
     .Ok((slot + 1).to_u32())
 }
@@ -412,6 +416,23 @@ priv fn do_handshake_done(ctx: pulse.ctx.Ctx, idx: u32) -> bool {
 priv fn do_is_fatal(ctx: pulse.ctx.Ctx, idx: u32) -> bool {
     if !do_active(ctx, idx) { return false }
     ctx.tls.conns[(idx - 1).to_u64()].fatal
+}
+
+priv fn do_mark_protected(mut ctx: pulse.ctx.Ctx, idx: u32) {
+    if do_active(ctx, idx) {
+        ctx.tls.conns[(idx - 1).to_u64()].protected_pending = true
+        ctx.tls.conns[(idx - 1).to_u64()].protected_sent = false
+    }
+}
+
+priv fn do_take_protected(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool {
+    if !do_active(ctx, idx) { return false }
+    let slot = (idx - 1).to_u64()
+    if ctx.tls.conns[slot].protected_pending && !ctx.tls.conns[slot].protected_sent && ctx.tls.conns[slot].handshake_done {
+        ctx.tls.conns[slot].protected_sent = true
+        return true
+    }
+    false
 }
 
 priv fn do_close_ready(ctx: pulse.ctx.Ctx, idx: u32) -> bool {
@@ -822,6 +843,8 @@ pub service Ops {
     fn discard_tx(mut ctx: pulse.ctx.Ctx, idx: u32);
     fn fail(mut ctx: pulse.ctx.Ctx, idx: u32);
     fn mark_tcp_eof(mut ctx: pulse.ctx.Ctx, idx: u32);
+    fn mark_protected(mut ctx: pulse.ctx.Ctx, idx: u32);
+    fn take_protected(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool;
     fn take_rx(mut ctx: pulse.ctx.Ctx, idx: u32) -> std.bytes.Bytes;
     fn put_rx(mut ctx: pulse.ctx.Ctx, idx: u32, move b: std.bytes.Bytes);
     fn feed_and_pump(mut ctx: pulse.ctx.Ctx, idx: u32, data: [u8], mut inbox: std.bytes.Bytes, max_plain: u64) -> Io;
@@ -850,6 +873,8 @@ pub layer Live: Ops needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena, std.sy
     fn discard_tx(mut ctx: pulse.ctx.Ctx, idx: u32) { do_discard_tx(mut ctx, idx) }
     fn fail(mut ctx: pulse.ctx.Ctx, idx: u32) { do_fail(mut ctx, idx) }
     fn mark_tcp_eof(mut ctx: pulse.ctx.Ctx, idx: u32) { do_mark_tcp_eof(mut ctx, idx) }
+    fn mark_protected(mut ctx: pulse.ctx.Ctx, idx: u32) { do_mark_protected(mut ctx, idx) }
+    fn take_protected(mut ctx: pulse.ctx.Ctx, idx: u32) -> bool { do_take_protected(mut ctx, idx) }
     fn take_rx(mut ctx: pulse.ctx.Ctx, idx: u32) -> std.bytes.Bytes { do_take_rx(mut ctx, idx) }
     fn put_rx(mut ctx: pulse.ctx.Ctx, idx: u32, move b: std.bytes.Bytes) { do_put_rx(mut ctx, idx, move b) }
     fn feed_and_pump(mut ctx: pulse.ctx.Ctx, idx: u32, data: [u8], mut inbox: std.bytes.Bytes, max_plain: u64) -> Io { do_feed_and_pump(mut ctx, idx, data, mut inbox, max_plain) }
@@ -858,4 +883,343 @@ pub layer Live: Ops needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena, std.sy
     fn prepare_send(mut ctx: pulse.ctx.Ctx, idx: u32, mut outbox: std.bytes.Bytes, out_at: u64, cap: u64, closing: bool, dropped: bool) -> SendPrep { do_prepare_send(mut ctx, idx, mut outbox, out_at, cap, closing, dropped) }
     fn store_send_result(mut ctx: pulse.ctx.Ctx, idx: u32, move buf: std.bytes.Bytes, res: i64) -> u64 { do_store_send_result(mut ctx, idx, move buf, res) }
     fn restore_send(mut ctx: pulse.ctx.Ctx, idx: u32, move buf: std.bytes.Bytes) { do_restore_send(mut ctx, idx, move buf) }
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing (client) mode
+
+/// One outgoing TLS connection. The fd is a raw descriptor held non-blocking; close with `close`
+/// or `free` when connected, or close the descriptor yourself after `Outgoing.connect`.
+pub struct Client {
+    tls: pulse.ossl.Tls = pulse.ossl.Tls.none(),
+    fd: i32 = -1,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx_at: u64 = 0,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    handshake_done: bool = false,
+    peer_closed: bool = false,
+    fatal: bool = false,
+    shutdown_sent: bool = false,
+}
+
+/// Outgoing TLS: non-blocking TCP connect, client handshakes with certificate and host-name
+/// checks, and the memory-BIO read/write steps an event loop (replication, MIGRATE) can drive.
+pub service Outgoing {
+    fn new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str>;
+    fn free(mut ctx: pulse.ctx.Ctx, mut c: Client);
+    fn close(mut ctx: pulse.ctx.Ctx, mut c: Client);
+    fn connect(addr: std.sys.SocketAddr, timeout_ms: i64, mut poll: std.sys.Poller) -> Result<i32, str>;
+    fn set_fd(mut c: Client, fd: i32);
+    fn handshake_feed(mut ctx: pulse.ctx.Ctx, mut c: Client, data: [u8]) -> i32;
+    fn handshake_tcp(mut ctx: pulse.ctx.Ctx, mut c: Client, mut poll: std.sys.Poller, timeout_ms: i64) -> Result<(), str>;
+    fn pending_out(c: Client) -> u64;
+    fn take_out(mut c: Client, mut out: [u8]) -> i32;
+    fn read_plain(mut ctx: pulse.ctx.Ctx, mut c: Client, mut out: [u8]) -> i32;
+    fn write_plain(mut ctx: pulse.ctx.Ctx, mut c: Client, data: [u8]) -> i32;
+    fn shutdown(mut ctx: pulse.ctx.Ctx, mut c: Client) -> i32;
+    fn handshake_done(c: Client) -> bool;
+    fn is_fatal(c: Client) -> bool;
+    fn peer_closed(c: Client) -> bool;
+}
+
+pub layer OutgoingLive: Outgoing needs { pulse.ossl.Crypto, std.mem.Arena, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> {
+        do_out_new(mut ctx, host)
+    }
+    fn free(mut ctx: pulse.ctx.Ctx, mut c: Client) { do_out_free(mut ctx, mut c) }
+    fn close(mut ctx: pulse.ctx.Ctx, mut c: Client) { do_out_close(mut ctx, mut c) }
+    fn connect(addr: std.sys.SocketAddr, timeout_ms: i64, mut poll: std.sys.Poller) -> Result<i32, str> {
+        do_out_connect(addr, timeout_ms, mut poll)
+    }
+    fn set_fd(mut c: Client, fd: i32) { c.fd = fd }
+    fn handshake_feed(mut ctx: pulse.ctx.Ctx, mut c: Client, data: [u8]) -> i32 { do_out_handshake_feed(mut ctx, mut c, data) }
+    fn handshake_tcp(mut ctx: pulse.ctx.Ctx, mut c: Client, mut poll: std.sys.Poller, timeout_ms: i64) -> Result<(), str> {
+        do_out_handshake_tcp(mut ctx, mut c, mut poll, timeout_ms)
+    }
+    fn pending_out(c: Client) -> u64 { do_out_pending(c) }
+    fn take_out(mut c: Client, mut out: [u8]) -> i32 { do_out_take(mut c, mut out) }
+    fn read_plain(mut ctx: pulse.ctx.Ctx, mut c: Client, mut out: [u8]) -> i32 { do_out_read(mut ctx, mut c, mut out) }
+    fn write_plain(mut ctx: pulse.ctx.Ctx, mut c: Client, data: [u8]) -> i32 { do_out_write(mut ctx, mut c, data) }
+    fn shutdown(mut ctx: pulse.ctx.Ctx, mut c: Client) -> i32 { do_out_shutdown(mut ctx, mut c) }
+    fn handshake_done(c: Client) -> bool { c.handshake_done }
+    fn is_fatal(c: Client) -> bool { c.fatal }
+    fn peer_closed(c: Client) -> bool { c.peer_closed }
+}
+
+priv fn do_out_new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.ossl.Crypto, std.mem.Arena } {
+    if ctx.tls.client_ctx == 0 { return .Err("TLS client is not configured") }
+    let .Some(o) = ctx.tls.ossl else { return .Err("TLS is not loaded") }
+    let host_c = try { std.ffi.CStr.from_str(host)? } catch { std.Malformed { .. } => return .Err("peer name contains a NUL byte") }
+    let is_ip = try { let _ = std.sys.IpAddr.parse(host)?; true } catch { std.Malformed { .. } => false }
+    let handle = match pulse.ossl.Crypto.conn_new_client(o, ctx.tls.client_ctx, host_c, is_ip) {
+        .Ok(h) => h,
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(Client { tls: handle })
+}
+
+priv fn do_out_free(mut ctx: pulse.ctx.Ctx, mut c: Client) needs { pulse.ossl.Crypto } {
+    if c.tls.ssl != 0 {
+        let .Some(o) = ctx.tls.ossl else { return }
+        pulse.ossl.Crypto.tls_free(o, c.tls)
+        c.tls = pulse.ossl.Tls.none()
+    }
+}
+
+priv fn do_out_close(mut ctx: pulse.ctx.Ctx, mut c: Client) needs { pulse.ossl.Crypto, std.sys.Net } {
+    do_out_free(mut ctx, mut c)
+    if c.fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+        c.fd = -1
+    }
+}
+
+priv fn do_out_connect(addr: std.sys.SocketAddr, timeout_ms: i64, mut poll: std.sys.Poller) -> Result<i32, str> needs { std.sys.Net, std.sys.Poll } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => return .Err("connect failed: ${err.kind}"),
+    }
+    match started {
+        std.os.TcpConnectStart.Connected { fd } => .Ok(std.os.into_raw(move fd)),
+        std.os.TcpConnectStart.InProgress { fd } => {
+            let raw = fd.borrow().raw_fd()
+            let registered = try {
+                std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !registered {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("connect poll register failed")
+            }
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            let wait_ns = if timeout_ms <= 0 { 0u64 } else { timeout_ms.to_u64() * 1_000_000 }
+            let ready = try {
+                std.sys.Poll.wait(mut poll, mut evs, Option.Some(wait_ns))? > 0u64
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = try {
+                std.sys.Poll.deregister(mut poll, raw)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ready {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("connect timed out")
+            }
+            let finished = try {
+                std.sys.Net.connect_finish(fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !finished {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("connect refused")
+            }
+            .Ok(std.os.into_raw(move fd))
+        },
+    }
+}
+
+priv fn out_drain(mut c: Client, o: pulse.ossl.Ossl) -> bool needs { pulse.ossl.Crypto } {
+    let buf: [u8; 16_384] = [0; 16_384]
+    loop {
+        if pulse.ossl.Crypto.tls_pending_out(o, c.tls) == 0 { return true }
+        let r = pulse.ossl.Crypto.tls_take_out(o, c.tls, mut buf)
+        if r <= 0 { return false }
+        let n = r.to_u64()
+        if c.tx.len().saturating_add(n) > TLS_BUFFER_MAX { return false }
+        c.tx.push_bytes(buf[0..n])
+    }
+}
+
+priv fn do_out_handshake_feed(mut ctx: pulse.ctx.Ctx, mut c: Client, data: [u8]) -> i32 needs { pulse.ossl.Crypto } {
+    if c.fatal || c.tls.ssl == 0 { return -1 }
+    let .Some(o) = ctx.tls.ossl else { return -1 }
+    if data.len() > 0 {
+        match pulse.ossl.Crypto.tls_feed(o, c.tls, data) {
+            .Ok(_) => {},
+            .Err(_) => { c.fatal = true; return -1 },
+        }
+    }
+    if c.handshake_done { return 1 }
+    let hs = pulse.ossl.Crypto.tls_handshake(o, c.tls)
+    if !out_drain(mut c, o) { c.fatal = true; return -1 }
+    if hs == 1 {
+        c.handshake_done = true
+        return 1
+    }
+    if hs < 0 {
+        c.fatal = true
+        return -1
+    }
+    0
+}
+
+priv fn do_out_pending(c: Client) -> u64 {
+    if c.tx_at >= c.tx.len() { 0 } else { c.tx.len() - c.tx_at }
+}
+
+priv fn do_out_take(mut c: Client, mut out: [u8]) -> i32 {
+    let pending = if c.tx_at >= c.tx.len() { 0 } else { c.tx.len() - c.tx_at }
+    if pending == 0 || out.len() == 0 { return 0 }
+    let n = if pending < out.len() { pending } else { out.len() }
+    let data = c.tx.view_of()[c.tx_at..c.tx_at + n]
+    for i in 0..n { out[i] = data[i] }
+    c.tx_at += n
+    if c.tx_at >= c.tx.len() {
+        c.tx.clear()
+        c.tx_at = 0
+    }
+    n.to_i32()
+}
+
+priv fn do_out_read(mut ctx: pulse.ctx.Ctx, mut c: Client, mut out: [u8]) -> i32 needs { pulse.ossl.Crypto } {
+    if c.tls.ssl == 0 { return -2 }
+    let .Some(o) = ctx.tls.ossl else { return -2 }
+    let r = pulse.ossl.Crypto.tls_read(o, c.tls, mut out)
+    if !out_drain(mut c, o) { c.fatal = true; return -2 }
+    if r == 0 {
+        c.peer_closed = true
+        return 0
+    }
+    if r == -2 { c.fatal = true }
+    r
+}
+
+priv fn do_out_write(mut ctx: pulse.ctx.Ctx, mut c: Client, data: [u8]) -> i32 needs { pulse.ossl.Crypto } {
+    if c.tls.ssl == 0 || !c.handshake_done { return -2 }
+    let .Some(o) = ctx.tls.ossl else { return -2 }
+    let r = pulse.ossl.Crypto.tls_write(o, c.tls, data)
+    if !out_drain(mut c, o) { c.fatal = true; return -2 }
+    if r < 0 {
+        c.fatal = true
+        return -2
+    }
+    r
+}
+
+priv fn do_out_shutdown(mut ctx: pulse.ctx.Ctx, mut c: Client) -> i32 needs { pulse.ossl.Crypto } {
+    if c.tls.ssl == 0 { return 0 }
+    let .Some(o) = ctx.tls.ossl else { return -1 }
+    let r = pulse.ossl.Crypto.tls_shutdown(o, c.tls)
+    let _ = out_drain(mut c, o)
+    c.shutdown_sent = true
+    r
+}
+
+priv fn do_out_handshake_tcp(mut ctx: pulse.ctx.Ctx, mut c: Client, mut poll: std.sys.Poller, timeout_ms: i64) -> Result<(), str> needs { pulse.ossl.Crypto, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.tls.ssl == 0 || c.fd < 0 { return .Err("TLS client has no connection") }
+    let .Some(o) = ctx.tls.ossl else { return .Err("TLS is not loaded") }
+    let raw = c.fd
+    let deadline = std.sys.Clock.now().saturating_add(if timeout_ms <= 0 { 0 } else { timeout_ms.to_u64() * 1_000_000 })
+    let registered = try {
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !registered { return .Err("handshake poll register failed") }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+    let mut_interest = std.sys.Interest.of(.Readable)
+    let failed: Option<str> = .None
+    let looping = true
+    while looping && failed is .None {
+        // Flush pending handshake bytes first.
+        if do_out_pending(c) > 0 {
+            let f = std.os.from_raw(raw)
+            let step: Result<u64, i32> = try {
+                let n = std.sys.Net.send_from(f, c.tx, c.tx_at)?
+                Result.Ok(n)
+            } catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { Result.Err(1i32) } else { Result.Err(-1i32) },
+            }
+            let _ = std.os.into_raw(move f)
+            match step {
+                .Ok(n) => {
+                    if n == 0 { failed = Option.Some("connection closed while sending handshake") }
+                    else {
+                        c.tx_at += n
+                        if c.tx_at >= c.tx.len() { c.tx.clear(); c.tx_at = 0 }
+                    }
+                },
+                .Err(1) => {},
+                .Err(_) => failed = Option.Some("socket error while sending handshake"),
+            }
+        }
+        if failed is .Some(_) { break }
+        if c.handshake_done { break }
+        // Wait for readiness.
+        let now = std.sys.Clock.now()
+        if timeout_ms > 0 && now >= deadline {
+            failed = Option.Some("TLS handshake timed out")
+            break
+        }
+        let want = if do_out_pending(c) > 0 {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        if want != mut_interest {
+            let ok = try {
+                std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: 1u64 }, want)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok { mut_interest = want }
+        }
+        let wait_ns: Option<u64> = if timeout_ms <= 0 { Option.None } else {
+            let left = if deadline > now { deadline - now } else { 0 }
+            Option.Some(left)
+        }
+        let n_ev = try {
+            std.sys.Poll.wait(mut poll, mut evs, wait_ns)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n_ev == 0 { continue }
+        let readable = false
+        let writable = false
+        for i in 0..evs.len() {
+            if evs[i].readable { readable = true }
+            if evs[i].writable { writable = true }
+        }
+        let _ = writable
+        if readable {
+            c.rx.clear()
+            let f = std.os.from_raw(raw)
+            let got: Result<u64, i32> = try {
+                let n = std.sys.Net.recv_upto(f, mut c.rx, 65_536)?
+                Result.Ok(n)
+            } catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { Result.Err(0i32) } else { Result.Err(-1i32) },
+            }
+            let _ = std.os.into_raw(move f)
+            match got {
+                .Ok(0) => failed = Option.Some("connection closed during TLS handshake"),
+                .Ok(n) => {
+                    let r = do_out_handshake_feed(mut ctx, mut c, c.rx.view_of()[0..n])
+                    if r < 0 { failed = Option.Some("TLS handshake failed: ${pulse.ossl.Crypto.error_text(o)}") }
+                },
+                .Err(0) => {},
+                .Err(_) => failed = Option.Some("socket error while reading handshake"),
+            }
+        }
+    }
+    let _ = try {
+        std.sys.Poll.deregister(mut poll, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    match failed {
+        .Some(msg) => .Err(msg),
+        .None => if c.handshake_done { .Ok(()) } else { .Err("TLS handshake did not finish") },
+    }
 }

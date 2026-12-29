@@ -58,7 +58,7 @@ priv fn serve_uring(
     while !stopped {
         let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() { 0 } else { 1 }
         if !timer_set {
-            let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now())
+            let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on() || ctx.tls.handshakes > 0, next_sweep, next_sync, std.sys.Clock.now())
             let capped = if ctx.next_wake() != 0 {
                 let wall_ms = std.sys.Clock.wall().ns / 1_000_000
                 cap_blocked_timeout(base, ctx, wall_ms)
@@ -223,14 +223,26 @@ priv fn hear(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx, tls_paused: bool) 
 
 /// Registers an accepted fd, after refusal, TLS setup and session creation. False when refused or failed.
 priv fn take_conn(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, ring: std.sys.Uring, fd: i32, e: u64, client_count: u64, now_ms: i64) -> bool needs { std.sys.Net, std.os.Libc, pulse.tls.Ops } {
+    let deny_tls = false
     if refusal(mut ctx, fd, client_count, ctx.ears[e].unix) is .Some(why) {
-        reject_client(fd, why)
-        return false
+        if ctx.ears[e].tls {
+            if why.starts_with("-ERR max") {
+                close_raw(fd)
+                return false
+            }
+            deny_tls = true
+        } else {
+            reject_client(fd, why)
+            return false
+        }
     }
     let tls_idx: u32 = 0
     if ctx.ears[e].tls {
         match pulse.tls.Ops.alloc_server(mut ctx, now_ms) {
-            .Ok(i) => tls_idx = i,
+            .Ok(i) => {
+                tls_idx = i
+                if deny_tls { pulse.tls.Ops.mark_protected(mut ctx, tls_idx) }
+            },
             .Err(_) => { close_raw(fd); return false },
         }
     }
@@ -272,6 +284,12 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
                 let added = r.inbox.len() - before
                 if added > 0 { count_read(mut r, added) } else { r.session.traffic.reads += 1 }
                 ring.recycle_buf(buf)
+                if pulse.tls.Ops.take_protected(mut ctx, r.tls) {
+                    r.outbox.push_str(PROTECTED)
+                    r.eof = true
+                    r.closing = true
+                    return
+                }
                 match io {
                     .Failed => { tls_fail_uring(mut ctx, mut r); return },
                     .Closed => {
