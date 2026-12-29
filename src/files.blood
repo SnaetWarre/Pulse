@@ -129,6 +129,11 @@ fn replace(path: str, text: [u8], id: i32) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+/// Writes the number of this process to `path`. False if that fails.
+pub fn note_id(path: str, id: i32) -> bool needs { std.sys.Fs } {
+    try { write(path, std.bytes.of_str("$id\n"))?; true } catch { std.sys.IoError { .. } => false }
+}
+
 fn write(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move fd)

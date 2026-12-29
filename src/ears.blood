@@ -24,10 +24,16 @@ pub service Sockets {
     fn tcp(ip: std.sys.IpAddr, port: u16, backlog: i32) -> (i32, u16) fails { std.sys.IoError };
     /// Closes a socket. Its address is free at once, even if the kernel still waits on it for us.
     fn stop(fd: i32);
+    /// Has the system ask clients that are silent for so many seconds whether they still exist.
+    fn keep_alive(fd: i32, seconds: i32);
 }
 
 const IPPROTO_IPV6: i32 = 41
 const IPV6_V6ONLY: i32 = if std.os.linux() { 26 } else { 27 }
+const SO_KEEPALIVE: i32 = 9
+const TCP_KEEPIDLE: i32 = 4
+const TCP_KEEPINTVL: i32 = 5
+const TCP_KEEPCNT: i32 = 6
 
 pub layer Host: Sockets needs { std.os.Libc } {
     fn tcp(ip: std.sys.IpAddr, port: u16, backlog: i32) -> (i32, u16) fails { std.sys.IoError } {
@@ -55,6 +61,18 @@ pub layer Host: Sockets needs { std.os.Libc } {
     fn stop(fd: i32) {
         let _ = std.os.Libc.shutdown(fd, 2) ?? 0
         std.os.close_quiet(std.os.from_raw(fd))
+    }
+    fn keep_alive(fd: i32, seconds: i32) {
+        // On Linux clients inherit this from the socket that they came through.
+        let f = std.os.from_raw(fd)
+        std.os.set_option(f, std.os.SOL_SOCKET, SO_KEEPALIVE, if seconds > 0 { 1 } else { 0 }) ?? ()
+        if seconds > 0 && std.os.linux() {
+            let again = seconds / 3
+            for (name, value) in [(TCP_KEEPIDLE, seconds), (TCP_KEEPINTVL, if again > 0 { again } else { 1 }), (TCP_KEEPCNT, 3)] {
+                std.os.set_option(f, std.os.IPPROTO_TCP, name, value) ?? ()
+            }
+        }
+        let _ = std.os.into_raw(move f)
     }
 }
 
@@ -89,6 +107,7 @@ pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, any: bool
             if kept[j] == 0 && ctx.ears[i].place == place(wanted[j].1, port) {
                 kept[j] = ctx.ears[i].id
                 stays = true
+                Sockets.keep_alive(ctx.ears[i].fd, ctx.config_u64(b"tcp-keepalive").to_i32())
             }
         }
         if stays { i += 1; continue }
@@ -142,6 +161,7 @@ fn stop(mut ctx: pulse.ctx.Ctx, i: u64) needs { Sockets } {
 fn open(mut ctx: pulse.ctx.Ctx, word: str, ip: std.sys.IpAddr, mut port: u16) -> u64 needs { Sockets } fails { std.sys.IoError } {
     let (fd, got) = Sockets.tcp(ip, port, backlog(ctx))?
     port = got
+    Sockets.keep_alive(fd, ctx.config_u64(b"tcp-keepalive").to_i32())
     add(mut ctx, Ear { id: 0, fd, word: word.clone(), place: place(ip, got) })
 }
 

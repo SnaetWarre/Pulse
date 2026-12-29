@@ -225,6 +225,7 @@ priv layer FakePoll: std.sys.Poll needs { Kernel } {
 layer NoEars: pulse.ears.Sockets {
     fn tcp(_ip: std.sys.IpAddr, _port: u16, _backlog: i32) -> (i32, u16) fails { std.sys.IoError } { fail unused() }
     fn stop(_fd: i32) {}
+    fn keep_alive(_fd: i32, _seconds: i32) {}
 }
 
 priv layer FakeNet: std.sys.Net needs { Kernel } {

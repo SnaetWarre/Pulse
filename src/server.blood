@@ -17,8 +17,6 @@ priv struct Limits {
     run: u64 = 262_144
     /// Input a paused client may still buffer. A blocked one that sends more is cut off.
     input: u64 = pulse.resp.MAX_REQUEST
-    /// Messages a subscriber may fall behind before it is cut off.
-    behind: u64 = 33_554_432
 }
 priv const SWEEP_NS: u64 = 100_000_000
 /// How soon the next sweep comes when the last one could not finish, and how many keys one removes.
@@ -179,6 +177,12 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     open_ears(mut ctx, cfg)?
     defer close_ears(mut ctx)
     let _ = ctx.config_set(b"port", "${ctx.port}")
+    let pid_file = ctx.config_get(b"pidfile") ?? ""
+    if pid_file.len > 0 {
+        pid_file = pulse.config.absolute(pid_file, ctx.process.dir)
+        if !pulse.files.note_id(pid_file, ctx.process.id) { std.sys.Stdio.eprintln("pulse: can't write $pid_file") }
+    }
+    defer drop_file(pid_file)
     let idle = pulse.config.idle(cfg)
     if idle.len > 0 { std.sys.Stdio.eprintln("pulse: these settings have no effect yet: $idle") }
 
@@ -208,7 +212,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
 
     while true {
         if ctx.ears_news { watch_ears(mut poll, mut ctx) }
-        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx), next_sweep, next_sync, std.sys.Clock.now()) }
+        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -229,6 +233,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             retry_ears(mut ctx)
+            pulse.bounds.tend(mut ctx)
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
@@ -479,6 +484,9 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
     sync_interest(mut poll, mut c, lim)
 }
 
+/// Fewer replies than this are never too many.
+priv const SMALL: u64 = 4096
+
 /// Runs the commands in `inbox`, up to the end of the client's turn.
 priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if !c.yielded { c.turn_from = c.parser.start }
@@ -486,6 +494,10 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
     run_inbox(mut c, mut ctx, now, lim)
+    if !c.closing && !c.dropped && unsent(c) > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, unsent(c)) { drop_client(mut c) }
+    // While it is paused or yields, the rest of its input may be commands that wait for their turn.
+    let asked = if c.paused || c.yielded { 0 } else { c.inbox.len() - c.parser.start }
+    if !c.closing && !c.dropped && asked + c.session.traffic.queued > ctx.bounds.query { ctx.bounds.cut_query += 1; drop_client(mut c) }
     record(mut c, mut ctx, true)
     if c.eof && !c.paused && !c.yielded { c.closing = true }
 }
@@ -509,7 +521,7 @@ priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, reque
 priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
-    c.session.traffic.output = if c.paused || c.write_wanted || c.sending { unsent(c) + c.in_flight } else { 0 }
+    c.session.traffic.output = if c.paused || c.write_wanted || c.sending || unsent(c) > 0 || c.in_flight > 0 { unsent(c) + c.in_flight } else { 0 }
     c.session.traffic.output_cap = c.outbox.cap()
     ctx.note(c.session, active)
 }
@@ -865,6 +877,8 @@ priv fn open_ears(mut ctx: pulse.ctx.Ctx, cfg: pulse.config.Start) needs { std.o
     if ctx.ears.len() == 0 { fail pulse.config.Fault { text: "Configured to not listen anywhere, exiting." } }
 }
 
+priv fn drop_file(path: str) needs { std.sys.Fs } { if path.len > 0 { std.sys.Fs.remove(path) ?? () } }
+
 priv fn close_ears(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.sys.Net } {
     for e in ctx.ears {
         close_raw(e.fd)
@@ -1153,9 +1167,8 @@ priv fn deliver(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>
 
 /// Sees to a client that just got something it didn't ask for now.
 priv fn pushed(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, lim: Limits) {
-    // Only subscribers and clients with MONITOR have a limit. Any other client may be reading a large reply.
-    if unsent(c) + c.in_flight > lim.behind && (c.session.monitor || ctx.is_subscriber(c.session.slot)) { drop_client(mut c) }
-    if c.sending || c.write_wanted { record(mut c, mut ctx, false) }
+    if !c.closing && !c.dropped && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, unsent(c) + c.in_flight) { drop_client(mut c) }
+    if c.sending || c.write_wanted || ctx.bounds.watching() { record(mut c, mut ctx, false) }
     queue_send(mut list, mut c)
 }
 

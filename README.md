@@ -175,13 +175,13 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - If writing the append-only file fails, for example because the disk is full, Pulse stops.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
-- The commands queued by `MULTI` have no size limit.
+- The commands queued by `MULTI` can take up to `client-query-buffer-limit`, 1 GiB unless you set it.
 - The append-only file does not mark where a transaction starts and ends. If a crash cuts off the end of the file inside one, the restart brings back the first part of that transaction.
-- A subscriber, or a client with `MONITOR`, that falls more than 32 MiB behind is disconnected.
+- A subscriber that falls more than 32 MiB behind, or more than 8 MiB for a minute, is disconnected, as `client-output-buffer-limit` says. So is a client with `MONITOR` after 32 MiB.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
 - Pulse reads only its own append-only files, not Redis's.
-- A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 7.0.15 did the same in our test.
+- A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 8.12.2 did the same in our test.
 
 ## Development
 
