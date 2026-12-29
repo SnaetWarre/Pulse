@@ -61,7 +61,7 @@ CMP_SHAPE_HOTKEYS = harness.shape("fuzz hotkeys stats contain wall-clock times")
 CMP_SHAPE_VINFO = harness.shape("fuzz vector info exposes random HNSW levels")
 CMP_SHAPE_VLINKS = harness.shape(
     "fuzz vector links depend on random HNSW construction", ignore_lengths=True)
-CMP_SHAPE_VRAND = harness.picks(MEMBERS + ["9223372036854775808"], "fuzz VRANDMEMBER returns random members", repeats=True)
+CMP_SHAPE_VRAND = harness.picks(MEMBERS + ["abc", "9223372036854775808"], "fuzz VRANDMEMBER returns random members", repeats=True)
 CMP_NEAR_IDLE = harness.near(1, "fuzz OBJECT IDLETIME clock may tick")
 CMP_NEAR_TTL = harness.near(1, "fuzz TTL clock may tick between servers")
 
@@ -1102,7 +1102,7 @@ GENERATORS = {
     "scripting": gen_scripting, "acl": gen_acl, "client": gen_client,
     "config": gen_config, "command": gen_command, "server": gen_server,
     "persistence": gen_persistence, "replication": gen_replication,
-    "cluster": gen_cluster, "module": gen_module,
+    "cluster": gen_cluster, "module": gen_module, "vector": gen_module,
 }
 
 

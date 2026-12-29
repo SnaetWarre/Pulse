@@ -255,6 +255,13 @@ fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     if dest_db == ctx.db.active && src.eq(dst) {
         return pulse.cmd.fail_with(mut out, "ERR source and destination objects are the same")
     }
+    if !replace && ctx.db.kind_in(dest_db, dst, now) is .Some(_) {
+        pulse.resp.integer(mut out, 0)
+        return .Continue
+    }
+    if ctx.db.kind_of(src, now) == .Some(.Vector) {
+        return pulse.cmd.fail_with(mut out, "ERR not supported for this module key")
+    }
     let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_in(dest_db, dst, now) } else { .None }
     let res = ctx.db.copy_key(src, dst, dest_db, replace, now)
     match res {

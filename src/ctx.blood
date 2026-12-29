@@ -322,6 +322,8 @@ pub struct Ctx {
     pub zset_max_value: u64 = 64
     /// The `array-` settings.
     pub shape: pulse.array.Shape = pulse.array.Shape {}
+    /// Next vset-uid handed to a newly created vector set.
+    pub next_vset_uid: u64 = 0
     /// State of `rand`.
     rng: u64 = 0
     pub db: pulse.db.Db

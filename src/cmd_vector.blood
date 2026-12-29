@@ -1,6 +1,747 @@
-/// Vector-set commands. None exists yet.
+/// Vector-set commands.
 namespace pulse.cmd_vector
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_VADD => vadd(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VREM => vrem(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VCARD => vcard(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VDIM => vdim(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VEMB => vemb(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VINFO => vinfo(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VLINKS => vlinks(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VRANGE => vrange(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VRANDMEMBER => vrandmember(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VISMEMBER => vismember(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VSETATTR => vsetattr(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VGETATTR => vgetattr(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_VSIM => vsim(mut ctx, ses, p, buf, now, mut out)?,
+        _ => return .None,
+    })
+}
+
+fn found(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
+    ctx.db.look(k, .Vector, now)?
+}
+
+fn float_reply(mut out: std.bytes.Bytes, resp: u8, x: f64) {
+    let text: str = ""
+    pulse.num.push_double(mut text, x)
+    pulse.resp.double(mut out, resp, std.bytes.of_str(text))
+}
+
+fn fail_dim(mut out: std.bytes.Bytes, got: u64, has: u64) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR Vector dimension mismatch - got ")
+    b.push_i64(got.to_i64())
+    b.push_str(" but set has ")
+    b.push_i64(has.to_i64())
+    pulse.cmd.fail_with(mut out, b.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// VADD
+
+fn parse_vec_values(p: pulse.resp.Parser, buf: [u8], start: u64, n: u64) -> Option<Vec<f32>> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let .Some(x) = pulse.num.parse_double(p.arg(buf, start + i)) else { return .None }
+        out.push(x.to_f32())
+        i += 1
+    }
+    .Some(move out)
+}
+
+fn parse_fp32(blob: [u8]) -> Option<Vec<f32>> {
+    if blob.len() == 0 || blob.len() % 4 != 0 { return .None }
+    let n = blob.len() / 4
+    if n > pulse.vector.MAX_DIM { return .None }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(blob, i * 4)))
+        i += 1
+    }
+    .Some(move out)
+}
+
+fn vadd(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 1)
+    let idx: u64 = 2
+    let have_reduce = false
+    let reduce_dim: u64 = 0
+    if idx < argc && pulse.ctx.eq_ci(p.arg(buf, idx), "reduce") {
+        if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid vector specification") }
+        let .Some(r) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        if r <= 0i64 || r.to_u64() > pulse.vector.MAX_DIM {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        reduce_dim = r.to_u64()
+        have_reduce = true
+        idx += 2u64
+    }
+    if idx >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid vector specification") }
+    let fmt = p.arg(buf, idx)
+    let input: Vec<f32> = []
+    if pulse.ctx.eq_ci(fmt, "fp32") {
+        if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid vector specification") }
+        let .Some(v) = parse_fp32(p.arg(buf, idx + 1u64)) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        input = move v
+        idx += 2u64
+    } else if pulse.ctx.eq_ci(fmt, "values") {
+        if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid vector specification") }
+        let .Some(n) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        if n <= 0i64 || n.to_u64() > pulse.vector.MAX_DIM {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        let count = n.to_u64()
+        // Need count values plus the element. Parse the values before noticing a missing element:
+        // Redis reports an unconvertible value as an invalid vector first.
+        if idx + 2u64 + count > argc {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        let .Some(v) = parse_vec_values(p, buf, idx + 2u64, count) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        input = move v
+        idx += 2u64 + count
+    } else {
+        return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+    }
+    if idx >= argc { return pulse.cmd.reply_arity(mut out, "VADD") }
+    let element = p.arg(buf, idx)
+    idx += 1u64
+    let req_quant: Option<u8> = .None
+    let m_opt: Option<u64> = .None
+    let ef: u64 = 200
+    let has_attrs = false
+    let attrs: [u8] = b""
+    while idx < argc {
+        let w = p.arg(buf, idx)
+        if pulse.ctx.eq_ci(w, "cas") { idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "noquant") { req_quant = .Some(pulse.vector.Q_F32); idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "q8") { req_quant = .Some(pulse.vector.Q_Q8); idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "bin") { req_quant = .Some(pulse.vector.Q_BIN); idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "ef") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid option after element") }
+            let .Some(x) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR invalid EF")
+            }
+            if x <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid EF") }
+            ef = x.to_u64()
+            idx += 2u64
+        } else if pulse.ctx.eq_ci(w, "m") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid option after element") }
+            let .Some(x) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR invalid M")
+            }
+            if x < pulse.vector.MIN_M.to_i64() || x.to_u64() > pulse.vector.MAX_M {
+                return pulse.cmd.fail_with(mut out, "ERR invalid M")
+            }
+            m_opt = .Some(x.to_u64())
+            idx += 2u64
+        } else if pulse.ctx.eq_ci(w, "setattr") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid option after element") }
+            has_attrs = true
+            attrs = p.arg(buf, idx + 1u64)
+            idx += 2u64
+        } else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid option after element")
+        }
+    }
+    let src_dim = input.len()
+    if have_reduce && reduce_dim > src_dim {
+        return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+    }
+    let maybe = found(mut ctx, k, now)?
+    if maybe is .Some(f) {
+        let vs = ctx.db.vectors.at[f.id]
+        let want_q: u8 = if req_quant is .Some(q) { q } else { pulse.vector.Q_Q8 }
+        if want_q != vs.quant {
+            return pulse.cmd.fail_with(mut out, "ERR asked quantization mismatch with existing vector set")
+        }
+        let req_m = if m_opt is .Some(x) { x } else { 16u64 }
+        if req_m != vs.m {
+            return pulse.cmd.fail_with(mut out, "ERR asked M value mismatch with existing vector set")
+        }
+        if vs.input_dim == 0 {
+            if src_dim != vs.dim { return fail_dim(mut out, src_dim, vs.dim) }
+            if have_reduce {
+                return pulse.cmd.fail_with(mut out, "ERR cannot add projection to existing set without projection")
+            }
+        } else {
+            if !have_reduce || reduce_dim != vs.dim {
+                return fail_dim(mut out, src_dim, vs.dim)
+            }
+            if src_dim != vs.input_dim {
+                let b = std.bytes.Bytes.new()
+                b.push_str("ERR Input dimension mismatch for projection - got ")
+                b.push_i64(src_dim.to_i64())
+                b.push_str(" but projection expects ")
+                b.push_i64(vs.input_dim.to_i64())
+                return pulse.cmd.fail_with(mut out, b.view_of())
+            }
+        }
+        let was_new = pulse.vector.add(mut ctx.db.vectors.at[f.id], element, attrs, has_attrs, input.view_of(), ef)
+        ctx.db.watch_size(.Vector, f.id)
+        ctx.changed(k)
+        pulse.resp.boolean(mut out, ses.resp, was_new)
+        return .Continue
+    }
+    let quant: u8 = if req_quant is .Some(q) { q } else { pulse.vector.Q_Q8 }
+    let m: u64 = if m_opt is .Some(x) { x } else { 16u64 }
+    let out_dim = if have_reduce { reduce_dim } else { src_dim }
+    let proj_in = if have_reduce { src_dim } else { 0u64 }
+    let uid = ctx.next_vset_uid
+    ctx.next_vset_uid += 1
+    let key = ctx.db.dict_key()
+    let f = ctx.db.make(k, .Vector, now)?
+    ctx.db.vectors.at[f.id] = pulse.vector.new(key, uid, out_dim, proj_in, m, quant)
+    let _ = pulse.vector.add(mut ctx.db.vectors.at[f.id], element, attrs, has_attrs, input.view_of(), ef)
+    ctx.db.watch_size(.Vector, f.id)
+    ctx.changed(k)
+    pulse.resp.boolean(mut out, ses.resp, true)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VREM, VCARD, VDIM, VISMEMBER
+
+fn vrem(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    let .Some(f) = found(mut ctx, k, now)? else {
+        pulse.resp.boolean(mut out, ses.resp, false)
+        return .Continue
+    }
+    let element = p.arg(buf, 2)
+    let removed = pulse.vector.remove(mut ctx.db.vectors.at[f.id], element)
+    if removed {
+        if ctx.db.vectors.at[f.id].count == 0 { ctx.db.drop_found(f) }
+        ctx.db.watch_size(.Vector, f.id)
+        ctx.changed(k)
+    } else {
+        // Redis still counts a write attempt on an existing key for WATCH.
+        ctx.changed(k)
+    }
+    pulse.resp.boolean(mut out, ses.resp, removed)
+    .Continue
+}
+
+fn vcard(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.integer(mut out, 0)
+        return .Continue
+    }
+    pulse.resp.integer(mut out, ctx.db.vectors.at[f.id].count.to_i64())
+    .Continue
+}
+
+fn vdim(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        return pulse.cmd.fail_with(mut out, "ERR key does not exist")
+    }
+    pulse.resp.integer(mut out, ctx.db.vectors.at[f.id].dim.to_i64())
+    .Continue
+}
+
+fn vismember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.boolean(mut out, ses.resp, false)
+        return .Continue
+    }
+    let yes = pulse.vector.index_of(ctx.db.vectors.at[f.id], p.arg(buf, 2)) is .Some(_)
+    pulse.resp.boolean(mut out, ses.resp, yes)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VEMB
+
+fn vemb(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let raw = false
+    let a: u64 = 3u64
+    while a < argc {
+        if !pulse.ctx.eq_ci(p.arg(buf, a), "raw") { return pulse.cmd.fail_with(mut out, "ERR invalid option") }
+        raw = true
+        a += 1u64
+    }
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let .Some(slot) = pulse.vector.index_of(ctx.db.vectors.at[f.id], p.arg(buf, 2)) else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let vs = ctx.db.vectors.at[f.id]
+    if raw {
+        let node = vs.nodes[slot.to_u64()]
+        if vs.quant == pulse.vector.Q_Q8 {
+            pulse.resp.array(mut out, 4u64)
+            pulse.resp.simple(mut out, b"int8")
+            let blob = pulse.vector.raw_bytes(vs, slot)
+            pulse.resp.bulk(mut out, blob.view_of())
+            float_reply(mut out, ses.resp, node.norm.to_f64())
+            float_reply(mut out, ses.resp, node.range.to_f64())
+        } else if vs.quant == pulse.vector.Q_F32 {
+            pulse.resp.array(mut out, 3u64)
+            pulse.resp.simple(mut out, b"f32")
+            let blob = pulse.vector.raw_bytes(vs, slot)
+            pulse.resp.bulk(mut out, blob.view_of())
+            float_reply(mut out, ses.resp, node.norm.to_f64())
+        } else {
+            pulse.resp.array(mut out, 3u64)
+            pulse.resp.simple(mut out, b"bin")
+            let blob = pulse.vector.raw_bytes(vs, slot)
+            pulse.resp.bulk(mut out, blob.view_of())
+            float_reply(mut out, ses.resp, node.norm.to_f64())
+        }
+        return .Continue
+    }
+    let vals = pulse.vector.export_vector(vs, slot)
+    pulse.resp.array(mut out, vals.len())
+    for x in vals { float_reply(mut out, ses.resp, x) }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VINFO
+
+fn field_int(mut out: std.bytes.Bytes, name: [u8], n: u64) {
+    pulse.resp.simple(mut out, name)
+    pulse.resp.integer(mut out, n.to_i64())
+}
+
+fn field_text(mut out: std.bytes.Bytes, name: [u8], value: [u8]) {
+    pulse.resp.simple(mut out, name)
+    pulse.resp.simple(mut out, value)
+}
+
+fn vinfo(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.null_array_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let vs = ctx.db.vectors.at[f.id]
+    pulse.resp.map(mut out, ses.resp, 9u64)
+    field_text(mut out, b"quant-type", std.bytes.of_str(pulse.vector.quant_name(vs.quant)))
+    field_int(mut out, b"hnsw-m", vs.m)
+    field_int(mut out, b"vector-dim", vs.dim)
+    field_int(mut out, b"projection-input-dim", vs.input_dim)
+    field_int(mut out, b"size", vs.count)
+    field_int(mut out, b"max-level", vs.max_level.to_u64())
+    field_int(mut out, b"attributes-count", vs.attrs_count)
+    field_int(mut out, b"vset-uid", vs.uid)
+    field_int(mut out, b"hnsw-max-node-uid", vs.last_node_uid.to_u64())
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VLINKS
+
+fn vlinks(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let withscores = false
+    if argc == 4u64 {
+        if !pulse.ctx.eq_ci(p.arg(buf, 3), "withscores") { return pulse.cmd.reply_arity(mut out, "VLINKS") }
+        withscores = true
+    } else if argc != 3u64 {
+        return pulse.cmd.reply_arity(mut out, "VLINKS")
+    }
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let .Some(slot) = pulse.vector.index_of(ctx.db.vectors.at[f.id], p.arg(buf, 2)) else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let vs = ctx.db.vectors.at[f.id]
+    let layers = pulse.vector.neighbors(vs, slot)
+    let q = pulse.vector.query_from_element(vs, slot)
+    pulse.resp.array(mut out, layers.len())
+    for layer in layers {
+        if withscores && ses.resp >= 3u8 {
+            pulse.resp.map(mut out, ses.resp, layer.len())
+            for nb in layer {
+                pulse.resp.bulk(mut out, vs.nodes[nb.to_u64()].name.view_of())
+                float_reply(mut out, ses.resp, pulse.vector.score_query(vs, q, nb))
+            }
+        } else if withscores {
+            pulse.resp.array(mut out, layer.len() * 2u64)
+            for nb in layer {
+                pulse.resp.bulk(mut out, vs.nodes[nb.to_u64()].name.view_of())
+                float_reply(mut out, ses.resp, pulse.vector.score_query(vs, q, nb))
+            }
+        } else {
+            pulse.resp.array(mut out, layer.len())
+            for nb in layer {
+                pulse.resp.bulk(mut out, vs.nodes[nb.to_u64()].name.view_of())
+            }
+        }
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VRANGE
+
+fn range_start(s: [u8], mut out: std.bytes.Bytes) -> Option<(Vec<u8>, bool)> {
+    if s.len == 1u64 && s[0] == '-' { return .Some((Vec.with_capacity(0), true)) }
+    if s.len >= 2u64 && (s[0] == '[' || s[0] == '(') {
+        return .Some((s[1..s.len].to_vec(), s[0] == '['))
+    }
+    pulse.resp.error(mut out, "ERR invalid start range format")
     .None
+}
+
+fn range_end(s: [u8], mut out: std.bytes.Bytes) -> Option<(Vec<u8>, bool)> {
+    if s.len == 1u64 && s[0] == '+' { return .Some((Vec.with_capacity(0), true)) }
+    if s.len >= 2u64 && (s[0] == '[' || s[0] == '(') {
+        return .Some((s[1..s.len].to_vec(), s[0] == '['))
+    }
+    pulse.resp.error(mut out, "ERR invalid end range format")
+    .None
+}
+
+fn vrange(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    if argc > 5u64 { return pulse.cmd.reply_arity(mut out, "VRANGE") }
+    let start_arg = p.arg(buf, 2)
+    let end_arg = p.arg(buf, 3)
+    let start_min = start_arg.len == 1u64 && start_arg[0] == '-'
+    let end_max = end_arg.len == 1u64 && end_arg[0] == '+'
+    let limit: u64 = 0
+    let has_limit = argc == 5u64
+    if has_limit {
+        let .Some(n) = pulse.cmd.parse_int(p.arg(buf, 4)) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid COUNT value")
+        }
+        if n > 0i64 { limit = n.to_u64() } else if n == 0i64 { limit = 0 } else { limit = std.u64.MAX }
+    }
+    let bad_special = (start_arg.len == 1u64 && start_arg[0] == '+') || (end_arg.len == 1u64 && end_arg[0] == '-')
+    if bad_special {
+        return pulse.cmd.fail_with(mut out, "ERR '-' can only be used as first argument, '+' only as second")
+    }
+    let .Some((sbytes, s_incl)) = range_start(start_arg, mut out) else { return .Continue }
+    let .Some((ebytes, e_incl)) = range_end(end_arg, mut out) else { return .Continue }
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    if has_limit && limit == 0u64 {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    let vs = ctx.db.vectors.at[f.id]
+    let z = vs.sorted
+    let start_rank: u64 = if start_min { 0u64 } else { z.lower_bound_key(0.0f64, sbytes.view_of()) }
+    let n = z.len()
+    let hits: Vec<Vec<u8>> = []
+    let r = start_rank
+    let c = z.cursor_at(r)
+    if c is .Some(ct) {
+        let cur = ct
+        loop {
+            let .Some(pair) = cur.next(z) else { break }
+            let member = pair.1
+            let is_start = start_min || !member.eq(sbytes.view_of())
+            if !is_start && !s_incl {
+                // Skip an entry equal to an exclusive start.
+            } else {
+                if !end_max {
+                    let ord = std.bytes.cmp(member, ebytes.view_of())
+                    if ord == .Greater || (ord == .Equal && !e_incl) { break }
+                }
+                hits.push(member.to_vec())
+                if has_limit && hits.len() >= limit { break }
+            }
+        }
+    }
+    let _ = n
+    pulse.resp.array(mut out, hits.len())
+    for m in hits { pulse.resp.bulk(mut out, m.view_of()) }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VRANDMEMBER
+
+fn vrandmember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    if argc > 3u64 { return pulse.cmd.reply_arity(mut out, "VRANDMEMBER") }
+    let has_count = argc == 3u64
+    let count: i64 = 0
+    if has_count {
+        let .Some(c) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+            return pulse.cmd.fail_with(mut out, "ERR COUNT value is not an integer")
+        }
+        if c == std.i64.MIN { return pulse.cmd.fail_with(mut out, "ERR COUNT value is out of range") }
+        count = c
+    }
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        if has_count { pulse.resp.array(mut out, 0u64) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+        return .Continue
+    }
+    if !has_count {
+        let n = ctx.db.vectors.at[f.id].elements.len()
+        if n == 0 {
+            pulse.resp.null_bulk_resp(mut out, ses.resp)
+            return .Continue
+        }
+        let at = ctx.rand() % n
+        let (name, _) = ctx.db.vectors.at[f.id].elements.at(at)
+        pulse.resp.bulk(mut out, name)
+        return .Continue
+    }
+    if count == 0i64 {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    let n = ctx.db.vectors.at[f.id].elements.len()
+    let .Some(picks) = pulse.cmd.random_picks(mut ctx, n, count) else {
+        return pulse.cmd.fail_with(mut out, "ERR COUNT value is out of range")
+    }
+    pulse.resp.array(mut out, picks.len())
+    for i in picks {
+        let (name, _) = ctx.db.vectors.at[f.id].elements.at(i)
+        pulse.resp.bulk(mut out, name)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VSETATTR, VGETATTR
+
+fn vsetattr(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    let .Some(f) = found(mut ctx, k, now)? else {
+        pulse.resp.boolean(mut out, ses.resp, false)
+        return .Continue
+    }
+    let ok = pulse.vector.set_attrs(mut ctx.db.vectors.at[f.id], p.arg(buf, 2), p.arg(buf, 3))
+    if ok {
+        ctx.db.watch_size(.Vector, f.id)
+        ctx.changed(k)
+    } else {
+        ctx.changed(k)
+    }
+    pulse.resp.boolean(mut out, ses.resp, ok)
+    .Continue
+}
+
+fn vgetattr(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let .Some(slot) = pulse.vector.index_of(ctx.db.vectors.at[f.id], p.arg(buf, 2)) else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let attrs = ctx.db.vectors.at[f.id].nodes[slot.to_u64()].attrs
+    if attrs.len() == 0 {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+    } else {
+        pulse.resp.bulk(mut out, attrs.view_of())
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// VSIM
+
+fn reply_attrib(mut out: std.bytes.Bytes, resp: u8, vs: pulse.vector.VectorSet, slot: u32) {
+    let attrs = vs.nodes[slot.to_u64()].attrs
+    if attrs.len() == 0 { pulse.resp.null_bulk_resp(mut out, resp) } else { pulse.resp.bulk(mut out, attrs.view_of()) }
+}
+
+fn vsim(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let .Some(f) = found(mut ctx, p.arg(buf, 1), now)? else {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    let vs = ctx.db.vectors.at[f.id]
+    let kind = p.arg(buf, 2)
+    let idx: u64 = 3
+    let ele_slot: Option<u32> = .None
+    let input: Vec<f32> = []
+    let idxs_ele = false
+    if pulse.ctx.eq_ci(kind, "ele") {
+        if idx >= argc { return pulse.cmd.reply_arity(mut out, "VSIM") }
+        let .Some(slot) = pulse.vector.index_of(vs, p.arg(buf, idx)) else {
+            return pulse.cmd.fail_with(mut out, "ERR element not found in set")
+        }
+        ele_slot = .Some(slot)
+        idxs_ele = true
+        idx += 1u64
+    } else if pulse.ctx.eq_ci(kind, "values") {
+        if idx >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid vector specification") }
+        let .Some(n) = pulse.cmd.parse_int(p.arg(buf, idx)) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        if n <= 0i64 || n.to_u64() > pulse.vector.MAX_DIM {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        let count = n.to_u64()
+        if idx + 1u64 + count > argc {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        let .Some(v) = parse_vec_values(p, buf, idx + 1u64, count) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        input = move v
+        idx += 1u64 + count
+    } else if pulse.ctx.eq_ci(kind, "fp32") {
+        if idx >= argc { return pulse.cmd.fail_with(mut out, "ERR invalid vector specification") }
+        let .Some(v) = parse_fp32(p.arg(buf, idx)) else {
+            return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+        }
+        input = move v
+        idx += 1u64
+    } else {
+        return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
+    }
+    let withscores = false
+    let withattribs = false
+    let truth = false
+    let count: u64 = 10
+    let epsilon: f64 = -1.0
+    let ef: u64 = 50
+    let filter_ef: u64 = 0
+    let filter_on = false
+    let prog = pulse.vfilter.Program { ok: false }
+    while idx < argc {
+        let w = p.arg(buf, idx)
+        if pulse.ctx.eq_ci(w, "withscores") { withscores = true; idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "withattribs") { withattribs = true; idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "truth") { truth = true; idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "nothread") { idx += 1u64 }
+        else if pulse.ctx.eq_ci(w, "count") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR syntax error in VSIM command") }
+            let .Some(n) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR invalid COUNT")
+            }
+            if n <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid COUNT") }
+            count = n.to_u64()
+            idx += 2u64
+        } else if pulse.ctx.eq_ci(w, "epsilon") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR syntax error in VSIM command") }
+            let .Some(x) = pulse.num.parse_double(p.arg(buf, idx + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR invalid EPSILON")
+            }
+            if x <= 0.0 || std.f64.is_nan(x) { return pulse.cmd.fail_with(mut out, "ERR invalid EPSILON") }
+            epsilon = x
+            idx += 2u64
+        } else if pulse.ctx.eq_ci(w, "ef") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR syntax error in VSIM command") }
+            let .Some(n) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR invalid EF")
+            }
+            if n <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid EF") }
+            ef = n.to_u64()
+            idx += 2u64
+        } else if pulse.ctx.eq_ci(w, "filter-ef") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR syntax error in VSIM command") }
+            let .Some(n) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR invalid FILTER-EF")
+            }
+            if n <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid FILTER-EF") }
+            filter_ef = n.to_u64()
+            idx += 2u64
+        } else if pulse.ctx.eq_ci(w, "filter") {
+            if idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR syntax error in VSIM command") }
+            let expr = p.arg(buf, idx + 1u64)
+            let compiled = pulse.vfilter.compile(expr)
+            if !compiled.ok {
+                let b = std.bytes.Bytes.new()
+                b.push_str("ERR syntax error in FILTER expression near: ")
+                let at = if compiled.at <= expr.len() { compiled.at } else { expr.len() }
+                b.push_bytes(expr[at..expr.len()])
+                return pulse.cmd.fail_with(mut out, b.view_of())
+            }
+            prog = compiled
+            filter_on = true
+            idx += 2u64
+        } else {
+            return pulse.cmd.fail_with(mut out, "ERR syntax error in VSIM command")
+        }
+    }
+    let query = if idxs_ele {
+        pulse.vector.query_from_element(vs, ele_slot ?? 0u32)
+    } else {
+        let expected = pulse.vector.input_size(vs)
+        if input.len() != expected { return fail_dim(mut out, input.len(), vs.dim) }
+        pulse.vector.make_query_for(vs, input.view_of())
+    }
+    let slots: Vec<u32> = if truth || vs.count <= 1024u64 {
+        pulse.vector.search_exact(vs, query, count, epsilon, prog, filter_on)
+    } else {
+        pulse.vector.search_approx(vs, query, count, epsilon, ef, prog, filter_on, filter_ef)
+    }
+    if !withscores && !withattribs {
+        pulse.resp.array(mut out, slots.len())
+        for s in slots { pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of()) }
+        return .Continue
+    }
+    if withscores && withattribs && ses.resp >= 3u8 {
+        pulse.resp.map(mut out, ses.resp, slots.len())
+        for s in slots {
+            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
+            pulse.resp.array(mut out, 2u64)
+            float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
+            reply_attrib(mut out, ses.resp, vs, s)
+        }
+        return .Continue
+    }
+    if withscores && withattribs {
+        pulse.resp.array(mut out, slots.len() * 3u64)
+        for s in slots {
+            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
+            float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
+            reply_attrib(mut out, ses.resp, vs, s)
+        }
+        return .Continue
+    }
+    if withscores {
+        if ses.resp >= 3u8 {
+            pulse.resp.map(mut out, ses.resp, slots.len())
+            for s in slots {
+                pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
+                float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
+            }
+        } else {
+            pulse.resp.array(mut out, slots.len() * 2u64)
+            for s in slots {
+                pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
+                float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
+            }
+        }
+        return .Continue
+    }
+    // WITHATTRIBS without scores
+    if ses.resp >= 3u8 {
+        pulse.resp.map(mut out, ses.resp, slots.len())
+        for s in slots {
+            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
+            reply_attrib(mut out, ses.resp, vs, s)
+        }
+    } else {
+        pulse.resp.array(mut out, slots.len() * 2u64)
+        for s in slots {
+            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
+            reply_attrib(mut out, ses.resp, vs, s)
+        }
+    }
+    .Continue
 }

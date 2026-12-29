@@ -1,0 +1,107 @@
+namespace pulse.vector
+
+priv fn absd(x: f64) -> f64 { std.f64.abs(x) }
+
+test "quantization, projection and stored vectors" {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    let vs = new(key, 3u64, 2u64, 0u64, 16u64, Q_Q8)
+    let v: Vec<f32> = []
+    v.push(1.0f32)
+    v.push(2.0f32)
+    assert add(mut vs, b"a", b"", false, v.view_of(), 200u64)
+    assert vs.count == 1u64
+    let s = index_of(vs, b"a") ?? 0u32
+    let e = export_vector(vs, s)
+    assert absd(e[0] - 0.992125928401947) < 0.00001
+    assert absd(e[1] - 2.0) < 0.00001
+    let raw = raw_bytes(vs, s)
+    assert raw.eq(b"?\x7f")
+    let q = query_from_element(vs, s)
+    let sc = score_query(vs, q, s)
+    assert sc > 0.999 && sc <= 1.0
+    // Update keeps attributes and replaces the vector.
+    assert !add(mut vs, b"a", b"", false, v.view_of(), 200u64)
+    assert vs.count == 1u64
+    assert set_attrs(mut vs, b"a", b"{\"x\":1}")
+    assert vs.attrs_count == 1u64
+    assert !set_attrs(mut vs, b"missing", b"x")
+    assert !add(mut vs, b"a", b"", false, v.view_of(), 200u64)
+    assert node_attrs(vs, index_of(vs, b"a") ?? 0u32).eq(b"{\"x\":1}")
+    assert remove(mut vs, b"a")
+    assert vs.count == 0u64
+    assert !remove(mut vs, b"a")
+
+    // Exact Walsh-Hadamard projection: rows of signs times 1/sqrt(input).
+    let x: Vec<f32> = []
+    x.push(1.0f32); x.push(2.0f32); x.push(3.0f32); x.push(4.0f32)
+    let p = project(x.view_of(), 2u64, 4u64)
+    assert absd((p[0] - 5.0).to_f64()) < 0.00001
+    assert absd((p[1] + 1.0).to_f64()) < 0.00001
+}
+
+test "binary quantization and range" {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    let b = new(key, 4u64, 3u64, 0u64, 4u64, Q_BIN)
+    let v: Vec<f32> = []
+    v.push(1.0f32); v.push(-2.0f32); v.push(0.0f32)
+    assert add(mut b, b"a", b"", false, v.view_of(), 50u64)
+    let s = index_of(b, b"a") ?? 0u32
+    let e = export_vector(b, s)
+    assert e[0] == 1.0 && e[1] == -1.0 && e[2] == -1.0
+    assert raw_bytes(b, s).eq(b"\x01\x00\x00\x00\x00\x00\x00\x00")
+
+    let r = new(key, 5u64, 2u64, 4u64, 16u64, Q_Q8)
+    let x: Vec<f32> = []
+    x.push(2.0f32); x.push(0.0f32); x.push(0.0f32); x.push(0.0f32)
+    assert add(mut r, b"a", b"", false, x.view_of(), 50u64)
+    assert r.dim == 2u64 && r.input_dim == 4u64
+    let q = make_query_for(r, x.view_of())
+    assert score_query(r, q, index_of(r, b"a") ?? 0u32) > 0.999
+}
+
+test "HNSW search finds nearest neighbors" (seed: u64) {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    let vs = new(key, 9u64, 4u64, 0u64, 8u64, Q_F32)
+    let n: u64 = 120u64
+    let seedv = seed | 1u64
+    let raw: Vec<Vec<f32>> = []
+    let i: u64 = 0
+    while i < n {
+        let v: Vec<f32> = []
+        let d: u64 = 0
+        while d < 4u64 {
+            seedv = seedv.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let r = ((seedv >> 33) % 2001u64).to_f64() / 1000.0 - 1.0
+            v.push(r.to_f32())
+            d += 1
+        }
+        let name = pulse.num.format_i64(i.to_i64())
+        assert add(mut vs, std.bytes.of_str(name), b"", false, v.view_of(), 64u64)
+        raw.push(v)
+        i += 1
+    }
+    let hits: u64 = 0
+    let qi: u64 = 0
+    while qi < 5u64 {
+        let q = make_query_for(vs, raw[qi].view_of())
+        let exact = search_exact(vs, q, 3u64, -1.0, pulse.vfilter.Program { ok: false }, false)
+        let approx = search_approx(vs, q, 3u64, -1.0, 32u64, pulse.vfilter.Program { ok: false }, false, 0u64)
+        assert exact.len() == 3u64 && approx.len() == 3u64
+        if exact[0] == approx[0] { hits += 1u64 }
+        qi += 1u64
+    }
+    assert hits >= 4u64
+}
+
+test "dump payload has module framing" {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    let vs = new(key, 1u64, 2u64, 0u64, 16u64, Q_Q8)
+    let v: Vec<f32> = []
+    v.push(1.0f32); v.push(2.0f32)
+    let _ = add(mut vs, b"a", b"{\"x\":1}", true, v.view_of(), 50u64)
+    let out: Vec<u8> = []
+    write_dump(vs, mut out)
+    assert out.len() > 20u64
+    assert out[0] == 7u8
+    assert out[1] == 0x81u8 && out[9] == 0u8
+}

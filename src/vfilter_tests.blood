@@ -1,0 +1,56 @@
+namespace pulse.vfilter
+
+priv fn yes(expr: str, attrs: str) -> bool {
+    let p = compile(std.bytes.of_str(expr))
+    if !p.ok { return false }
+    matches(p, std.bytes.of_str(attrs))
+}
+
+test "filter expressions match Redis" {
+    let attrs = "{\"n\":null,\"x\":10,\"s\":\"hello\",\"arr\":[1,2],\"empty\":\"\",\"o\":{\"a\":1},\"e\":{},\"b\":true,\"f\":false}"
+    assert yes(".x == 10", attrs)
+    assert yes(".x == \"10\"", attrs)
+    assert yes(".x < 11", attrs)
+    assert !yes(".x > 9 and .x < 5", attrs)
+    assert yes(".s == \"hello\"", attrs)
+    assert !yes(".s == \"a\\\"b\"", attrs)
+    assert yes(".n == null", attrs)
+    assert !yes(".n == 0", attrs)
+    assert yes(".n < 1", attrs)
+    assert yes("not .n", "{\"n\":0}")
+    assert yes("not .n", attrs)
+    assert yes("1 in .arr", attrs)
+    assert yes("\"e\" in \"hello\"", attrs)
+    assert yes("1 + 2 * 3 == 7", attrs)
+    assert yes("2 ** 3 ** 2 == 512", attrs)
+    assert yes("-2 ** 2 == 4", attrs)
+    assert yes(".x == 1 or .x == 10", attrs)
+    assert yes("not .missing or 1", "{}") == false
+    assert yes("1", "not json")
+    assert !yes(".x", "not json")
+    assert yes(".b == 1 and not .f", attrs)
+    assert yes("not .o", "{\"o\":null}")
+    assert !yes("not .o", attrs)
+    assert yes(".e == 0", "{\"e\":[]}")
+    assert !yes("3 > 2 > 1", "{}")
+    assert !yes("1 / 0 == 1", attrs)
+    assert yes("null == null", attrs)
+    assert !yes("null == 0", attrs)
+    let bad = compile(std.bytes.of_str(".x == true"))
+    assert !bad.ok && bad.at == 0u64
+}
+
+test "filter expressions have depth and size limits" {
+    let deep: Vec<u8> = []
+    let i: u64 = 0
+    while i < 300u64 { deep.push_byte('('); i += 1u64 }
+    deep.push_byte('1')
+    i = 0
+    while i < 300u64 { deep.push_byte(')'); i += 1u64 }
+    let p = compile(deep.view_of())
+    assert !p.ok
+    let wide: Vec<u8> = []
+    wide.resize_u8(MAX_EXPR + 1u64, '1')
+    let q = compile(wide.view_of())
+    assert !q.ok
+}

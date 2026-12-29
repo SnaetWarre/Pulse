@@ -67,6 +67,8 @@ def find_redis8():
 
 
 def family_for(name, doc):
+    if doc.get("module") == "vectorset":
+        return "vector"
     if name == "acl" or name.startswith("acl|"):
         return "acl"
     if name == "config" or name.startswith("config|"):

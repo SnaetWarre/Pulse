@@ -106,6 +106,7 @@ pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) ->
             out.push_byte(pulse.array.DUMP_TYPE)
             ctx.db.arrays.at[id].write(mut out)
         },
+        .Vector => pulse.vector.write_dump(ctx.db.vectors.at[id], mut out),
         .Str | .Json => return false,
     }
     true
@@ -144,6 +145,7 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
     if !pulse.rdb.sealed(payload) { return pulse.cmd.fail_with(mut out, MSG_SUM) }
     if at != 0 && !absolute { at = at.checked_add(now) ?? return pulse.cmd.fail_with(mut out, "ERR invalid expire time in 'restore' command") }
     let v = try { read(ctx, payload)? } catch { pulse.rdb.Bad { .. } => return pulse.cmd.fail_with(mut out, MSG_FORMAT) }
+    if payload[0] == 7u8 { ctx.next_vset_uid += 1 }
     // Loading the log happens at time 0, when nothing has expired.
     if at != 0 && at <= now {
         // It has expired already, so all that can happen is that the old key goes.
@@ -188,6 +190,7 @@ enum Ready {
     ZSet(pulse.db.ZSet)
     Stream(pulse.stream.Stream)
     Array(pulse.array.Array)
+    Vector(pulse.vector.VectorSet)
 }
 
 /// A hash, or a set.
@@ -223,6 +226,8 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
         let a = pulse.array.Array.read(mut r, ctx.shape)?
         if r.i != payload.len() - 10 { fail pulse.rdb.Bad {} }
         Ready.Array(move a)
+    } else if kind == 7u8 {
+        Ready.Vector(read_vector(payload, key, ctx.next_vset_uid)?)
     } else { match pulse.rdb.decode_sealed(payload, key)? {
         .Str(s) => Ready.Str(s),
         .List(items) => {
@@ -262,7 +267,7 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
     } }
     // Only a stream may be empty.
     let empty = match v {
-        .Str(_) | .Stream(_) | .Array(_) => false,
+        .Str(_) | .Stream(_) | .Array(_) | .Vector(_) => false,
         .List(l) => l.items.len() == 0,
         .Hash(h) => h.map.len() == 0,
         .ZSet(z) => z.scores.len() == 0,
@@ -368,5 +373,83 @@ fn put(mut ctx: pulse.ctx.Ctx, k: [u8], move v: Ready) {
             let id = ctx.db.replace(k, .Array).id
             ctx.db.arrays.at[id] = move a
         },
+        .Vector(v) => {
+            let id = ctx.db.replace(k, .Vector).id
+            ctx.db.vectors.at[id] = move v
+            ctx.db.watch_size(.Vector, id)
+        },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vector set module payload (RDB_TYPE_MODULE_2, module id of vectorset)
+
+fn mod_uint(mut r: pulse.rdb.Rd) -> u64 fails { pulse.rdb.Bad } {
+    let op = pulse.rdb.rd_len(mut r)?
+    if op != 2u64 { fail pulse.rdb.Bad {} }
+    pulse.rdb.rd_len(mut r)?
+}
+
+fn mod_str(mut r: pulse.rdb.Rd) -> Vec<u8> fails { pulse.rdb.Bad } {
+    let op = pulse.rdb.rd_len(mut r)?
+    if op != 5u64 { fail pulse.rdb.Bad {} }
+    pulse.rdb.rd_string(mut r)?
+}
+
+fn read_vector(payload: [u8], key: std.crypto.SipKey, uid: u64) -> pulse.vector.VectorSet fails { pulse.rdb.Bad } {
+    let body = payload[0..payload.len() - 10u64]
+    let r = pulse.rdb.Rd { d: body, i: 1u64 }
+    r.start()
+    let id = pulse.rdb.rd_len(mut r)?
+    if id != 0xbde72da2bb1eb400u64 { fail pulse.rdb.Bad {} }
+    let dim = mod_uint(mut r)?
+    let n = mod_uint(mut r)?
+    let mq = mod_uint(mut r)?
+    let flags = mod_uint(mut r)?
+    if dim == 0u64 || dim > pulse.vector.MAX_DIM { fail pulse.rdb.Bad {} }
+    if n == 0u64 { fail pulse.rdb.Bad {} }
+    if flags & ~3u64 != 0u64 { fail pulse.rdb.Bad {} }
+    let m = mq >> 8u64
+    let quant = (mq & 255u64).to_u8()
+    if m < pulse.vector.MIN_M || m > pulse.vector.MAX_M || quant > 2u8 { fail pulse.rdb.Bad {} }
+    let proj_in: u64 = 0u64
+    if flags & 1u64 != 0u64 {
+        proj_in = mod_uint(mut r)?
+        if proj_in == 0u64 || proj_in > pulse.vector.MAX_DIM || dim > proj_in { fail pulse.rdb.Bad {} }
+        let mat = mod_str(mut r)?
+        if mat.len() != dim * proj_in * 4u64 { fail pulse.rdb.Bad {} }
+    }
+    let vs = pulse.vector.new(key, uid, dim, proj_in, m, quant)
+    let attrs = flags & 2u64 != 0u64
+    let seen: u64 = 0u64
+    while seen < n {
+        let name = mod_str(mut r)?
+        if pulse.vector.index_of(vs, name.view_of()) is .Some(_) { fail pulse.rdb.Bad {} }
+        let attr: Vec<u8> = if attrs { mod_str(mut r)? } else { [] }
+        let blob = mod_str(mut r)?
+        let fc = mod_uint(mut r)?
+        if fc < 6u64 || fc > 4096u64 { fail pulse.rdb.Bad {} }
+        let flags_field: u64 = 0u64
+        let last: u64 = 0u64
+        let j: u64 = 0u64
+        while j < fc {
+            let val = mod_uint(mut r)?
+            if j == 1u64 { flags_field = val }
+            if j + 1u64 == fc { last = val }
+            j += 1u64
+        }
+        let lvl = (flags_field & 255u64).to_u8()
+        if lvl > pulse.vector.MAX_LEVEL { fail pulse.rdb.Bad {} }
+        let norm = std.f32.from_bits((last & 4294967295u64).to_u32())
+        let range: f32 = if quant == pulse.vector.Q_Q8 {
+            std.f32.from_bits(((last >> 32u64) & 4294967295u64).to_u32())
+        } else { 0.0f32 }
+        if !pulse.vector.restore_add(mut vs, name.view_of(), attr.view_of(), lvl, norm, range, blob.view_of(), 200u64) {
+            fail pulse.rdb.Bad {}
+        }
+        seen += 1u64
+    }
+    let eof = pulse.rdb.rd_len(mut r)?
+    if eof != 0u64 || r.i != body.len() { fail pulse.rdb.Bad {} }
+    vs
 }

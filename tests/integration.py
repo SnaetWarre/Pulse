@@ -5058,6 +5058,77 @@ def dump_restore_hostile(ctx):
         ctx.check("still_there", c.command("PING")[0] == b"+PONG\r\n", "no reply")
 
 
+
+@test(
+    "vector_sets",
+    checks=("vadd", "card", "dim", "mem", "scores", "attrs", "filter", "range", "dump", "expire", "copy"),
+    timeout=40,
+)
+def vector_sets(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        raw, _ = c.command("VADD", "v", "VALUES", "3", "1", "0", "0", "a", "SETATTR", '{"tag":"x","n":2}')
+        ctx.check("vadd", raw == b":1\r\n")
+        c.command("VADD", "v", "VALUES", "3", "0", "1", "0", "b", "SETATTR", '{"tag":"y","n":1}')
+        c.command("VADD", "v", "VALUES", "3", "0", "0", "1", "c")
+        raw, _ = c.command("VCARD", "v")
+        ctx.check("card", raw == b":3\r\n")
+        raw, _ = c.command("VDIM", "v")
+        ctx.check("dim", raw == b":3\r\n")
+        raw, _ = c.command("VISMEMBER", "v", "a")
+        ctx.check("mem", raw == b":1\r\n")
+        raw, _ = c.command("VSIM", "v", "ELE", "a", "WITHSCORES", "TRUTH", "COUNT", "2")
+        ctx.check("scores", raw == b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$3\r\n0.5\r\n", repr(raw))
+        raw, _ = c.command("VGETATTR", "v", "b")
+        ctx.check("attrs", raw == b"$17\r\n{\"tag\":\"y\",\"n\":1}\r\n", repr(raw))
+        raw, _ = c.command("VSIM", "v", "ELE", "a", "FILTER", ".n >= 2", "TRUTH", "COUNT", "10")
+        ctx.check("filter", raw == b"*1\r\n$1\r\na\r\n", repr(raw))
+        raw, _ = c.command("VRANGE", "v", "(a", "[c")
+        ctx.check("range", raw == b"*2\r\n$1\r\nb\r\n$1\r\nc\r\n", repr(raw))
+        raw, _ = c.command("COPY", "v", "v2")
+        ctx.check("copy", raw == b"-ERR not supported for this module key\r\n", repr(raw))
+        payload = c.command("DUMP", "v")[1][1]
+        raw, _ = c.command("RESTORE", "w", "0", payload)
+        same = raw == b"+OK\r\n" and c.command("VRANGE", "w", "-", "+")[0] == c.command("VRANGE", "v", "-", "+")[0]
+        same = same and c.command("VEMB", "w", "a")[0] == c.command("VEMB", "v", "a")[0]
+        same = same and c.command("VGETATTR", "w", "a")[0] == c.command("VGETATTR", "v", "a")[0]
+        ctx.check("dump", same)
+        c.command("PEXPIRE", "w", "50000")
+        ttl = c.command("PTTL", "w")[0]
+        ctx.check("expire", ttl.startswith(b":") and 40000 <= int(ttl[1:].strip()) <= 50000, repr(ttl))
+
+
+@test(
+    "vector_aof",
+    checks=("added", "restored"),
+    pulse_only=True,
+    timeout=40,
+)
+def vector_aof(ctx):
+    path = os.path.join(ctx.tmpdir, "vector.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        c.command("VADD", "v", "VALUES", "2", "1", "2", "a", "SETATTR", '{"k":1}')
+        c.command("VADD", "v", "VALUES", "2", "3", "4", "b")
+        c.command("VSETATTR", "v", "b", '{"k":2}')
+        c.command("VREM", "v", "a")
+        before = (
+            c.command("VRANGE", "v", "-", "+")[0],
+            c.command("VEMB", "v", "b")[0],
+            c.command("VGETATTR", "v", "b")[0],
+        )
+    ctx.check("added", before[0] == b"*1\r\n$1\r\nb\r\n", repr(before))
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        after = (
+            c.command("VRANGE", "v", "-", "+")[0],
+            c.command("VEMB", "v", "b")[0],
+            c.command("VGETATTR", "v", "b")[0],
+        )
+    ctx.check("restored", before == after, f"{before!r} != {after!r}")
+
+
 def crc64_jones(data):
     crc = 0
     for byte in data:
