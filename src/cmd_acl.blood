@@ -150,10 +150,10 @@ fn show_log(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
         pulse.resp.map(mut out, ses.resp, 10)
         pulse.resp.bulk(mut out, "count")
         pulse.resp.integer(mut out, e.count.to_i64())
-        for (name, value) in [("reason", match e.why { .Command => "command", .Key => "key", .Channel => "channel", .Auth => "auth" }), ("context", e.context)] {
-            pulse.resp.bulk_str(mut out, name)
-            pulse.resp.bulk_str(mut out, value)
-        }
+        pulse.resp.bulk(mut out, "reason")
+        pulse.resp.bulk_str(mut out, match e.why { .Command => "command", .Key => "key", .Channel => "channel", .Auth => "auth" })
+        pulse.resp.bulk(mut out, "context")
+        pulse.resp.bulk_str(mut out, e.context)
         pulse.resp.bulk(mut out, "object")
         pulse.resp.bulk(mut out, e.object.view_of())
         pulse.resp.bulk(mut out, "username")

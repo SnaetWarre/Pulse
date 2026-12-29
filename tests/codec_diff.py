@@ -244,7 +244,7 @@ def build_tool(blood, tmpdir):
     shutil.copy2(ROOT / "tools" / "codecs.blood", src / "codecs.blood")
     (pkg / "package.blood").write_text(
         'Package { name: "pulse_tools", version: "0.1.0", src: "src", '
-        'entry: "pulse.tools.main", toolchain: "0.0.21" }\n'
+        'entry: "pulse.tools.main", toolchain: "0.0.26" }\n'
     )
     p = subprocess.run(
         [blood, "build", "pulse.tools.main", "-o", "codec", "--release"],
