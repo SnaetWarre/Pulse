@@ -249,10 +249,12 @@ fn Match.search(mut m: Match, s: [u8], from: u64, p: [u8]) -> Option<(u64, u64)>
     }
 }
 
-/// Finds plain text at or after `from`. It gives up after more than `MAX_STEPS` steps.
-fn find_text(s: [u8], from: u64, what: [u8], mut steps: u64) -> Option<u64> {
+enum Found { At(u64), None, TooComplex }
+
+/// Finds plain text at or after `from`. It gives up after more than `max` steps.
+fn find_text(s: [u8], from: u64, what: [u8], mut steps: u64, max: u64) -> Found {
     let n = what.len()
-    if n == 0 { return .Some(from) }
+    if n == 0 { return .At(from) }
     if n > s.len() { return .None }
     let first = what[0]
     let last = s.len() - n
@@ -261,9 +263,9 @@ fn find_text(s: [u8], from: u64, what: [u8], mut steps: u64) -> Option<u64> {
         if s[i] == first {
             let j: u64 = 1
             while j < n && s[i + j] == what[j] { j += 1 }
-            if j == n { return .Some(i) }
+            if j == n { return .At(i) }
             steps += j
-            if steps > MAX_STEPS { return .None }
+            if steps > max { return .TooComplex }
         }
         i += 1
     }

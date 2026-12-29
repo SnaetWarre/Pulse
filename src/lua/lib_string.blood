@@ -128,10 +128,13 @@ fn Vm.string_find(mut vm: Vm, c: Args, s: u32, find: bool) -> Did fails { Raise 
     let from = std.num.min(std.num.max(init, 0).to_u64(), len)
     if find && (truthy(vm.arg(c, 4)) || !has_specials(vm.heap.bytes(p))) {
         let steps: u64 = 0
-        let r = find_text(vm.heap.bytes(s), from, vm.heap.bytes(p), mut steps)
+        let r = find_text(vm.heap.bytes(s), from, vm.heap.bytes(p), mut steps, MAX_STEPS)
         vm.heap.work((steps + len - from) / 16)
-        if steps > MAX_STEPS { fail vm.heap.fail("pattern too complex") }
-        let .Some(at) = r else { return vm.ret(c, .Nil) }
+        let at = match r {
+            .At(a) => a,
+            .None => return vm.ret(c, .Nil),
+            .TooComplex => fail vm.heap.fail("pattern too complex"),
+        }
         vm.stack[c.at] = .Num((at + 1).to_f64())
         vm.stack[c.at + 1] = .Num((at + vm.heap.bytes(p).len()).to_f64())
         return .Ret(2)

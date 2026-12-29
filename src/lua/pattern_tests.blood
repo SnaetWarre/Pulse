@@ -1,0 +1,13 @@
+namespace pulse.lua
+
+test "plain find reports too many steps as a complex pattern" {
+    let s = b"aaaaab"
+    let p = b"aaab"
+    let steps: u64 = 0
+    assert find_text(s, 0, p, mut steps, 100) is .At(2)
+    let steps: u64 = 0
+    // Each failed start costs 3 steps, so 2 starts exceed 5.
+    assert find_text(s, 0, p, mut steps, 5) is .TooComplex
+    let steps: u64 = 0
+    assert find_text(s, 0, b"zzz", mut steps, 1) is .None
+}
