@@ -4,11 +4,11 @@ What we learned building Pulse. Read this before writing code here. Don't guess 
 
 ## Toolchain
 
-- Blood 0.0.21 (`blood --version` prints `#ecd70744`), pinned by `toolchain` in `package.blood`.
+- Blood 0.0.26 (`blood --version` prints `#9278c48e`), pinned by `toolchain` in `package.blood`.
 - Blood needs Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`) and an x86-64-v3 CPU. We used Clang 18.1.3 on Ubuntu 24.04.
 - Look things up offline: `blood guide list`, `blood guide std`, `blood show std.sys.Net` (definition and docs), `blood map --sig 'std.VecDeque*'` (signatures by name).
 - Run one `blood` command at a time per checkout. A second one cancels the first (`superseded`), so use separate clones to run them in parallel.
-- Keep one checkout and its `.blood` folder, and build with `--lto thin`, also for a quick try. After an edit that takes 2 s, against 7 s in a fresh copy. `--release` without LTO takes 4 s and 17 s, uses three times the CPU time in a fresh copy, and is not the build we ship.
+- Keep one checkout and its store in `~/.cache/blood`, and build with `--lto thin`, also for a quick try. After an edit that takes 2 s, against 7 s in a fresh copy. `--release` without LTO takes 4 s and 17 s, uses three times the CPU time in a fresh copy, and is not the build we ship.
 - Don't start unit tests next to other heavy work. The model checks take up to 14 s each in a debug build, and Blood ends a test after 30 s. A debug run, a release run and a build at the same time, on a machine that was already busy, made two of them time out.
 - After an edit: `blood test`. Before a commit: `blood check && blood lint && blood test && blood build pulse.main --lto thin -o pulse`.
 
@@ -24,13 +24,14 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - Catch a struct error with `std.sys.IoError { kind, .. } => kind is .WouldBlock`.
 - Copy a slice into an owner: `k.to_vec()`, but not on a hot path (see Performance). Compare slices: `a.eq(b)`. `[u8]` fills from `b"a\x00\xff"`.
 - To fill a `Vec<u8>` struct field from a byte literal, bind it first: `let t: Vec<u8> = b"xy"`.
-- Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. The keyspace has its own table in `src/db.blood`, for speed. It must keep hashing with `db.key`. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`.
+- Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. The keyspace has its own table in `src/db.blood`, for speed. It must keep hashing with `db.key`. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`. To change a map inside an element, call `m.with_value_mut(i, |mut v| ..)` (SecureMap) or `std.Map.modify`; `vs[i].map.insert(..)` is refused with `live_view`.
 - `SecureMap` keeps insertion order until a `remove`, which moves the last entry into the hole.
 - Take a non-`Copy` value out of a slot: `let c = std.mem.take(mut slots[i])`, then `let .Some(k) = move c else { .. }`.
 - Raw descriptors are sealed (`fd.raw` is refused). Register with `std.sys.Poll.register_fd(mut poll, fd.borrow(), ..)`. To keep sockets in a table, store `std.os.into_raw(move fd)` (`i32`) and wrap it for one call: `let f = std.os.from_raw(raw)` .. `let _ = std.os.into_raw(move f)`.
 - Wall-clock milliseconds: `std.sys.Clock.wall().ns / 1_000_000` (`i64`).
 - A function that returns a value can't end in `while true { .. return .. }` (`type_mismatch`). Use `loop { .. }`.
 - Return a view into a parameter with `from`: `fn get(db: Db) -> Option<[u8]> from { db }`.
+- Slicing a mutable view or array gives a read-only slice. To return writable bytes from a `Vec`, use `v.slice_mut(from, to)`. For a fixed array, pass `mut arr[from..to]` through an identity helper: `priv fn keep_mut(mut s: [u8]) -> [u8] from { s } { s }` (see `Wide.value_mut_hashed`).
 - Turn a checked-arithmetic failure into your own error: `try { a.checked_add(b)? } catch { std.Overflow { .. } => fail WouldOverflow {} }`.
 - `SecureMap.remove(key)` borrows an owned key, so to remove by index clone `keys_view()[i]` first.
 - `b"".to_vec()` is refused (`type_mismatch`, no element type). Write `let v: Vec<u8> = []`.
@@ -58,7 +59,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - Add an action that does nothing (`Idle`). Without it a stuck connection looks like the end of a run, not a hang.
 - **A model that passes proves nothing until it has failed.** Plant bugs and check that each is caught. With `run: 8` the model never paused twice on one connection, so it missed a planted bug that dropped commands after a half-close. `run: 7` catches it, but then no turn runs two commands, so a second test uses larger sizes.
 - kqueue can report a read and a write for one socket in a single batch, where epoll merges them. The model found that Pulse could then send replies before logging them. `handle_client` now leaves a client alone until the next batch once it has replies queued.
-- `blood lint` also prints advice about the `verify` package's own source. Ignore findings that name `.blood/pkgs` or `verify.`.
+- `blood lint` also prints advice about the `verify` package's own source. Ignore findings that name `~/.cache/blood/v1/pkgs` or `verify`.
 
 ## Performance
 
@@ -72,7 +73,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - `.clone()` works on every type without a linear part, nested ones included. `@derive(Clone)` is refused.
 - A `match` pattern can be a `const` only if it is a literal, so `table.blood` writes out its numbers.
 - Build with `--lto thin`. Without it the compiler works on parts of the program, and `@inline(always)` functions that call each other share a small budget in each part. New code can push `Bytes.push_u16_le` or `pop_item` out of a hot command that way: it cost `LPOP` 70 of 1,030 instructions. `--lto full` saves 1 to 3% more instructions, and took five times as long when we compared them. `--pgo generate` did not link here.
-- `std.sys.Uring.open` returns `.None` on Linux 6.8 with Blood 0.0.20. Blood 0.0.21 fixes it.
+- `std.sys.Uring.open` returned `.None` on Linux 6.8 with Blood 0.0.20; Blood 0.0.21 and newer fix it.
 
 ## io_uring
 

@@ -1341,15 +1341,16 @@ fn idmp_put(mut s: Stream, pid: [u8], iid: Vec<u8>, id: Id, at_ms: i64) {
     }
     let .Some(pi) = s.producers.index_of_slice_opt(pid) else { return }
     let ms = s.idmp_maxsize
-    let evicted: u64 = 0
-    let vs = s.producers.values_view_mut()
-    while vs[pi].records.len() >= ms {
-        let .Some(rec) = vs[pi].records.pop_front() else { break }
-        let _ = vs[pi].index.remove(rec.iid)
-        evicted += 1
-    }
-    vs[pi].records.push_back(IdmpRecord { iid: iid.clone(), stream_id: id, at_ms })
-    vs[pi].index.insert(iid.clone(), id)
+    let before = s.producers.values_view()[pi].records.len()
+    s.producers.with_value_mut(pi, |mut p| {
+        while p.records.len() >= ms {
+            let .Some(rec) = p.records.pop_front() else { break }
+            let _ = p.index.remove(rec.iid)
+        }
+        p.records.push_back(IdmpRecord { iid: iid.clone(), stream_id: id, at_ms })
+        p.index.insert(iid.clone(), id)
+    })
+    let evicted = before + 1 - s.producers.values_view()[pi].records.len()
     if evicted > 0 { s.iids_tracked -= evicted }
     s.iids_tracked += 1
     // It wraps, as in Redis. RESTORE can set it to anything.

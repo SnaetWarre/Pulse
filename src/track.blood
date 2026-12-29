@@ -199,8 +199,9 @@ pub fn changed(mut ctx: pulse.ctx.Ctx, key: [u8], by: u64, expired: bool) {
         if n > key.len() { continue }
         let .Some(t) = ctx.track.audiences.index_of_slice_opt(key[0..n]) else { continue }
         // Here NOLOOP is only about what a client changed on purpose.
-        let here = ctx.track.audiences.values_view_mut()
-        here[t].changed.insert(key.to_vec(), if expired { 0 } else { by })
+        ctx.track.audiences.with_value_mut(t, |mut aud| {
+            aud.changed.insert(key.to_vec(), if expired { 0 } else { by })
+        })
         ctx.track.news = true
     }
 }
