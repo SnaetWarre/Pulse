@@ -188,7 +188,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ## Replication and MIGRATE
 
-Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, including chains, partial resynchronisation after a lost link, `REPLICAOF` switching and promotion, `WAIT`, `WAITAOF`, `FAILOVER` and `MIGRATE` with every option. Replicas hide expired keys without deleting them, and the replication stream uses the same deterministic commands as the append-only file. Redis 8's dual-channel RDB transfer is not implemented: Pulse offers the classic single-channel sync, and a Redis 8 replica falls back to it. `repl-diskless-sync-delay` and `repl-diskless-sync-max-replicas` are accepted but do not delay or batch the snapshot yet, and the master's "diskless" snapshot is written to a temporary file in `dir` before it is streamed.
+Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, including chains, partial resynchronisation after a lost link, `REPLICAOF` switching and promotion, `WAIT`, `WAITAOF`, `FAILOVER` and `MIGRATE` with every option. Replicas hide expired keys without deleting them, and the replication stream uses the same deterministic commands as the append-only file; script and function effects and transactions replicate in `MULTI`/`EXEC` groups, and full syncs carry function libraries in the RDB. Redis 8's dual-channel RDB transfer is not implemented: Pulse offers the classic single-channel sync, and a Redis 8 replica falls back to it. `repl-diskless-sync-delay` and `repl-diskless-sync-max-replicas` are accepted but do not delay or batch the snapshot yet, and the master's "diskless" snapshot is written to a temporary file in `dir` before it is streamed.
 
 ## Known limitations
 

@@ -7222,6 +7222,51 @@ def replication_pair(ctx):
         r.close()
 
 
+@test("script_replication", checks=("eval", "fcall", "rdb", "readonly"), timeout=60)
+def script_replication(ctx):
+    """Script and function writes stream to replicas and functions travel in the snapshot."""
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    fresh = ctx.start_target()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    f = ctx.conn(fresh)
+    try:
+        expect_raw(m, ("SET", "pre", "value"), b"+OK\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and r.command("GET", "pre")[0] != b"$5\r\nvalue\r\n":
+            time.sleep(0.03)
+        script = "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[2]); return 1"
+        expect_raw(m, ("EVAL", script, "2", "e1", "e2", "a", "b"), b":1\r\n")
+        expect_raw(m, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("eval", r.command("GET", "e1")[0] == b"$1\r\na\r\n" and r.command("GET", "e2")[0] == b"$1\r\nb\r\n",
+                  "EVAL writes did not replicate")
+        lib = ("#!lua name=replscript\n"
+               "redis.register_function('setpair', function(keys, args) "
+               "redis.call('SET', keys[1], args[1]); redis.call('SET', keys[2], args[2]); return 1 end)")
+        expect_raw(m, ("FUNCTION", "LOAD", "REPLACE", lib), b"$10\r\nreplscript\r\n")
+        expect_raw(m, ("FCALL", "setpair", "2", "f1", "f2", "u", "v"), b":1\r\n")
+        expect_raw(m, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("fcall", r.command("GET", "f1")[0] == b"$1\r\nu\r\n" and r.command("GET", "f2")[0] == b"$1\r\nv\r\n",
+                  "FCALL writes did not replicate")
+        expect_raw(f, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and f.command("GET", "pre")[0] != b"$5\r\nvalue\r\n":
+            time.sleep(0.03)
+        listed = f.command("FUNCTION", "LIST")[0]
+        ctx.check("rdb", b"replscript" in listed and f.command("GET", "f2")[0] == b"$1\r\nv\r\n",
+                  "snapshot did not carry functions or data")
+        expect_raw(f, ("FCALL", "setpair", "2", "x", "y", "1", "2"),
+                   b"-READONLY You can't write against a read only replica.\r\n")
+        ctx.check("readonly", f.command("FCALL", "setpair", "2", "x", "y", "1", "2")[0] ==
+                  b"-READONLY You can't write against a read only replica.\r\n", "FCALL write gate differs")
+    finally:
+        m.close()
+        r.close()
+        f.close()
+
+
 @test("migrate_pair", checks=("move", "delete", "ttl", "busy", "nokey"), timeout=60)
 def migrate_pair(ctx):
     """MIGRATE moves values, TTLs and deletes the source keys."""

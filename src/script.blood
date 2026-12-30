@@ -474,8 +474,10 @@ fn push_place(mut b: std.bytes.Bytes, e: Engine) {
 /// The reply for the error that ended the script.
 fn fail_reply(mut ctx: pulse.ctx.Ctx, mut e: Engine, mut out: std.bytes.Bytes) {
     let b = std.bytes.Bytes.new()
-    b.push_bytes(error_text(mut ctx, e))
-    push_place(mut b, e)
+    let msg = error_text(mut ctx, e)
+    let plain = e.run.function && (msg.view_of().starts_with(b"READONLY ") || msg.view_of().starts_with(b"NOREPLICAS "))
+    b.push_bytes(msg.view_of())
+    if !plain { push_place(mut b, e) }
     pulse.resp.error(mut out, b.view_of())
 }
 
