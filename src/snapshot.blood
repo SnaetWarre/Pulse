@@ -327,6 +327,7 @@ pub fn load(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64, merge: bool) -> Loaded
         if want != 0 && want != sum.crc { fail Broken { why: "its checksum is wrong, so it is damaged" } }
     }
     done.end = r.i
+    ctx.db.fold_early()
     done
 }
 

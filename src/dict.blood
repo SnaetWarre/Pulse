@@ -248,6 +248,16 @@ pub fn Dict.free_some(mut d: Dict, n: u64) {
     if is_wide(d) { d.wide[0].free_some(n) } else { d.clear() }
 }
 
+/// Gives an empty dict room for `n` short entries whose keys and values take `bytes`, with a byte or
+/// two more for each.
+pub fn Dict.make_room(mut d: Dict, n: u64, bytes: u64) { if n <= pulse.pack.MAX { d.pack = pulse.pack.Pack.sized(n, bytes) } }
+
+/// Adds `k`, which the dict must not have yet.
+pub fn Dict.add_new(mut d: Dict, k: [u8], v: [u8]) {
+    let h = d.hash(k)
+    if is_wide(d) || !d.pack.add(k, v, h) { let _ = d.set_hashed(k, v, h) }
+}
+
 /// Makes room for `additional` more entries.
 pub fn Dict.reserve(mut d: Dict, additional: u64) {
     if additional == 0 { return }

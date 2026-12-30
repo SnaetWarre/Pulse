@@ -4205,6 +4205,84 @@ def aof_databases_and_fields(ctx):
         ctx.check("fields", raw == b"*2\r\n$5\r\nstays\r\n$1\r\n1\r\n", repr(raw[:200]))
 
 
+@test("folded_small_collections", checks=("reads", "writes", "watch", "restart"), pulse_only=True, timeout=60)
+def folded_small_collections(ctx):
+    path = os.path.join(ctx.tmpdir, "folded.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        for i in range(200):
+            c.command("HSET", f"h{i}", "f0", "v0", "f1", "v1", "f2", "v2")
+            c.command("SADD", f"s{i}", str(i), str(i + 1), str(i + 2))
+            c.command("ZADD", f"z{i}", "1.5", "a", "2", "b", "-0", "c")
+        # Older values are folded now; reads and writes must act on the same data.
+        expect_raw(c, ("HGET", "h0", "f1"), b"$2\r\nv1\r\n")
+        expect_raw(c, ("HLEN", "h0"), b":3\r\n")
+        expect_raw(c, ("HGETALL", "h0"), b"*6\r\n$2\r\nf0\r\n$2\r\nv0\r\n$2\r\nf1\r\n$2\r\nv1\r\n$2\r\nf2\r\n$2\r\nv2\r\n")
+        expect_raw(c, ("SMEMBERS", "s0"), b"*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n")
+        expect_raw(c, ("SISMEMBER", "s0", "1"), b":1\r\n")
+        expect_raw(c, ("SISMEMBER", "s0", "9"), b":0\r\n")
+        expect_raw(c, ("SCARD", "s0"), b":3\r\n")
+        expect_raw(c, ("ZSCORE", "z0", "a"), b"$3\r\n1.5\r\n")
+        expect_raw(c, ("ZSCORE", "z0", "b"), b"$1\r\n2\r\n")
+        expect_raw(c, ("ZCARD", "z0"), b":3\r\n")
+        expect_raw(c, ("SADD", "s0", "5"), b":1\r\n")
+        expect_raw(c, ("SREM", "s0", "5"), b":1\r\n")
+        expect_raw(c, ("HDEL", "h0", "f0"), b":1\r\n")
+        expect_raw(c, ("HGET", "h0", "f0"), b"$-1\r\n")
+        expect_raw(c, ("ZADD", "z0", "3", "c"), b":0\r\n")
+        expect_raw(c, ("ZSCORE", "z0", "c"), b"$1\r\n3\r\n")
+        expect_raw(c, ("RENAME", "s1", "s1new"), b"+OK\r\n")
+        expect_raw(c, ("SMEMBERS", "s1new"), b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
+        expect_raw(c, ("COPY", "s0", "s0copy"), b":1\r\n")
+        expect_raw(c, ("SMEMBERS", "s0copy"), b"*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n")
+        expect_raw(c, ("DBSIZE",), b":601\r\n")
+        # DUMP reads folded values, and RESTORE gives the same value back.
+        hd = c.command("DUMP", "h0")[1][1]
+        expect_raw(c, ("RESTORE", "h0copy", "0", hd), b"+OK\r\n")
+        expect_raw(c, ("HGETALL", "h0copy"), c.command("HGETALL", "h0")[0])
+        zd = c.command("DUMP", "z0")[1][1]
+        expect_raw(c, ("RESTORE", "z0copy", "0", zd), b"+OK\r\n")
+        expect_raw(c, ("ZRANGE", "z0copy", "0", "-1", "WITHSCORES"), c.command("ZRANGE", "z0", "0", "-1", "WITHSCORES")[0])
+        sd = c.command("DUMP", "s0")[1][1]
+        expect_raw(c, ("RESTORE", "s0dump", "0", sd), b"+OK\r\n")
+        expect_raw(c, ("SMEMBERS", "s0dump"), b"*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n")
+        # Scripts read folded values through the normal commands.
+        expect_raw(c, ("EVAL", "return redis.call('hget', KEYS[1], 'f1')", "1", "h0"), b"$2\r\nv1\r\n")
+        expect_raw(c, ("EVAL", "return redis.call('zscore', KEYS[1], 'a')", "1", "z0"), b"$3\r\n1.5\r\n")
+        expect_raw(c, ("EVAL", "return redis.call('sismember', KEYS[1], 1)", "1", "s0"), b":1\r\n")
+    with ctx.conn(srv) as watcher:
+        with ctx.conn(srv) as other:
+            expect_raw(watcher, ("WATCH", "h0"), b"+OK\r\n")
+            expect_raw(other, ("HSET", "h0", "f9", "9"), b":1\r\n")
+            expect_raw(watcher, ("MULTI",), b"+OK\r\n")
+            expect_raw(watcher, ("PING",), b"+QUEUED\r\n")
+            expect_raw(watcher, ("EXEC",), b"*-1\r\n")
+    def state(c):
+        return (
+            c.command("HGETALL", "h0")[0],
+            c.command("SMEMBERS", "s0")[0],
+            c.command("SMEMBERS", "s1new")[0],
+            c.command("SMEMBERS", "s0copy")[0],
+            c.command("HGETALL", "h0copy")[0],
+            c.command("ZRANGE", "z0copy", "0", "-1", "WITHSCORES")[0],
+            c.command("SMEMBERS", "s0dump")[0],
+            c.command("ZRANGE", "z0", "0", "-1", "WITHSCORES")[0],
+            c.command("HGETALL", "h199")[0],
+            c.command("SMEMBERS", "s199")[0],
+            c.command("ZRANGE", "z199", "0", "-1", "WITHSCORES")[0],
+        )
+    with ctx.conn(srv) as c:
+        before = state(c)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        after = state(c)
+        ctx.check("reads", c.command("HGET", "h0", "f1")[0] == b"$2\r\nv1\r\n")
+        ctx.check("writes", c.command("SREM", "s0", "0")[0] == b":1\r\n")
+        ctx.check("watch", c.command("HGET", "h0", "f9")[0] == b"$1\r\n9\r\n")
+        ctx.check("restart", after == before, f"differ: {[i for i in range(len(after)) if after[i] != before[i]]}")
+
+
 @test("arrays", checks=("restart", "restore", "memory", "gaps"), pulse_only=True)
 def arrays(ctx):
     """Arrays after a restart, damaged payloads, and the memory of large and of sparse ones."""
@@ -4261,6 +4339,77 @@ def arrays(ctx):
                         (("ARGETRANGE", "gaps", "0", "1000000"), b"-ERR range exceeds maximum of 1000000 items\r\n")):
             raw = c.command(*q)[0]
             ctx.check("gaps", raw == want, f"{q}: {raw}")
+
+
+@test("folded_snapshots", checks=("save", "reload", "redis", "bgsave", "rewrite", "backup"), pulse_only=True, timeout=90)
+def folded_snapshots(ctx):
+    """Snapshots, log rewrites and backups write folded collections, and Redis reads them."""
+    d = os.path.join(ctx.tmpdir, "fold-snap")
+    os.makedirs(d)
+    aof = os.path.join(d, "appendonly.aof")
+    flags = in_dir(d, "--save", "")
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        for i in range(200):
+            c.command("HSET", f"h{i}", "f0", "1", "f1", "2", "f2", "3")
+            c.command("SADD", f"s{i}", str(i), str(i + 1), str(i + 2))
+            c.command("ZADD", f"z{i}", "1.5", "a", "2", "b", "-0", "c")
+        def state(conn):
+            return (
+                conn.command("HGETALL", "h0")[0],
+                conn.command("SMEMBERS", "s0")[0],
+                conn.command("ZRANGE", "z0", "0", "-1", "WITHSCORES")[0],
+                conn.command("HGETALL", "h199")[0],
+                conn.command("DBSIZE")[0],
+            )
+        want = state(c)
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+        expect_raw(c, ("DEBUG", "RELOAD", "NOSAVE"), b"+OK\r\n")
+        ctx.check("save", state(c) == want)
+        # Redis reads the snapshot that Pulse wrote.
+        rd = os.path.join(ctx.tmpdir, "fold-snap-redis")
+        os.makedirs(rd)
+        with open(os.path.join(d, "dump.rdb"), "rb") as f, open(os.path.join(rd, "dump.rdb"), "wb") as g:
+            g.write(f.read())
+        redis = ctx.start_redis(in_dir(rd, "--save", ""))
+        with ctx.conn(redis) as r:
+            ctx.check("redis", state(r) == want, f"redis sees {state(r)!r}")
+        redis.signal_and_wait(signal.SIGKILL, 3.0)
+        expect_raw(c, ("BGSAVE",), b"+Background saving started\r\n")
+        ctx.check("bgsave", wait_until(lambda: persistence_info(c)["rdb_bgsave_in_progress"] == "0", 10.0))
+        ctx.check("bgsave", persistence_info(c)["rdb_last_bgsave_status"] == "ok")
+        expect_raw(c, ("BGREWRITEAOF",), b"+Background append only file rewriting started\r\n")
+        ctx.check("rewrite", wait_until(lambda: persistence_info(c)["aof_rewrite_in_progress"] == "0", 10.0))
+        ctx.check("rewrite", persistence_info(c)["aof_last_bgrewrite_status"] == "ok")
+        ctx.check("rewrite", state(c) == want)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    with open(aof, "rb") as f:
+        ctx.check("rewrite", f.read(5) == b"REDIS")
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        ctx.check("reload", state(c) == want)
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("backup", wait_until(lambda: b"incrementing" in c.command("BACKUP", "STATUS")[0], 10.0))
+        expect_raw(c, ("SADD", "s0", "9"), b":1\r\n")
+        expect_raw(c, ("ZADD", "z0", "4", "d"), b":1\r\n")
+        expect_raw(c, ("HSET", "h0", "f3", "4"), b":1\r\n")
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        raw, _ = c.command("BACKUP", "LIST")
+        sealed = [x.decode() for x in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
+        ctx.check("backup", len(sealed) == 3)
+        after = state(c)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    combined = os.path.join(ctx.tmpdir, "fold-backup.aof")
+    with open(combined, "wb") as f:
+        for path in sealed[:2]:
+            with open(path, "rb") as g:
+                f.write(g.read())
+    d2 = os.path.join(ctx.tmpdir, "fold-backup-load")
+    os.makedirs(d2)
+    srv = ctx.start_pulse(aof=combined, extra_args=in_dir(d2, "--save", ""))
+    with ctx.conn(srv) as c:
+        ctx.check("backup", state(c) == after)
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
 
 
 @test("time_is_wall_clock", checks=("close",))

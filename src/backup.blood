@@ -346,13 +346,15 @@ pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     if ctx.backup.len() == 0 || !ctx.backup[0].capturing() { return }
     let held = std.mem.replace(mut ctx.db.journal, std.bytes.Bytes.new())
     let len = held.len()
-    if len < ctx.backup[0].journal_from { ctx.backup[0].journal_from = 0 }
-    if len > ctx.backup[0].journal_from {
-        let from = ctx.backup[0].journal_from
-        ctx.backup[0].journal_from = len
-        append_incr(mut ctx, held.view_of()[from..len])
+    if len <= ctx.backup[0].journal_from {
+        if ctx.aof.is_some() { ctx.db.journal = move held }
+        return
     }
-    if ctx.aof.is_some() { ctx.db.journal = move held } else { ctx.backup[0].journal_from = 0 }
+    let from = ctx.backup[0].journal_from
+    // The journal is cleared right after this, either here or by Aof.append.
+    ctx.backup[0].journal_from = 0
+    append_incr(mut ctx, held.view_of()[from..len])
+    if ctx.aof.is_some() { ctx.db.journal = move held }
 }
 
 /// The journal was cleared after it went to the log, so the next bytes start at its beginning.
