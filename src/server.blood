@@ -661,6 +661,7 @@ priv fn load(cfg: pulse.config.Start, mut ctx: pulse.ctx.Ctx) -> Option<pulse.ao
     }
     ctx.aof_on = true
     ctx.db.loaded_ms = now
+    pulse.aof.wait_for_lock(ctx.aof_path)
     let (a, lost) = pulse.aof.Aof.open(ctx.aof_path, mut ctx.db, cfg.values)?
     errdefer pulse.aof.Aof.close(a)
     if ctx.db.loaded.try_pop() is .Some(s) { ctx.scripts = move s }

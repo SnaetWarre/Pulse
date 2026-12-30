@@ -248,6 +248,21 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
     }
 }
 
+/// Waits up to a second for another process to let go of the log at `path`. A child that a killed Pulse
+/// had just made to save holds the lock until it has closed its copies of the descriptors.
+pub fn wait_for_lock(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let fd = std.sys.Fs.open(path, .ReadWrite) ?? return
+    for _ in 0..1000 {
+        let taken = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+        if !taken { break }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
 /// Opens (or creates) and locks the file at `path`, then replays it into `db`. A request cut short at
 /// the end, as a crash leaves, is cut off the file; its size in bytes is returned beside the handle.
 pub fn Aof.open(path: str, mut db: pulse.db.Db, settings: Vec<(str, str)> = []) -> (Aof, u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, pulse.snapshot.Broken } {

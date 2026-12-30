@@ -5876,6 +5876,24 @@ def aof_unreadable_directory(ctx):
         os.chmod(d, 0o700)
 
 
+@test("aof_locked", checks=("refused", "waits"), pulse_only=True, timeout=60)
+def aof_locked(ctx):
+    """A log that another process has locked is refused, unless that process lets go of it soon."""
+    path = os.path.join(ctx.tmpdir, "locked.aof")
+    with open(path, "wb") as f:
+        f.write(resp("SET", "k", "v"))
+        f.flush()
+        fcntl.flock(f, fcntl.LOCK_EX)
+        rc, _, err = pulse_expect_exit(ctx, ["--port", str(free_port()), "--aof", path], timeout=10.0)
+        ctx.check("refused", rc == 1 and "Resource temporarily unavailable" in str(err), f"rc={rc} {err!r}")
+        release = threading.Timer(0.3, fcntl.flock, (f, fcntl.LOCK_UN))
+        release.start()
+        srv = ctx.start_pulse(aof=path)
+        release.join()
+        with ctx.conn(srv) as c:
+            ctx.check("waits", c.command("GET", "k")[0] == b"$1\r\nv\r\n", "not loaded")
+
+
 @test("aof_of_redis", checks=("refused", "untouched", "moved"), pulse_only=True, timeout=60)
 def aof_of_redis(ctx):
     """Pulse doesn't start empty next to Redis's append-only files, and takes the data over from a snapshot."""
