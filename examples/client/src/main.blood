@@ -1,0 +1,86 @@
+/// Uses Pulse through Blood's Redis client: commands, a pipeline, a transaction, a script and pub/sub.
+///
+///     client redis://127.0.0.1:6379
+///     client rediss://localhost:6380 root.pem     # TLS, trusting the certificates in root.pem
+///
+/// It only touches keys that start with `example:`, and stops with an error at the first wrong answer.
+namespace client
+
+fn connect(url: str, roots: Option<str>) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs }
+    fails { redis.Error }
+{
+    let .Some(path) = roots else { return redis.Client.connect_url(url)? }
+    let pem = std.sys.Fs.read(path) catch { _ => fail redis.Error.Config("can't read $path") }
+    let trust = tls.TrustStore.from_pem(pem) catch { _ => fail redis.Error.Config("no certificate in $path") }
+    redis.Client.connect_with_roots(redis.Config.from_url(url)?, move trust)?
+}
+
+fn expect(what: str, ok: bool) needs { std.sys.Stdio } fails { redis.Error } {
+    if !ok { fail redis.Error.Config("wrong answer: $what") }
+    std.sys.Stdio.write_out("ok $what\n") catch { _ => fail redis.Error.Io("can't write") }
+}
+
+fn is_text(v: redis.Value, want: str) -> bool {
+    match v {
+        .Bulk(b) => b.view_of().eq(std.bytes.of_str(want)),
+        .SimpleString(s) => s == want,
+        _ => false,
+    }
+}
+
+fn tour(url: str, roots: Option<str>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio }
+    fails { redis.Error }
+{
+    let c = connect(url, roots)?
+    defer c.close()
+    let _ = c.del_many(["example:text", "example:visits", "example:hash", "example:list", "example:set", "example:board"])?
+
+    c.set_ex("example:text", "still alive", 60)?
+    expect("strings", c.get_str("example:text")? == .Some("still alive") && c.ttl("example:text")? > 0)?
+    let _ = c.hset("example:hash", "name", "pulse")?
+    let _ = c.rpush("example:list", ["a", "b", "c"])?
+    let _ = c.sadd("example:set", ["x", "y", "x"])?
+    let _ = c.zadd("example:board", 2.5, "second")?
+    let _ = c.zadd("example:board", 1.0, "first")?
+    expect("hashes", c.hgetall("example:hash")? == [("name", "pulse")])?
+    expect("lists", c.lrange("example:list", 0, -1)? == ["a", "b", "c"])?
+    expect("sets", c.scard("example:set")? == 2)?
+    let board = c.zrange_with_scores("example:board", 0, -1)?
+    expect("sorted sets", board.len() == 2 && board[0].member == "first" && board[1].score == 2.5)?
+
+    let pipe = redis.Pipeline.new()
+    for _ in 0..1000 { pipe.incr("example:visits") }
+    pipe.lpush("example:text", "not a list")
+    let replies = c.exec_pipeline(move pipe)?
+    expect("pipeline", replies.len() == 1001 && replies[999] is .Ok(.Int(1000)) && replies[1000] is .Err(_))?
+
+    c.multi()?
+    let _ = c.cmd_strs(["INCR", "example:visits"])?
+    let done = c.exec()?
+    expect("transaction", done is .Some(all) && all.len() == 1 && all[0] is .Int(1001))?
+
+    let said = c.eval("return redis.call('GET', KEYS[1]) .. ARGV[1]", ["example:text"], [" and well"])?
+    expect("script", is_text(said, "still alive and well"))?
+
+    let listener = connect(url, roots)?
+    defer listener.close()
+    let _ = listener.subscribe(["example:news"])?
+    expect("publish", c.publish("example:news", "hello")? == 1)?
+    let news = listener.next_push()?
+    expect("subscribe", news.len() == 3 && is_text(news[1], "example:news") && is_text(news[2], "hello"))?
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio }
+{
+    let args = std.os.args()
+    let url = if args.len() > 0 { args[0] } else { "redis://127.0.0.1:6379" }
+    try {
+        tour(url, if args.len() > 1 { .Some(args[1].clone()) } else { .None })?
+        0
+    } catch {
+        err => { std.sys.Stdio.eprintln("client: ${std.text.show(err)}"); 1 }
+    }
+}

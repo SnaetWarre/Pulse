@@ -482,9 +482,17 @@ pub fn simple(mut out: std.bytes.Bytes, text: [u8]) {
     out.push_u16_le(0x0a0du16)
 }
 
-/// `-text\r\n`, where `text` starts with its error code. CR and LF in `text` become spaces.
+/// `-text\r\n`, where `text` starts with its error code. CR and LF in `text` become spaces, and
+/// those at its end are dropped, as in Redis.
 pub fn error(mut out: std.bytes.Bytes, text: [u8]) {
-    out.push_byte(45u8)
+    let n = text.len()
+    while n > 0 && (text[n - 1] == 13u8 || text[n - 1] == 10u8) { n -= 1 }
+    line(mut out, 45u8, text[0..n])
+}
+
+/// `text` as one line that starts with `kind`. Its CR and LF become spaces.
+pub fn line(mut out: std.bytes.Bytes, kind: u8, text: [u8]) {
+    out.push_byte(kind)
     let n: u64 = text.len
     let start: u64 = 0
     let i: u64 = 0

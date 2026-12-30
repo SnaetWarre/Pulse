@@ -188,6 +188,23 @@ priv const RANGES: [ConfigRange; 62] = [
     ConfigRange { name: "maxclients", low: 1, high: 4294967295 },
 ]
 
+/// The most clients the system's open-file limit allows, 4294967295 when there is no limit.
+pub fn max_clients_for(open_files: u64) -> u64 {
+    if open_files == 0u64 || open_files == std.u64.MAX { return 4294967295u64 }
+    if open_files <= 32u64 { return 1u64 }
+    let room = open_files - 32u64
+    if room > 4294967295u64 { 4294967295u64 } else { room }
+}
+
+/// Whether the system can handle `n` maxclients. The reference compares the requested number plus
+/// 32 as a 32-bit value against the open-file limit, so very large numbers wrap there.
+pub fn max_clients_ok(n: u64, open_files: u64) -> bool {
+    if open_files == 0u64 || open_files == std.u64.MAX { return true }
+    let wide = (n & 4294967295u64) + 32u64
+    let need = if wide > 4294967295u64 { wide - 4294967296u64 } else { wide }
+    need <= open_files
+}
+
 pub fn listed(names: [str], name: [u8]) -> bool {
     for n in names { if pulse.ctx.eq_ci(name, n) { return true } }
     false
@@ -439,6 +456,12 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             let pname = p.arg(buf, i)
             let pval = p.arg(buf, i + 1)
             if check(pname, pval) is .Some(why) { return config_failed(mut out, pname, why) }
+            if pulse.ctx.eq_ci(pname, "maxclients") {
+                let n = (pulse.cmd.parse_int(pval) ?? 0i64).to_u64()
+                if !max_clients_ok(n, ctx.process.open_files) {
+                    return config_failed(mut out, pname, "The operating system is not able to handle the specified number of clients, try with ${max_clients_for(ctx.process.open_files)}")
+                }
+            }
             if shape_error(pname, pval, mut shape) is .Some(why) { return config_failed(mut out, pname, why) }
             i += 2u64
         }
@@ -707,6 +730,12 @@ fn take(mut s: Start, w: Vec<Vec<u8>>) -> Option<str> {
     let replica = name == "replicaof" || name == "slaveof"
     let n: u64 = if replica { 3 } else { 2 }
     if name == "oom-score-adj-values" { n = 4 }
+    if n > 2 && w.len() == 2 {
+        // `--replicaof "host port"`: Redis also takes the words in one piece.
+        let parts: Vec<Vec<u8>> = [w[0].clone()]
+        for part in words(w[1]) ?? [] { parts.push(part.clone()) }
+        if parts.len() > 2 { return take(mut s, parts) }
+    }
     if w.len() != n && !listed(SEVERAL, key) || w.len() < 2 { return .Some("wrong number of arguments") }
     let b = std.bytes.Bytes.new()
     for i in 1..w.len() {

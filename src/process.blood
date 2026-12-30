@@ -53,6 +53,8 @@ pub struct Facts {
     /// How many more bytes this process could map, and how many it used, at the last `refresh`.
     left: u64 = std.u64.MAX
     resident: u64 = 0
+    /// The soft limit of open files (`RLIMIT_NOFILE`), or `MAX` when unlimited or unknown.
+    pub open_files: u64 = std.u64.MAX
     pub all: CpuTime = CpuTime {}
     pub main: CpuTime = CpuTime {}
 }
@@ -71,6 +73,8 @@ pub fn Facts.read() -> Facts needs { Sys } {
     }
     f.executable = target(c"/proc/self/exe")
     f.dir = target(c"/proc/self/cwd")
+    let nofile = Limit { soft: std.u64.MAX, hard: std.u64.MAX }
+    if Sys.getrlimit(7, mut nofile) == 0 { f.open_files = nofile.soft }
     f.refresh()
     f
 }

@@ -1150,6 +1150,12 @@ pub fn Stream.group_has_consumer(s: Stream, group: [u8], consumer: [u8]) -> bool
     consumer_slot(s.groups[slot], consumer) is .Some(_)
 }
 
+/// Whether `id` is in the pending list of `group`.
+pub fn Stream.group_pending_has(s: Stream, group: [u8], id: Id) -> bool {
+    let .Some(slot) = group_slot(s, group) else { return false }
+    s.groups[slot].pel.get_cloned(id) is .Some(_)
+}
+
 /// Total pending entries across every live group.
 pub fn Stream.pending_total(s: Stream) -> u64 {
     s.pending

@@ -1673,6 +1673,8 @@ def command_stats(ctx):
             ctx.check("large", log == ["200002"] and "fast-command" in events, f"{log} {events}")
 
         # What the doctor says depends on the events, and no threshold is too high for it.
+        # On a busy machine the reset itself can take over 1 ms and count as an event.
+        run("CONFIG SET latency-monitor-threshold 9223372036854775807")
         for c in conns:
             c.command("LATENCY", "RESET", "command", "module-acquire-GIL")
         for limits in ("40 slowlog-log-slower-than -1", "40 slowlog-log-slower-than 100000", "9223372036854775807 slowlog-log-slower-than 1000"):
@@ -1797,7 +1799,11 @@ def ways_in(ctx):
         path = os.path.join(home, "s")
         with open(path, "w") as f:
             f.write("left over")
-        ports = [free_port() for _ in range(3)]
+        ports = []
+        while len(ports) < 3:
+            port = free_port()
+            if port not in ports:
+                ports.append(port)
         got = []
 
         def tidy(x):
@@ -5874,6 +5880,51 @@ def aof_unreadable_directory(ctx):
         os.chmod(d, 0o700)
 
 
+@test("aof_locked", checks=("refused", "waits"), pulse_only=True, timeout=60)
+def aof_locked(ctx):
+    """A log that another process has locked is refused, unless that process lets go of it soon."""
+    path = os.path.join(ctx.tmpdir, "locked.aof")
+    with open(path, "wb") as f:
+        f.write(resp("SET", "k", "v"))
+        f.flush()
+        fcntl.flock(f, fcntl.LOCK_EX)
+        rc, _, err = pulse_expect_exit(ctx, ["--port", str(free_port()), "--aof", path], timeout=10.0)
+        ctx.check("refused", rc == 1 and "Resource temporarily unavailable" in str(err), f"rc={rc} {err!r}")
+        release = threading.Timer(0.3, fcntl.flock, (f, fcntl.LOCK_UN))
+        release.start()
+        srv = ctx.start_pulse(aof=path)
+        release.join()
+        with ctx.conn(srv) as c:
+            ctx.check("waits", c.command("GET", "k")[0] == b"$1\r\nv\r\n", "not loaded")
+
+
+@test("aof_of_redis", checks=("refused", "untouched", "moved"), pulse_only=True, timeout=60)
+def aof_of_redis(ctx):
+    """Pulse doesn't start empty next to Redis's append-only files, and takes the data over from a snapshot."""
+    d = os.path.join(ctx.tmpdir, "fromredis")
+    os.mkdir(d)
+    port = free_port()
+    redis = subprocess.Popen([REDIS_SERVER, "--port", str(port), "--dir", d, "--appendonly", "yes", "--save", ""],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: raw_answers("127.0.0.1", port))
+        with Conn("127.0.0.1", port) as c:
+            expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+            expect_raw(c, ("SAVE",), b"+OK\r\n")
+    finally:
+        redis.terminate()
+        redis.wait()
+    files = sorted(os.listdir(os.path.join(d, "appendonlydir")))
+    args = ["--port", str(free_port()), "--dir", d, "--appendonly", "yes"]
+    rc, _, err = pulse_expect_exit(ctx, args, timeout=5.0)
+    ctx.check("refused", rc == 1 and "appendonly.aof.manifest belongs to an append-only file of Redis" in str(err), f"rc={rc} {err!r}")
+    ctx.check("untouched", sorted(os.listdir(os.path.join(d, "appendonlydir"))) == files, "files changed")
+    srv = ctx.start_pulse(extra_args=["--dir", d, "--appendonly", "yes", "--appenddirname", "pulselog"])
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "k"), b"$1\r\nv\r\n", "not taken over from dump.rdb")
+        ctx.check("moved", os.path.getsize(os.path.join(d, "pulselog", "appendonly.aof")) > 0)
+
+
 @test(
     "aof_second_server_fails",
     checks=("second_fails", "first_alive"),
@@ -9006,6 +9057,38 @@ def full_sync_aof_durability(ctx):
         srv.kill_now()
     finally:
         mc.close()
+
+
+@test("repl_offsets_from_master", checks=("refused", "largest"), pulse_only=True, timeout=30)
+def repl_offsets_from_master(ctx):
+    """A master's offset near 2^63, below zero or with a short ID is refused. It once overflowed and stopped the replica."""
+    srv = ctx.start_pulse()
+    c = ctx.conn(srv)
+    rdb = b"REDIS0011\xff" + b"\0" * 8
+    big = 1 << 62
+    for name, line in (("refused", b"a" * 40 + b" 9223372036854775807"), ("refused", b"a" * 40 + b" %d" % (big + 1)),
+                       ("refused", b"a" * 40 + b" -5"), ("refused", b"abc 5"), ("largest", b"a" * 40 + b" %d" % big)):
+        with socket.socket() as ls:
+            ls.bind(("127.0.0.1", 0))
+            ls.listen(2)
+            ls.settimeout(3.0)
+            expect_raw(c, ("REPLICAOF", "127.0.0.1", str(ls.getsockname()[1])), b"+OK\r\n")
+            m, _ = ls.accept()
+            with m:
+                m.settimeout(3.0)
+                _fake_handshake_to_psync(m)
+                m.sendall(b"+FULLRESYNC " + line + b"\r\n$%d\r\n" % len(rdb) + rdb)
+                if name == "largest":
+                    m.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+                    ctx.check(name, wait_until(lambda: c.command("GET", "k")[0] == b"$1\r\nv\r\n", 3.0), "stream not applied")
+                    ctx.check(name, info_of(c).get("slave_repl_offset") == str(big + 27), info_of(c).get("slave_repl_offset"))
+                else:
+                    closed = b"x"
+                    while closed:
+                        closed = m.recv(100)
+                    ctx.check(name, info_of(c).get("master_link_status") == "down", line)
+        expect_raw(c, ("REPLICAOF", "NO", "ONE"), b"+OK\r\n")
+    c.close()
 
 
 @test("repl_timeout_states", checks=("silent", "slow_rdb", "trickle"), pulse_only=True, timeout=50, alone=True)

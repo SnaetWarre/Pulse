@@ -265,7 +265,7 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
         let pi = pulse.cmd.parse_int(std.bytes.of_str(rest[j..rest.len])) ?? 0
         if pi < 0 || pi > 65535 { port = 0 } else { port = pi.to_u16() }
         if host.len > 0 { set_replica(mut ctx, host, port, now, true) }
-        if ctx.save.loaded.repl_offset >= 0 && ctx.save.loaded.repl_id.len > 0 {
+        if ctx.save.loaded.repl_offset >= 0 && ctx.save.loaded.repl_offset <= MAX_OFFSET && ctx.save.loaded.repl_id.len > 0 {
             ctx.repl.replid = ctx.save.loaded.repl_id.clone()
             ctx.repl.offset = ctx.save.loaded.repl_offset
             if ctx.repl.backlog.active {
@@ -1485,6 +1485,9 @@ fn link_failed(mut ctx: pulse.ctx.Ctx, now: i64, delay: i64) -> bool needs { std
     false
 }
 
+/// The largest offset taken from a master or a file. Replication can go on from it without overflow.
+const MAX_OFFSET: i64 = 4611686018427387904
+
 fn parse_fullresync(line: [u8]) -> Option<(str, i64)> {
     // "+FULLRESYNC <replid> <offset>"
     let text = pulse.ctx.bytes_to_str(line)
@@ -1492,6 +1495,7 @@ fn parse_fullresync(line: [u8]) -> Option<(str, i64)> {
     for w in text.split(" ") { parts.push(w.clone()) }
     if parts.len() < 3 { return .None }
     let off = pulse.cmd.parse_int(std.bytes.of_str(parts[2])) ?? return .None
+    if parts[1].len != 40 || off < 0 || off > MAX_OFFSET { return .None }
     .Some((parts[1].clone(), off))
 }
 
@@ -1499,7 +1503,7 @@ fn continue_replid(line: [u8]) -> Option<str> {
     let text = pulse.ctx.bytes_to_str(line)
     let parts: Vec<str> = []
     for w in text.split(" ") { parts.push(w.clone()) }
-    if parts.len() >= 2 && parts[1].len > 0 { return .Some(parts[1].clone()) }
+    if parts.len() >= 2 && parts[1].len == 40 { return .Some(parts[1].clone()) }
     .None
 }
 

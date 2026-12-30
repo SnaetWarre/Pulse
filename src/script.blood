@@ -895,11 +895,7 @@ fn put_table(e: Engine, t: u32, mut out: std.bytes.Bytes, resp: u8) -> Option<Pa
         let w = e.words
         if vm.heap.get_str(t, w.err) is .Str(s) { pulse.resp.error(mut out, vm.heap.bytes(s)); return .None }
         if vm.heap.get_str(t, w.ok) is .Str(s) {
-            let text = vm.heap.bytes(s)
-            // Like an error it is one line.
-            let from = out.len()
-            pulse.resp.error(mut out, text)
-            out.set(from, '+')
+            pulse.resp.line(mut out, '+', vm.heap.bytes(s))
             return .None
         }
         if vm.heap.get_str(t, w.double) is .Num(x) {

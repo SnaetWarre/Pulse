@@ -413,3 +413,16 @@ test "the log rebuilds repeated idempotent IDs and claims" {
     assert std.bytes.eq(says_at(mut db, 399999, ["XADD", "t", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n300000-1\r\n")
     assert std.bytes.eq(says_at(mut back, 399999, ["XADD", "t", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n300000-1\r\n")
 }
+
+test "xclaim lastid with no claimed entry logs setid" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([19; 16]))
+    db.journaling = true
+    let _ = says_at(mut db, 1000, ["XADD", "s", "1-1", "a", "1"])
+    let _ = says_at(mut db, 1000, ["XGROUP", "CREATE", "s", "g", "0", "ENTRIESREAD", "1"])
+    let from = db.journal.len()
+    let _ = says_at(mut db, 1000, ["XCLAIM", "s", "g", "c", "0", "99-99", "LASTID", "5-5"])
+    let logged = db.journal.view_of()[from..]
+    assert includes(logged, b"SETID")
+    assert !includes(logged, b"18446744073709551615")
+    assert std.bytes.eq(says_at(mut db, 1000, ["XINFO", "GROUPS", "s"]), b"*1\r\n*12\r\n$4\r\nname\r\n$1\r\ng\r\n$9\r\nconsumers\r\n:1\r\n$7\r\npending\r\n:0\r\n$17\r\nlast-delivered-id\r\n$3\r\n5-5\r\n$12\r\nentries-read\r\n:1\r\n$3\r\nlag\r\n:0\r\n")
+}

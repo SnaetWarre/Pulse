@@ -947,6 +947,28 @@ test "command getkeys with wrong key counts" {
     }
     expect(mut db, rq(["COMMAND", "GETKEYS", "EVAL", "s", "1", "a"]), 10, b"*1\r\n$1\r\na\r\n")
     expect(mut db, rq(["COMMAND", "GETKEYS", "ZUNION", "2", "a", "b"]), 10, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+    // A MIGRATE password can be KEYS, and a bare trailing KEYS after it is an error.
+    expect(mut db, rq(["COMMAND", "GETKEYS", "MIGRATE", "h", "1", "k", "0", "10", "AUTH", "KEYS", "KEYS"]), 10, b"-ERR Invalid arguments specified for command\r\n")
+    expect(mut db, rq(["COMMAND", "GETKEYS", "MIGRATE", "h", "1", "k", "0", "10", "AUTH", "KEYS"]), 10, b"*1\r\n$1\r\nk\r\n")
+    expect(mut db, rq(["COMMAND", "GETKEYS", "MIGRATE", "h", "1", "k", "0", "10", "REPLACE", "KEYS"]), 10, b"*1\r\n$1\r\nk\r\n")
+    expect(mut db, rq(["COMMAND", "GETKEYS", "MIGRATE", "h", "1", "", "0", "10", "AUTH", "KEYS", "KEYS", "a"]), 10, b"*1\r\n$1\r\na\r\n")
+}
+
+test "maxclients follows the open file limit" {
+    assert pulse.config.max_clients_for(100) == 68
+    assert pulse.config.max_clients_for(std.u64.MAX) == 4294967295
+    assert pulse.config.max_clients_ok(68, 100) && !pulse.config.max_clients_ok(69, 100)
+    // The reference's 32-bit addition wraps for huge values.
+    assert pulse.config.max_clients_ok(4294967295, 100) && pulse.config.max_clients_ok(4294967264, 100)
+    assert !pulse.config.max_clients_ok(4294967263, 100)
+    let db = new_db()
+    let ctx = lend(mut db, 1000)
+    ctx.process.open_files = 100
+    let a = pulse.ctx.Session.new()
+    let b = pulse.ctx.Session.new()
+    assert std.bytes.eq(send(mut ctx, mut a, rq(["CONFIG", "SET", "maxclients", "68"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut b, rq(["CONFIG", "SET", "maxclients", "69"]), 1000).view_of(), b"-ERR CONFIG SET failed (possibly related to argument 'maxclients') - The operating system is not able to handle the specified number of clients, try with 68\r\n")
+    assert std.bytes.eq(send(mut ctx, mut a, rq(["CONFIG", "GET", "maxclients"]), 1000).view_of(), b"*2\r\n$10\r\nmaxclients\r\n$2\r\n68\r\n")
 }
 
 test "a scattered order visits every entry once and reaches all parts early" {
