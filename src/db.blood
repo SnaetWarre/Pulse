@@ -314,14 +314,16 @@ pub struct Db {
     pub hashes: Pool<Hash> = Pool { at: [] }
     pub zsets: Pool<ZSet> = Pool { at: [] }
     pub streams: Pool<pulse.stream.Stream> = Pool { at: [] }
-    pub arrays: Pool<pulse.array.Array> = Pool { at: [] }
-    pub vectors: Pool<pulse.vector.VectorSet> = Pool { at: [] }
     /// Min-heap of hash field expiries for the active database: earliest expiry first.
     hash_heap: HashHeap = HashHeap {}
     /// Fresh sequence for heap entries so stale ones are skipped.
     hash_seq: u64 = 0
     /// What expired since `take_pending_expired`, kept only while `hooked`.
     pending_expired: Vec<PendingExpire> = []
+    pub arrays: Pool<pulse.array.Array> = Pool { at: [] }
+    pub vectors: Pool<pulse.vector.VectorSet> = Pool { at: [] }
+    /// Arrays waiting to be freed in steps, after `waste` itself.
+    waste_arrays: Vec<pulse.array.Array> = []
 }
 
 /// The key holds another kind of value.
@@ -383,7 +385,7 @@ priv fn release(mut db: Db, kind: Kind, id: u32) {
 
 /// Frees an array that no key holds any more. A large one goes in steps.
 pub fn Db.discard_array(mut db: Db, move a: pulse.array.Array) {
-    if db.waste.takes(a.count()) { db.waste.arrays.push(move a) }
+    if db.waste.takes(a.count()) { db.waste_arrays.push(move a) }
 }
 
 /// Frees a vector set that no key holds any more.
@@ -1160,8 +1162,8 @@ pub fn Db.str_mut(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fai
     let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
     let klen = db.entries[i].klen.to_u64()
-    let blob = db.entries[i].blob.view_of_mut()
-    .Some(blob[klen..blob.len()])
+    let end = db.entries[i].blob.len()
+    .Some(db.entries[i].blob.slice_mut(klen, end))
 }
 
 /// Makes the string at `k`, which has just been set, `raw`, or else text that is no number.

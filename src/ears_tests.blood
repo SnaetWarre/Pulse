@@ -1,0 +1,21 @@
+namespace pulse.ears
+
+test "words of bind keep empty ones" {
+    assert words("") == []
+    assert words("127.0.0.1") == ["127.0.0.1"]
+    assert words("127.0.0.1 ::1") == ["127.0.0.1", "::1"]
+    assert words("127.0.0.1  ::1") == ["127.0.0.1", "", "::1"]
+    assert words(" 127.0.0.1") == ["", "127.0.0.1"]
+    assert words("127.0.0.1 ") == ["127.0.0.1", ""]
+    assert words(" ") == ["", ""]
+}
+
+test "address of a word of bind" {
+    assert address("127.0.0.1") == .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+    assert address("-::1") == .Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST))
+    assert address("*") == .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED))
+    assert address("::*") == .Some(std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0; 16])))
+    assert address("localhost") == .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+    assert address("") is .None
+    assert address("nowhere.invalid") is .None
+}

@@ -710,6 +710,7 @@ pub fn Array.resize(mut a: Array, size: u64, shape: Shape) -> Array {
     let n = kept.len()
     for j in 0..n { let _ = next.set(j, a.value(kept[n - 1 - j], mut scratch), shape) }
     if n > 0 { next.last = n - 1 }
+    next.counted = a.counted
     std.mem.replace(mut a, move next)
 }
 
@@ -760,7 +761,6 @@ pub fn Array.free_some(mut a: Array, most: u64) -> u64 {
 pub fn Array.duplicate(a: Array) -> Array {
     let b = a.clone()
     b.held = 0
-    b.counted = 0
     for c in b.chunks {
         b.held += c.room()
         for s in c.slices { b.held += s.size() }

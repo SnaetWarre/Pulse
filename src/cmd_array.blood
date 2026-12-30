@@ -207,8 +207,8 @@ priv fn parse_limit(s: [u8], mut out: std.bytes.Bytes) -> Option<u64> {
 }
 
 fn arscan(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    if p.argc() != 4 && p.argc() != 6 { return pulse.cmd.reply_arity(mut out, "arscan") }
     let r = parse_range(p, buf) ?? return bad_index(mut out)
+    if p.argc() != 4 && p.argc() != 6 { return pulse.cmd.reply_arity(mut out, "arscan") }
     let limit = std.u64.MAX
     if p.argc() == 6 {
         if !pulse.ctx.eq_ci(p.arg(buf, 4), "limit") { return pulse.cmd.reply_syntax(mut out) }
@@ -296,19 +296,20 @@ fn arring(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut
 }
 
 fn arlastitems(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    if p.argc() > 4 { return pulse.cmd.reply_arity(mut out, "arlastitems") }
     let n = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return pulse.cmd.fail_with(mut out, "ERR invalid COUNT")
+    if n <= 0 { pulse.resp.array(mut out, 0); return .Continue }
+    if p.argc() > 4 { return pulse.cmd.reply_arity(mut out, "arlastitems") }
     let newest_first = p.argc() == 4
     if newest_first && !pulse.ctx.eq_ci(p.arg(buf, 3), "rev") { return pulse.cmd.reply_syntax(mut out) }
     let found = look(mut ctx, p.arg(buf, 1), now)?
-    if found is .None || n <= 0 { pulse.resp.array(mut out, 0); return .Continue }
+    if found is .None { pulse.resp.array(mut out, 0); return .Continue }
     let id = found ?? 0
     let a = ctx.db.arrays.at[id]
     let len = a.len()
     let many = pulse.cmd.least(n.to_u64(), len)
     let newest = a.newest()
     // Gaps count too, so a few values far apart could ask for a reply without end.
-    if many > a.count() && many > RANGE_MAX { return pulse.cmd.fail_with(mut out, "ERR range exceeds maximum of 1000000 items") }
+    if many > a.count() && many > RANGE_MAX { return pulse.cmd.fail_with(mut out, "ERR count exceeds maximum of 1000000 items") }
     pulse.resp.array(mut out, many)
     let scratch: Vec<u8> = []
     // Back from the newest, or on from the oldest.
