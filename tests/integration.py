@@ -5377,7 +5377,9 @@ def tls_context(ctx, cert=None, key=None, ca_file="root.pem", verify=True,
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     if cert is not None:
-        context.load_cert_chain(certfile=files[cert], keyfile=files[key] if key is not None else files[cert.replace(".pem", ".key")])
+        certfile = files[cert] if cert in files else cert
+        keyfile = files[key] if key is not None and key in files else (key if key is not None else (files.get(cert.replace(".pem", ".key")) or cert.replace(".pem", ".key")))
+        context.load_cert_chain(certfile=certfile, keyfile=keyfile)
     if minimum is not None:
         context.minimum_version = minimum
     if maximum is not None:
@@ -5416,6 +5418,105 @@ def tls_ping(ctx, port, context=None, **kwargs):
             return raw == b"+PONG\r\n"
     except Exception:
         return False
+
+
+def _der_len(n):
+    if n < 128:
+        return bytes([n])
+    out = []
+    while n:
+        out.insert(0, n & 255)
+        n >>= 8
+    return bytes([0x80 | len(out)]) + bytes(out)
+
+
+def _der_tlv(tag, content):
+    return bytes([tag]) + _der_len(len(content)) + content
+
+
+def _der_read(buf, pos):
+    tag = buf[pos]
+    p = pos + 1
+    length = buf[p]
+    p += 1
+    if length & 0x80:
+        n = length & 0x7F
+        length = 0
+        for _ in range(n):
+            length = (length << 8) | buf[p]
+            p += 1
+    return tag, pos, p, p + length
+
+
+def _der_children(buf):
+    tag, _, start, end = _der_read(buf, 0)
+    out = []
+    pos = start
+    while pos < end:
+        child = _der_read(buf, pos)
+        out.append(child)
+        pos = child[3]
+    return out
+
+
+def tls_cn_cert(ctx, name, subject=None, cn_bytes=None, value_tag=0x0C):
+    """Makes a client certificate whose subject CN has the given bytes, signed by the test CA.
+
+    OpenSSL's req refuses some CNs and limits CN length, so a placeholder CSR is patched in DER
+    and signed again with openssl dgst and openssl x509.
+    """
+    files = tls_files(ctx)
+    d = os.path.dirname(files["root.pem"])
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise AssertionError("openssl command is needed for TLS tests")
+    csr_path = os.path.join(d, name + ".csr")
+    if cn_bytes is not None:
+        subject = "/CN=PLACEHOLDER"
+    r = subprocess.run([openssl, "req", "-new", "-key", files["client.key"], "-outform", "DER",
+                        "-out", csr_path, "-subj", subject], capture_output=True)
+    if r.returncode != 0:
+        raise AssertionError(f"openssl req failed: {r.stderr.decode(errors='replace')}")
+    csr = open(csr_path, "rb").read()
+    if cn_bytes is not None:
+        outer = _der_children(csr)
+        tbs_raw = csr[outer[0][1]:outer[0][3]]
+        alg_raw = csr[outer[1][1]:outer[1][3]]
+        tbs_children = _der_children(tbs_raw)
+        subject_raw = tbs_raw[tbs_children[1][1]:tbs_children[1][3]]
+        sets = _der_children(subject_raw)
+        set_raw = subject_raw[sets[0][1]:sets[0][3]]
+        atvs = _der_children(set_raw)
+        atv_raw = set_raw[atvs[0][1]:atvs[0][3]]
+        atv_children = _der_children(atv_raw)
+        oid_raw = atv_raw[atv_children[0][1]:atv_children[0][3]]
+        new_atv = _der_tlv(0x30, oid_raw + _der_tlv(value_tag, cn_bytes))
+        new_set = _der_tlv(0x31, new_atv)
+        new_subject = _der_tlv(0x30, new_set)
+        parts = []
+        for i, child in enumerate(tbs_children):
+            parts.append(new_subject if i == 1 else tbs_raw[child[1]:child[3]])
+        new_tbs = _der_tlv(0x30, b"".join(parts))
+        tbs_path = os.path.join(d, name + ".tbs")
+        sig_path = os.path.join(d, name + ".sig")
+        with open(tbs_path, "wb") as f:
+            f.write(new_tbs)
+        r = subprocess.run([openssl, "dgst", "-sha256", "-sign", files["client.key"],
+                            "-out", sig_path, tbs_path], capture_output=True)
+        if r.returncode != 0:
+            raise AssertionError(f"openssl dgst failed: {r.stderr.decode(errors='replace')}")
+        sig = open(sig_path, "rb").read()
+        csr = _der_tlv(0x30, new_tbs + alg_raw + _der_tlv(0x03, b"\x00" + sig))
+        with open(csr_path, "wb") as f:
+            f.write(csr)
+    pem_path = os.path.join(d, name + ".pem")
+    r = subprocess.run([openssl, "x509", "-req", "-inform", "DER", "-in", csr_path,
+                        "-CA", files["root.pem"], "-CAkey", files["root.key"], "-CAcreateserial",
+                        "-out", pem_path, "-days", "2", "-extfile", os.path.join(d, "client.ext")],
+                       capture_output=True)
+    if r.returncode != 0:
+        raise AssertionError(f"openssl x509 failed: {r.stderr.decode(errors='replace')}")
+    return pem_path
 
 
 def tls_server_args(ctx, tls_port, *, cert="server.pem", key="server.key",
@@ -5894,6 +5995,31 @@ def tls_startup_and_restart(ctx):
     assert tls_ping(ctx, tls2)
     ctx.check("restart", True)
     srv2.stop()
+
+
+@test("tls_cn_safety", checks=("nul", "invalid_utf8", "multiple", "long"), pulse_only=True, timeout=40)
+def tls_cn_safety(ctx):
+    files = tls_files(ctx)
+    certs = {
+        "nul": tls_cn_cert(ctx, "cn_nul", cn_bytes=b"admin\x00tail"),
+        "invalid_utf8": tls_cn_cert(ctx, "cn_badutf", cn_bytes=b"bad\xff\xfe", value_tag=0x16),
+        "long": tls_cn_cert(ctx, "cn_long", cn_bytes=b"a" * 300),
+        "multiple": tls_cn_cert(ctx, "cn_multi", subject="/CN=first/CN=second"),
+    }
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="yes"))
+    admin = ctx.conn(srv)
+    expect_raw(admin, ("CONFIG", "SET", "tls-auth-clients-user", "CN"), b"+OK\r\n")
+    # Users whose names a truncating or naive CN reader could pick.
+    for user in ("admin", "first", "a" * 255):
+        expect_raw(admin, ("ACL", "SETUSER", user, "on", "+@all"), b"+OK\r\n")
+    for check, path in certs.items():
+        context = tls_context(ctx, cert=path, key=files["client.key"])
+        c = TLSConn(tls_port, context)
+        expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"default"))
+        c.close()
+        ctx.check(check, True)
+    admin.close()
 
 
 @test(

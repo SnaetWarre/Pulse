@@ -105,14 +105,13 @@ priv fn do_configure(mut ctx: pulse.ctx.Ctx) -> Result<(), str> needs { pulse.os
     let client_cert = ctx.config_get(b"tls-client-cert-file") ?? ""
     let client_key = ctx.config_get(b"tls-client-key-file") ?? ""
     let client_pass = ctx.config_get(b"tls-client-key-file-pass") ?? ""
-    let client_ctx = if client_key.len > 0 {
+    let has_ca = ca_file.len > 0 || ca_dir.len > 0
+    let client_ctx = if has_ca {
         build_client(o, ctx, client_cert, client_key, client_pass, ca_file, ca_dir)?
+    } else if client_cert.len > 0 || client_key.len > 0 {
+        return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server")
     } else {
-        // Keep a client context ready for outgoing connections whenever the server TLS setup works.
-        match build_client(o, ctx, client_cert, client_key, client_pass, ca_file, ca_dir) {
-            .Ok(v) => v,
-            .Err(_) => 0u64,
-        }
+        0u64
     }
     let old_server = ctx.tls.server_ctx
     let old_client = ctx.tls.client_ctx
@@ -262,19 +261,20 @@ priv fn build_client(
     ca_file: str,
     ca_dir: str,
 ) -> Result<u64, str> needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena } {
+    if ca_file.len == 0 && ca_dir.len == 0 {
+        return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server")
+    }
     let ctx_h = match pulse.ossl.Crypto.ctx_new(o, false) {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
     errdefer pulse.ossl.Crypto.ctx_free(o, ctx_h)
-    let verify = pulse.ossl.VERIFY_NONE
     if ca_file.len > 0 {
         let c = try { std.ffi.CStr.from_str(ca_file)? } catch { std.Malformed { .. } => return .Err("tls-ca-cert-file path contains a NUL byte") }
         match pulse.ossl.Crypto.ctx_load_ca_file(o, ctx_h, c) {
             .Ok(_) => {},
             .Err(msg) => return .Err("Failed to configure CA certificate(s) file/directory: $msg"),
         }
-        verify = pulse.ossl.VERIFY_PEER
     }
     if ca_dir.len > 0 {
         let c = try { std.ffi.CStr.from_str(ca_dir)? } catch { std.Malformed { .. } => return .Err("tls-ca-cert-dir path contains a NUL byte") }
@@ -282,9 +282,9 @@ priv fn build_client(
             .Ok(_) => {},
             .Err(msg) => return .Err("Failed to configure CA certificate(s) file/directory: $msg"),
         }
-        verify = pulse.ossl.VERIFY_PEER
     }
-    pulse.ossl.Crypto.ctx_set_verify(o, ctx_h, verify)
+    // Always verify the server and its host name/IP for outgoing connections.
+    pulse.ossl.Crypto.ctx_set_verify(o, ctx_h, pulse.ossl.VERIFY_PEER)
     pulse.ossl.Crypto.ctx_set_options(o, ctx_h, pulse.ossl.OPT_NO_RENEGOTIATION)
     match pulse.ossl.Crypto.ctx_set_protocol(o, ctx_h, pulse.ossl.VERSION_TLS1_2, pulse.ossl.VERSION_TLS1_3) {
         .Ok(_) => {},
@@ -967,7 +967,7 @@ pub layer OutgoingLive: Outgoing needs { pulse.ossl.Crypto, std.mem.Arena, std.s
 }
 
 priv fn do_out_new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.ossl.Crypto, std.mem.Arena } {
-    if ctx.tls.client_ctx == 0 { return .Err("TLS client is not configured") }
+    if ctx.tls.client_ctx == 0 { return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server") }
     let .Some(o) = ctx.tls.ossl else { return .Err("TLS is not loaded") }
     let expected = ctx.config_get(b"tls-expected-peer-name") ?? ""
     let name = if expected.len > 0 { expected } else { host.clone() }

@@ -180,6 +180,12 @@ test "outgoing TLS client checks certificates and exchanges data" {
                             assert pump_handshake(mut ctx, mut bad, server_bad) is .Err(_)
                             Outgoing.free(mut ctx, mut bad)
                             pulse.ossl.Crypto.tls_free(o, server_bad)
+                            // A wrong IP fails the IP SAN check.
+                            let .Ok(bad_ip) = open_pair(mut ctx, "127.0.0.2") else { assert false }
+                            let .Ok(server_ip) = pulse.ossl.Crypto.conn_new_server(o, ctx.tls.server_ctx) else { assert false }
+                            assert pump_handshake(mut ctx, mut bad_ip, server_ip) is .Err(_)
+                            Outgoing.free(mut ctx, mut bad_ip)
+                            pulse.ossl.Crypto.tls_free(o, server_ip)
                             // A client without a certificate is refused when the server requires one.
                             let _ = ctx.config_set(b"tls-client-cert-file", "")
                             let _ = ctx.config_set(b"tls-client-key-file", "")
@@ -213,6 +219,18 @@ test "outgoing TLS client checks certificates and exchanges data" {
                             assert pump_handshake(mut ctx, mut evil, server_evil) is .Err(_)
                             Outgoing.free(mut ctx, mut evil)
                             pulse.ossl.Crypto.tls_free(o4, server_evil)
+                            // Outgoing TLS refuses to run without a CA to check the server against.
+                            let _ = ctx.config_set(b"tls-client-cert-file", "$dir/client.pem")
+                            let _ = ctx.config_set(b"tls-client-key-file", "$dir/client.key")
+                            let _ = ctx.config_set(b"tls-ca-cert-file", "")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Err(_)
+                            let _ = ctx.config_set(b"tls-client-cert-file", "")
+                            let _ = ctx.config_set(b"tls-client-key-file", "")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            match open_pair(mut ctx, "localhost") {
+                                .Ok(_) => assert false,
+                                .Err(msg) => assert msg.starts_with("TLS client requires tls-ca-cert-file"),
+                            }
                         }
                     }
                 }

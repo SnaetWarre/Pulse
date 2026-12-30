@@ -74,7 +74,12 @@ pub extern service Raw {
     @indirect fn ssl_get_error(fp: u64, ssl: u64, ret: i32) -> i32;
     @indirect fn ssl_get1_peer_certificate(fp: u64, ssl: u64) -> u64;
     @indirect fn x509_get_subject_name(fp: u64, cert: u64) -> u64;
-    @indirect fn x509_name_get_text_by_nid(fp: u64, name: u64, nid: i32, mut out: [u8]) -> i32;
+    @indirect fn x509_name_get_index_by_nid(fp: u64, name: u64, nid: i32, lastpos: i32) -> i32;
+    @indirect fn x509_name_get_entry(fp: u64, name: u64, loc: i32) -> u64;
+    @indirect fn x509_name_entry_get_data(fp: u64, entry: u64) -> u64;
+    @indirect fn asn1_string_type(fp: u64, s: u64) -> i32;
+    @indirect fn asn1_string_length(fp: u64, s: u64) -> i32;
+    @indirect fn asn1_string_get0_data(fp: u64, s: u64) -> u64;
     @indirect fn x509_free(fp: u64, cert: u64);
     @indirect fn bio_s_mem(fp: u64) -> u64;
     @indirect fn bio_new(fp: u64, method: u64) -> u64;
@@ -118,6 +123,17 @@ pub const ERROR_ZERO_RETURN: i32 = 6
 
 /// NID_commonName from X509_NAME_get_text_by_NID(3) / obj_mac.h.
 const NID_COMMON_NAME: i32 = 13
+
+/// ASN.1 string tags, from ASN1_STRING_type(3) / asn1.h.
+const V_ASN1_UTF8STRING: i32 = 12
+const V_ASN1_NUMERICSTRING: i32 = 18
+const V_ASN1_PRINTABLESTRING: i32 = 19
+const V_ASN1_T61STRING: i32 = 20
+const V_ASN1_IA5STRING: i32 = 22
+const V_ASN1_VISIBLESTRING: i32 = 26
+const V_ASN1_GENERALSTRING: i32 = 27
+const V_ASN1_UNIVERSALSTRING: i32 = 28
+const V_ASN1_BMPSTRING: i32 = 30
 
 /// BIO_C_SET_BUF_MEM_EOF_RETURN, from BIO_ctrl(3): makes an empty memory BIO read return -1.
 const BIO_C_SET_BUF_MEM_EOF_RETURN: i32 = 130
@@ -174,7 +190,12 @@ pub struct Ossl {
     priv ssl_get_error: u64,
     priv ssl_get1_peer_certificate: u64,
     priv x509_get_subject_name: u64,
-    priv x509_name_get_text_by_nid: u64,
+    priv x509_name_get_index_by_nid: u64,
+    priv x509_name_get_entry: u64,
+    priv x509_name_entry_get_data: u64,
+    priv asn1_string_type: u64,
+    priv asn1_string_length: u64,
+    priv asn1_string_get0_data: u64,
     priv x509_free: u64,
     priv bio_s_mem: u64,
     priv bio_new: u64,
@@ -286,7 +307,12 @@ pub layer OsslLayer: Crypto needs { std.Unsafe, Dl, Raw } {
             ssl_get_error: need(ssl_h, c"SSL_get_error")?,
             ssl_get1_peer_certificate: need(ssl_h, c"SSL_get1_peer_certificate")?,
             x509_get_subject_name: need(crypto_h, c"X509_get_subject_name")?,
-            x509_name_get_text_by_nid: need(crypto_h, c"X509_NAME_get_text_by_NID")?,
+            x509_name_get_index_by_nid: need(crypto_h, c"X509_NAME_get_index_by_NID")?,
+            x509_name_get_entry: need(crypto_h, c"X509_NAME_get_entry")?,
+            x509_name_entry_get_data: need(crypto_h, c"X509_NAME_ENTRY_get_data")?,
+            asn1_string_type: need(crypto_h, c"ASN1_STRING_type")?,
+            asn1_string_length: need(crypto_h, c"ASN1_STRING_length")?,
+            asn1_string_get0_data: need(crypto_h, c"ASN1_STRING_get0_data")?,
             x509_free: need(crypto_h, c"X509_free")?,
             bio_s_mem: need(crypto_h, c"BIO_s_mem")?,
             bio_new: need(crypto_h, c"BIO_new")?,
@@ -528,15 +554,9 @@ pub layer OsslLayer: Crypto needs { std.Unsafe, Dl, Raw } {
 
     fn tls_peer_cn(o: Ossl, t: Tls) -> Option<str> {
         let cert = raw_ssl_get1_peer_certificate(o.ssl_get1_peer_certificate, t.ssl)
-        if cert == 0 { return .None }
+        if cert == 0 { return Option.None }
         let name = raw_x509_get_subject_name(o.x509_get_subject_name, cert)
-        let result = if name == 0 {
-            .None
-        } else {
-            let buf: [u8; 256] = [0; 256]
-            let n = raw_x509_get_text(o.x509_name_get_text_by_nid, name, NID_COMMON_NAME, mut buf)
-            if n <= 0 { .None } else { .Some(std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? "") }
-        }
+        let result = if name == 0 { Option.None } else { cn_of_name(o, name) }
         raw_x509_free(o.x509_free, cert)
         result
     }
@@ -608,7 +628,104 @@ priv fn raw_ssl_shutdown(fp: u64, ssl: u64) -> i32 needs { std.Unsafe, Raw } { p
 priv fn raw_ssl_get_error(fp: u64, ssl: u64, ret: i32) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_get_error(fp, ssl, ret) } }
 priv fn raw_ssl_get1_peer_certificate(fp: u64, ssl: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_get1_peer_certificate(fp, ssl) } }
 priv fn raw_x509_get_subject_name(fp: u64, cert: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_get_subject_name(fp, cert) } }
-priv fn raw_x509_get_text(fp: u64, name: u64, nid: i32, mut out: [u8]) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_name_get_text_by_nid(fp, name, nid, mut out) } }
+priv fn raw_x509_name_index(fp: u64, name: u64, nid: i32, last: i32) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_name_get_index_by_nid(fp, name, nid, last) } }
+priv fn raw_x509_name_entry(fp: u64, name: u64, loc: i32) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_name_get_entry(fp, name, loc) } }
+priv fn raw_x509_entry_data(fp: u64, entry: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_name_entry_get_data(fp, entry) } }
+priv fn raw_asn1_type(fp: u64, s: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.asn1_string_type(fp, s) } }
+priv fn raw_asn1_length(fp: u64, s: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.asn1_string_length(fp, s) } }
+priv fn raw_asn1_data(fp: u64, s: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.asn1_string_get0_data(fp, s) } }
+
+/// Extracts the subject CN as exact UTF-8, refusing several CNs, NUL bytes, invalid UTF-8
+/// and names over 255 bytes rather than letting a truncated C string choose an ACL user.
+priv fn cn_of_name(o: Ossl, name: u64) -> Option<str> needs { std.Unsafe, Raw } {
+    let idx = raw_x509_name_index(o.x509_name_get_index_by_nid, name, NID_COMMON_NAME, -1)
+    if idx < 0 { return Option.None }
+    // A second CN attribute makes the identity ambiguous.
+    if raw_x509_name_index(o.x509_name_get_index_by_nid, name, NID_COMMON_NAME, idx) >= 0 { return Option.None }
+    let entry = raw_x509_name_entry(o.x509_name_get_entry, name, idx)
+    if entry == 0 { return Option.None }
+    let data = raw_x509_entry_data(o.x509_name_entry_get_data, entry)
+    if data == 0 { return Option.None }
+    let kind = raw_asn1_type(o.asn1_string_type, data)
+    let len = raw_asn1_length(o.asn1_string_length, data)
+    if len <= 0 { return Option.None }
+    let ptr = raw_asn1_data(o.asn1_string_get0_data, data)
+    if ptr == 0 { return Option.None }
+    if kind == V_ASN1_BMPSTRING { return cn_from_bmp(ptr, len.to_u64()) }
+    if kind == V_ASN1_UNIVERSALSTRING { return cn_from_universal(ptr, len.to_u64()) }
+    let direct = kind == V_ASN1_UTF8STRING || kind == V_ASN1_NUMERICSTRING || kind == V_ASN1_PRINTABLESTRING
+        || kind == V_ASN1_T61STRING || kind == V_ASN1_IA5STRING || kind == V_ASN1_VISIBLESTRING || kind == V_ASN1_GENERALSTRING
+    if !direct { return Option.None }
+    if len > 255 { return Option.None }
+    let n = len.to_u64()
+    let buf: [u8; 256] = [0; 256]
+    let p = std.ffi.Ptr<u8>.from_raw(ptr)
+    let i: u64 = 0
+    while i < n {
+        let b = p.add(i).read()
+        if b == 0 { return Option.None }
+        buf[i] = b
+        i += 1
+    }
+    let s = try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(s)
+}
+
+priv fn cn_from_bmp(ptr: u64, bytes: u64) -> Option<str> needs { std.Unsafe } {
+    if bytes % 2 != 0 || bytes > 510 { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let p = std.ffi.Ptr<u8>.from_raw(ptr)
+    let i: u64 = 0
+    while i < bytes {
+        let hi = p.add(i).read().to_u32()
+        let lo = p.add(i + 1).read().to_u32()
+        let cp = (hi << 8) | lo
+        if cp == 0 || !push_cp(mut out, cp) { return Option.None }
+        if out.len() > 255 { return Option.None }
+        i += 2
+    }
+    let s = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(s)
+}
+
+priv fn cn_from_universal(ptr: u64, bytes: u64) -> Option<str> needs { std.Unsafe } {
+    if bytes % 4 != 0 || bytes > 1020 { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let p = std.ffi.Ptr<u8>.from_raw(ptr)
+    let i: u64 = 0
+    while i < bytes {
+        let cp = (p.add(i).read().to_u32() << 24) | (p.add(i + 1).read().to_u32() << 16)
+            | (p.add(i + 2).read().to_u32() << 8) | p.add(i + 3).read().to_u32()
+        if cp == 0 || !push_cp(mut out, cp) { return Option.None }
+        if out.len() > 255 { return Option.None }
+        i += 4
+    }
+    let s = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(s)
+}
+
+priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp == 0 { return false }
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        if cp >= 0xD800 && cp <= 0xDFFF { return false }
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        return false
+    }
+    true
+}
 priv fn raw_x509_free(fp: u64, cert: u64) needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_free(fp, cert) } }
 priv fn raw_bio_s_mem(fp: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_s_mem(fp) } }
 priv fn raw_bio_new(fp: u64, method: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_new(fp, method) } }
