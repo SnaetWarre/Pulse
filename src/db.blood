@@ -208,6 +208,19 @@ fn first_step(kind: Kind) -> u64 {
 @inline(always)
 fn step_of(n: u64) -> u8 { (64 - n.leading_zeros()).to_u8() }
 
+/// Keys of each hash slot, in intrusive doubly linked lists that survive the swap-remove order of
+/// `entries`. Only allocated in cluster mode.
+priv const SI_NONE: u32 = 0xffff_ffff
+pub const CLUSTER_SLOTS: u64 = 16384
+
+struct SlotIndex {
+    heads: Vec<u32> = []
+    counts: Vec<u32> = []
+    slot: Vec<u16> = []
+    next: Vec<u32> = []
+    prev: Vec<u32> = []
+}
+
 /// A reply that is sending a string value in pieces. It holds a pin with the value itself, so
 /// no key or database operation can change what it sends.
 pub struct StreamWatch {
@@ -260,6 +273,11 @@ pub struct Db {
     lfu_rng: u64 = 0x9e37_79b9_7f4a_7c15
     /// Whether changes are recorded in `journal`.
     pub journaling: bool = false
+    /// One-shot lookup prepared by the cluster fast path for the command that is about to run.
+    pub prep_valid: bool = false
+    pub prep_found: bool = false
+    pub prep_idx: u64 = 0
+    pub prep_hash: u64 = 0
     /// During a read on a replica, field expiries at or before this time are hidden, never removed.
     pub hide_now: i64 = 0
     pub hide_saved: i64 = 0
@@ -358,6 +376,8 @@ pub struct Db {
     pub vectors: Pool<pulse.vector.VectorSet> = Pool { at: [] }
     /// Arrays waiting to be freed in steps, after `waste` itself.
     waste_arrays: Vec<pulse.array.Array> = []
+    /// The keys of each hash slot. None when cluster mode is off.
+    cluster: Option<SlotIndex> = .None
     /// Values kept for large replies that are still being sent after the key changed or went.
     pins: Vec<Option<Vec<u8>>> = []
     pin_refs: Vec<u32> = []
@@ -387,6 +407,117 @@ fn copy_bytes(s: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(s.len())
     out.push_bytes(s)
     out
+}
+
+fn SlotIndex.add(mut si: SlotIndex, slot: u16, i: u64) {
+    let s = slot.to_u64()
+    let head = si.heads[s]
+    si.slot.push(slot)
+    si.next.push(head)
+    si.prev.push(SI_NONE)
+    if head != SI_NONE { si.prev[head.to_u64()] = i.to_u32() }
+    si.heads[s] = i.to_u32()
+    si.counts[s] += 1
+}
+
+fn SlotIndex.remove(mut si: SlotIndex, i: u64, last: u64) {
+    let s = si.slot[i].to_u64()
+    let p = si.prev[i]
+    let n = si.next[i]
+    if p != SI_NONE { si.next[p.to_u64()] = n } else { si.heads[s] = n }
+    if n != SI_NONE { si.prev[n.to_u64()] = p }
+    si.counts[s] -= 1
+    if i != last {
+        let ls = si.slot[last].to_u64()
+        let lp = si.prev[last]
+        let ln = si.next[last]
+        si.slot[i] = si.slot[last]
+        si.next[i] = ln
+        si.prev[i] = lp
+        if lp != SI_NONE { si.next[lp.to_u64()] = i.to_u32() } else { si.heads[ls] = i.to_u32() }
+        if ln != SI_NONE { si.prev[ln.to_u64()] = i.to_u32() }
+    }
+    let a = try { si.slot.pop()? } catch { std.NotFound { .. } => 0u16 }
+    let b = try { si.next.pop()? } catch { std.NotFound { .. } => 0u32 }
+    let c = try { si.prev.pop()? } catch { std.NotFound { .. } => 0u32 }
+    let _ = (a, b, c)
+}
+
+fn SlotIndex.clear(mut si: SlotIndex) {
+    for i in 0..CLUSTER_SLOTS { si.heads[i] = SI_NONE; si.counts[i] = 0 }
+    si.slot.clear()
+    si.next.clear()
+    si.prev.clear()
+}
+
+/// Starts keeping the keys of each slot in lists. Existing keys are linked once.
+pub fn Db.enable_slot_index(mut db: Db) {
+    if db.cluster is .Some(_) { return }
+    let si = SlotIndex {
+        heads: Vec.filled(CLUSTER_SLOTS, SI_NONE),
+        counts: Vec.filled(CLUSTER_SLOTS, 0u32),
+        slot: Vec.with_capacity(db.entries.len()),
+        next: Vec.with_capacity(db.entries.len()),
+        prev: Vec.with_capacity(db.entries.len()),
+    }
+    for i in 0..db.entries.len() {
+        let k = db.entries[i].blob[0..db.entries[i].klen.to_u64()]
+        let s = pulse.crc.key_slot(k)
+        si.add(s, i)
+    }
+    db.cluster = .Some(si)
+}
+
+/// Links the new last entry into its slot list.
+@inline(always)
+priv fn index_add(mut db: Db, i: u64) {
+    if db.cluster is .None { return }
+    let taken = std.mem.replace(mut db.cluster, .None)
+    let .Some(si) = taken else { return }
+    let n = db.entries[i]
+    let s = pulse.crc.key_slot(n.blob[0..n.klen.to_u64()])
+    si.add(s, i)
+    db.cluster = .Some(si)
+}
+
+/// Takes entry `i` out of its slot list, moving `last`'s place in the arrays into `i`.
+@inline(always)
+priv fn index_remove(mut db: Db, i: u64, last: u64) {
+    if db.cluster is .None { return }
+    let taken = std.mem.replace(mut db.cluster, .None)
+    let .Some(si) = taken else { return }
+    si.remove(i, last)
+    db.cluster = .Some(si)
+}
+
+@inline(always)
+priv fn index_clear(mut db: Db) {
+    if db.cluster is .None { return }
+    let taken = std.mem.replace(mut db.cluster, .None)
+    let .Some(si) = taken else { return }
+    si.clear()
+    db.cluster = .Some(si)
+}
+
+pub fn Db.slot_count(db: Db, slot: u16) -> u64 {
+    let .Some(si) = db.cluster else { return 0 }
+    si.counts[slot.to_u64()].to_u64()
+}
+
+/// Appends up to `limit` entry indexes of `slot` to `out`.
+pub fn Db.slot_entries(db: Db, slot: u16, limit: u64, mut out: Vec<u64>) {
+    let .Some(si) = db.cluster else { return }
+    let at = si.heads[slot.to_u64()]
+    if at == SI_NONE { return }
+    let mut_idx = at.to_u64()
+    while mut_idx < si.next.len() && out.len() < limit {
+        out.push(mut_idx)
+        let n = si.next[mut_idx]
+        if n == SI_NONE { break }
+        // A stale list must never loop forever.
+        if n.to_u64() == mut_idx { break }
+        mut_idx = n.to_u64()
+    }
 }
 
 pub fn Db.new(key: std.crypto.SipKey) -> Db {
@@ -796,6 +927,7 @@ pub fn Db.flush(mut db: Db) {
     db.hash_heap = HashHeap {}
     db.sizes = no_sizes()
     db.pending_expired = []
+    index_clear(mut db)
 }
 
 priv fn drop_pools(mut db: Db) {
@@ -884,6 +1016,7 @@ pub fn Db.flush_all(mut db: Db) {
     db.hash_heap = HashHeap {}
     db.sizes = no_sizes()
     db.pending_expired = []
+    index_clear(mut db)
     drop_pools(mut db)
 }
 
@@ -1280,6 +1413,7 @@ priv fn insert(mut db: Db, move e: Entry) {
     db.sizes[size_place(db, e)] += 1
     e.access = if db.lfu { lfu_minutes(db) << 8 | LFU_NEW } else { db.clock }
     db.entries.push(move e)
+    index_add(mut db, n)
 }
 
 /// Makes room for one more key.
@@ -1330,6 +1464,7 @@ priv fn detach_at(mut db: Db, i: u64) -> Entry {
         if db.entries[last].expire_ms != 0 { db.due.hear(db.entries[last].expire_ms) }
     }
     if db.next.linked > 0 { detach_next(mut db, i, last) }
+    index_remove(mut db, i, last)
     let e = try { db.entries.pop()? } catch { std.NotFound { .. } => return Entry { hash: 0, klen: 0, kind: .Str, blob: [] } }
     if i != last {
         std.mem.replace(mut db.entries[i], move e)
@@ -1370,6 +1505,7 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
 
 @cold
 priv fn drop_expired(mut db: Db, k: [u8], i: u64) {
+    if db.replica { return }
     journal_del(mut db, k)
     db.expired_keys += 1
     if db.hooked { note_expired(mut db, k, .Key, false, []) }
@@ -1390,14 +1526,46 @@ pub fn note_over(mut db: Db, k: [u8], retyped: bool) {
     if retyped { note_expired(mut db, k, .Retyped, false, []) }
 }
 
+/// Precomputes one lookup for the cluster fast path, returning the stored slot when `k` is live.
+@inline(always)
+pub fn Db.prepare_fast(mut db: Db, k: [u8], now: i64) -> Option<u16> {
+    let h = hash_of(db, k)
+    let found = seek(db, k, h)
+    if found is .Some(i) {
+        let exp = db.entries[i].expire_ms
+        if exp != 0 && now != 0 && exp <= now {
+            db.prep_valid = false
+            return .None
+        }
+        if db.cluster is .Some(si) && i < si.slot.len() {
+            db.prep_valid = true
+            db.prep_found = true
+            db.prep_idx = i
+            db.prep_hash = h
+            return .Some(si.slot[i])
+        }
+        db.prep_valid = false
+        return .None
+    }
+    db.prep_valid = true
+    db.prep_found = false
+    db.prep_idx = 0
+    db.prep_hash = h
+    .None
+}
+
 /// The index of `k`'s entry. An expired key is removed first, and journaled as `DEL k`.
 /// Any other change to the keyspace may move the index.
 @inline(always)
 pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> {
+    if db.prep_valid {
+        db.prep_valid = false
+        if !db.prep_found { return .None }
+        return .Some(db.prep_idx)
+    }
     let .Some(i) = seek(db, k, hash_of(db, k)) else { return .None }
     let exp = db.entries[i].expire_ms
     if exp != 0 && now != 0 && exp <= now {
-        if db.replica { return .None }
         drop_expired(mut db, k, i)
         return .None
     }
@@ -1561,12 +1729,27 @@ fn expire_now(mut db: Db, k: [u8], i: u64) {
 }
 
 pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
-    let hash = hash_of(db, k)
-    let found = seek(db, k, hash)
-    if found is .Some(old) {
-        if late(db, old) {
-            expire_now(mut db, k, old)
-            found = .None
+    let hash: u64 = 0u64
+    let found: Option<u64> = .None
+    if db.prep_valid {
+        db.prep_valid = false
+        if db.prep_found && db.prep_idx < db.entries.len() {
+            hash = 0u64
+            found = .Some(db.prep_idx)
+        } else if !db.prep_found {
+            hash = db.prep_hash
+        } else {
+            hash = hash_of(db, k)
+            found = seek(db, k, hash)
+            if found is .Some(old) {
+                if late(db, old) { expire_now(mut db, k, old); found = .None }
+            }
+        }
+    } else {
+        hash = hash_of(db, k)
+        found = seek(db, k, hash)
+        if found is .Some(old) {
+            if late(db, old) { expire_now(mut db, k, old); found = .None }
         }
     }
     let .Some(i) = found else {
@@ -2644,6 +2827,7 @@ pub fn Db.shell(db: Db) -> Db {
     out.tell_misses = db.tell_misses
     out.tell_new = db.tell_new
     out.replica = db.replica
+    if db.cluster is .Some(_) { out.enable_slot_index() }
     out
 }
 

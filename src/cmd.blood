@@ -319,6 +319,10 @@ fn arity_ok(id: u64, argc: u64) -> bool {
 /// The file of each command family. `.None` means that Pulse doesn't have the command yet.
 @inline(always)
 fn route(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<Action> fails { pulse.db.WrongType } {
+    // The three commonest plain string commands skip both dispatch tables.
+    if id == pulse.table.C_GET { return .Some(pulse.cmd_string.get(mut ctx, mut ses, p, buf, now, mut out)?) }
+    if id == pulse.table.C_SET { return .Some(pulse.cmd_string.set(mut ctx, mut ses, p, buf, now, mut out)?) }
+    if id == pulse.table.C_INCR { return .Some(pulse.cmd_string.incr(mut ctx, mut ses, p, buf, now, mut out, 1)?) }
     match pulse.table.FAMILY[id] {
         pulse.table.F_STRING => pulse.cmd_string.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
         pulse.table.F_KEYS => pulse.cmd_keys.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
@@ -410,7 +414,9 @@ fn timed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     if runner && ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
     let from = std.perf.now_ns()
     let act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
-    pulse.stats.ran_alone(mut ctx, ses, p, buf, id, std.perf.now_ns().saturating_sub(from), out.view_of()[before..out.len()])
+    let spent = std.perf.now_ns().saturating_sub(from)
+    pulse.stats.ran_alone(mut ctx, ses, p, buf, id, spent, out.view_of()[before..out.len()])
+    if ctx.cluster.on { pulse.cluster_route.record_stats(mut ctx, p, p.pos.saturating_sub(p.start), out.len().saturating_sub(before), spent) }
     if !runner && ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
     act
 }
@@ -486,7 +492,7 @@ fn allowed_subscribed(id: u64) -> bool {
 }
 
 /// Commands that CLIENT PAUSE WRITE holds back.
-fn writes(id: u64) -> bool {
+pub fn writes(id: u64) -> bool {
     pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE != 0 || match id {
         pulse.table.C_PUBLISH | pulse.table.C_SPUBLISH | pulse.table.C_PFCOUNT | pulse.table.C_EVAL
             | pulse.table.C_EVALSHA | pulse.table.C_FCALL => true,
@@ -585,6 +591,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         return .None
     }
     if ctx.scripts.busy && !while_busy(p, buf, id) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(pulse.script.busy_text(ctx))) }
+    if !pulse.cluster_route.before_exec(mut ctx, mut ses, p, buf, id, mut out) { return .None }
     if ctx.repl.gates & 1u8 != 0 && !ses.from_master {
         if repl_gate(mut ctx, mut ses, id, top, mut out) is .Some(r) { return .Some(r) }
     }
@@ -635,6 +642,7 @@ fn put_early(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, before: u64) {
 
 /// The path for everything but a plain command from a client in no special state.
 fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, top: Option<u64>) -> Action {
+    ctx.db.prep_valid = false
     let before = out.len()
     let skipped = ses.skip_replies > 0
     let silent = ses.reply_mode == 1 || skipped
@@ -695,7 +703,8 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 /// permission to check, subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
-        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing && ctx.repl.plain_ok && !ctx.db.journaling && !ctx.db.replica
+        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing
+        && ctx.repl.plain_ok
 }
 
 @inline(never)
@@ -723,13 +732,29 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
     if top is .Some(id) {
         let span = pulse.table.SPAN[id].to_u64()
         if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 && !ctx.db.over() {
-            ses.last_cmd = id
-            // A large command doesn't hide behind small ones of the same kind.
-            if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
-            let from = out.len()
-            let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
-            pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
-            return act
+            if !ctx.cluster.on {
+                ses.last_cmd = id
+                // A large command doesn't hide behind small ones of the same kind.
+                if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
+                let from = out.len()
+                let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+                pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
+                return act
+            }
+            if pulse.cluster_route.fast_route(mut ctx, ses, p, buf, id, now) {
+                ses.last_cmd = id
+                // A large command doesn't hide behind small ones of the same kind.
+                if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
+                let from = out.len()
+                let fast_mark = ctx.cluster.routed_has
+                let started = if fast_mark { std.perf.now_ns() } else { 0 }
+                let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+                if fast_mark {
+                    pulse.cluster_route.record_stats(mut ctx, p, p.pos.wrapping_sub(p.start), out.len().wrapping_sub(from), std.perf.now_ns().saturating_sub(started))
+                }
+                pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
+                return act
+            }
         }
     }
     pulse.stats.end(mut ctx, mut run)

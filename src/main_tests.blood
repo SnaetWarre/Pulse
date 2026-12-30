@@ -69,7 +69,13 @@ test "options: what is wrong" {
         assert refused("--port") == "$head'port'\nwrong number of arguments"
         assert refused("--bogus") == "$head'bogus'\nBad directive or wrong number of arguments"
         assert refused("--appendonly yes") == ""
-        assert refused("--cluster-enabled yes").contains("Pulse does not support this yet")
+        assert refused("--cluster-enabled yes") == ""
+        let .Ok(cfgprot) = started("--cluster-enabled yes") else { assert false; return }
+        assert pulse.config.validate(cfgprot) is .Some(_)
+        let .Ok(cfgtls) = started("--cluster-enabled yes --tls-cluster yes") else { assert false; return }
+        assert pulse.config.validate(cfgtls) is .None
+        let .Ok(cfgopen) = started("--cluster-enabled yes --cluster-bus-port-protected-mode no") else { assert false; return }
+        assert pulse.config.validate(cfgopen) is .None
         let .Ok(aofcfg) = started("--appendonly yes") else { assert false; return }
         let aofon = false
         for (name, value) in aofcfg.values { if name == "appendonly" { assert value == "yes"; aofon = true } }

@@ -1,0 +1,250 @@
+/// Checks a command against the cluster's slot layout and writes redirects or errors.
+namespace pulse.cluster_route
+
+/// The key positions of a command, including the channel of sharded pub/sub commands.
+fn command_keys(p: pulse.resp.Parser, buf: [u8], id: u64, mut out: Vec<u64>) {
+    if id == pulse.table.C_SSUBSCRIBE || id == pulse.table.C_SPUBLISH {
+        let start: u64 = if id == pulse.table.C_SPUBLISH { 1u64 } else { 1u64 }
+        let end: u64 = if id == pulse.table.C_SPUBLISH { 2u64 } else { p.argc() }
+        let i = start
+        while i < end && i < p.argc() {
+            out.push(i)
+            i += 1
+        }
+        return
+    }
+    for (at, _) in pulse.cmd_server.keys_used(p, buf, 0, id) { out.push(at) }
+}
+
+fn slot_of_keys(p: pulse.resp.Parser, buf: [u8], keys: Vec<u64>) -> (u16, bool) {
+    // The slot of the first key, and whether all keys share it.
+    let first: u16 = 0
+    let have = false
+    for at in keys {
+        let s = pulse.crc.key_slot(p.arg(buf, at))
+        if !have { first = s; have = true }
+        else if s != first { return (first, false) }
+    }
+    (first, true)
+}
+
+fn reply_error(mut out: std.bytes.Bytes, text: str) -> bool {
+    pulse.resp.error(mut out, std.bytes.of_str(text))
+    false
+}
+
+fn reply_moved(mut out: std.bytes.Bytes, prefix: str, slot: u16, ctx: pulse.ctx.Ctx, target: u64) -> bool {
+    let ep = pulse.cluster.redirect_to(ctx.cluster, target)
+    let b = std.bytes.Bytes.new()
+    b.push_str("$prefix $slot $ep")
+    pulse.resp.error(mut out, b.view_of())
+    false
+}
+
+fn api_write(id: u64) -> bool {
+    pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE != 0
+}
+
+/// Whether the command counts as a write for cluster read-only/replica rules.
+pub fn is_write(p: pulse.resp.Parser, buf: [u8], id: u64) -> bool {
+    if api_write(id) { return true }
+    match id {
+        pulse.table.C_EVAL | pulse.table.C_EVALSHA | pulse.table.C_FCALL | pulse.table.C_PUBLISH | pulse.table.C_SPUBLISH => true,
+        _ => false,
+    }
+}
+
+fn exists_in_db(mut ctx: pulse.ctx.Ctx, k: [u8]) -> bool {
+    ctx.db.find(k, ctx.now_ms) is .Some(_)
+}
+
+fn allow(mut ctx: pulse.ctx.Ctx, slot: u16) -> bool {
+    ctx.cluster.routed_slot = slot
+    ctx.cluster.routed_has = true
+    true
+}
+
+/// Fast gate for a plain command whose key is in a quiet slot owned by this master.
+/// Any other case returns false and takes the ordinary checked path.
+@inline(always)
+pub fn fast_route(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, now: i64) -> bool {
+    ctx.db.prep_valid = false
+    if !ctx.cluster.fast_ok || ses.asking { return false }
+    if id != pulse.table.C_GET && id != pulse.table.C_SET && id != pulse.table.C_INCR { return false }
+    let key = p.arg(buf, 1)
+    let slot = if ctx.db.prepare_fast(key, now) is .Some(stored) { stored } else { pulse.crc.key_slot(key) }
+    let w = slot.to_u64()
+    if (ctx.cluster.fast_bits[w >> 6u64] & (1u64 << (w & 63u64))) == 0u64 {
+        ctx.db.prep_valid = false
+        return false
+    }
+    if ctx.cluster.stats_mode != 0u8 {
+        ctx.cluster.routed_slot = slot
+        ctx.cluster.routed_has = true
+    }
+    true
+}
+
+/// Checks the cluster state and slot of a command with keys. Writes the reply into `out`.
+/// Returns true when the command may run.
+pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, mut out: std.bytes.Bytes) -> bool {
+    if !ctx.cluster.on { return true }
+    ctx.cluster.routed_has = false
+    let asking = ses.asking
+    // ASKING is good for one command, or for the whole transaction when that command is MULTI.
+    if !ses.multi && id != pulse.table.C_ASKING && id != pulse.table.C_MULTI { ses.asking = false }
+    if id == pulse.table.C_ASKING || id == pulse.table.C_READONLY || id == pulse.table.C_READWRITE { return true }
+    let keys: Vec<u64> = []
+    command_keys(p, buf, id, mut keys)
+    let st = ctx.cluster
+    let write = is_write(p, buf, id)
+    let majority = pulse.cluster_io.majority_healthy(ctx)
+    if keys.len() == 0 {
+        if !majority && write && st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0 {
+            if st.allow_reads_when_down {
+                return reply_error(mut out, "CLUSTERDOWN The cluster is down and only accepts read commands")
+            }
+            return reply_error(mut out, "CLUSTERDOWN The cluster is down")
+        }
+        return true
+    }
+    let (slot, same) = slot_of_keys(p, buf, keys)
+    if !same { return reply_error(mut out, "CROSSSLOT Keys in request don't hash to the same slot") }
+    let held = Held { total: keys.len() }
+    if st.migrating[slot.to_u64()] != pulse.cluster.NONE || st.importing[slot.to_u64()] != pulse.cluster.NONE {
+        // MIGRATE moves what is there, whichever side of the move this is.
+        if id == pulse.table.C_MIGRATE { return allow(mut ctx, slot) }
+        for at in keys {
+            if exists_in_db(mut ctx, p.arg(buf, at)) { held.found += 1 }
+            if p.arg(buf, at) != p.arg(buf, keys[0]) { held.differ = true }
+        }
+    }
+    let ask = asking || pulse.table.FLAGS[id] & pulse.table.FLAG_ASKING != 0
+    let shard = id == pulse.table.C_SSUBSCRIBE || id == pulse.table.C_SPUBLISH
+    route(mut ctx, ses, slot, held, write, ask, shard, majority, mut out)
+}
+
+/// The keys of a request in a slot that is on the move.
+struct Held { total: u64, found: u64 = 0, differ: bool = false }
+
+/// Decides where a request for `slot` belongs. Returns true when it may run here.
+fn route(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, slot: u16, held: Held, write: bool, ask: bool, shard: bool, majority: bool, mut out: std.bytes.Bytes) -> bool {
+    let st = ctx.cluster
+    let s = slot.to_u64()
+    let owner_raw = st.owners[s]
+    if owner_raw == pulse.cluster.NONE { return reply_error(mut out, "CLUSTERDOWN Hash slot not served") }
+    let owner = owner_raw.to_u64()
+    // A minority master stops after the node timeout. A failed cluster refuses work unless coverage is loose.
+    if !majority || !st.state_ok && st.require_full {
+        if !st.allow_reads_when_down { return reply_error(mut out, "CLUSTERDOWN The cluster is down") }
+        if write { return reply_error(mut out, "CLUSTERDOWN The cluster is down and only accepts read commands") }
+    }
+    if owner == 0 {
+        // Migrating slots: existing keys stay here, missing ones are asked for at the target.
+        let target = st.migrating[s]
+        if target == pulse.cluster.NONE || held.found == held.total { return allow(mut ctx, slot) }
+        if held.found == 0 { return reply_moved(mut out, "ASK", slot, ctx, target.to_u64()) }
+        return reply_error(mut out, "TRYAGAIN Multiple keys request during rehashing of slot")
+    }
+    // The slot belongs to another node.
+    if st.importing[s] != pulse.cluster.NONE && ask {
+        // Some of several keys may still be at the source.
+        if held.differ && held.found < held.total { return reply_error(mut out, "TRYAGAIN Multiple keys request during rehashing of slot") }
+        return allow(mut ctx, slot)
+    }
+    // A replica serves reads of its master's slots when the client said READONLY, and always
+    // handles sharded pub/sub for those slots.
+    if st.nodes[0].is_slave() && st.nodes[owner].id == st.nodes[0].master_id && (shard || ses.readonly && !write) {
+        return allow(mut ctx, slot)
+    }
+    reply_moved(mut out, "MOVED", slot, ctx, owner)
+}
+
+/// Records the CPU time, request bytes and reply bytes of the command that just ran for its slot.
+pub fn record_stats(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, req_bytes: u64, reply_bytes: u64, ns: u64) {
+    if !ctx.cluster.on || !ctx.cluster.routed_has { return }
+    ctx.cluster.routed_has = false
+    let slot = ctx.cluster.routed_slot.to_u64()
+    ctx.cluster.slot_cpu[slot] += ns / 1000
+    ctx.cluster.slot_net_in[slot] += req_bytes
+    ctx.cluster.slot_net_out[slot] += reply_bytes
+    let _ = p
+}
+
+/// Checks the keys of a whole transaction at EXEC: its slot may have moved since the commands were queued.
+pub fn exec_allowed(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> bool {
+    let slot: u16 = 0
+    let write = false
+    let first: Vec<u8> = []
+    let held = Held { total: 0 }
+    for q in ses.multi_queue {
+        let req = std.bytes.Bytes.with_capacity(64u64)
+        pulse.resp.array(mut req, q.args.len())
+        for a in q.args { pulse.resp.bulk(mut req, a.view_of()) }
+        let p = pulse.resp.Parser.new()
+        if !(p.next(req.view_of()) is .Ready) { continue }
+        let .Some(top) = pulse.table.lookup(p.arg(req.view_of(), 0)) else { continue }
+        let id = if pulse.table.SUBS[top] != 0 && p.argc() >= 2 { pulse.table.lookup_sub(top, p.arg(req.view_of(), 1)) ?? top } else { top }
+        let keys: Vec<u64> = []
+        command_keys(p, req.view_of(), id, mut keys)
+        if keys.len() == 0 { continue }
+        let (s, same) = slot_of_keys(p, req.view_of(), keys)
+        if !same || held.total > 0 && s != slot { return reply_error(mut out, "CROSSSLOT Keys in request don't hash to the same slot") }
+        if held.total == 0 { slot = s; first = p.arg(req.view_of(), keys[0]).to_vec() }
+        if is_write(p, req.view_of(), id) { write = true }
+        held.total += keys.len()
+        if ctx.cluster.migrating[s.to_u64()] == pulse.cluster.NONE && ctx.cluster.importing[s.to_u64()] == pulse.cluster.NONE { continue }
+        for at in keys {
+            if exists_in_db(mut ctx, p.arg(req.view_of(), at)) { held.found += 1 }
+            if p.arg(req.view_of(), at) != first.view_of() { held.differ = true }
+        }
+    }
+    if held.total == 0 { return true }
+    let majority = pulse.cluster_io.majority_healthy(ctx)
+    route(mut ctx, ses, slot, held, write, ses.asking, false, majority, mut out)
+}
+
+/// The check for a command called from inside a script. Returns an error text to raise, or nothing.
+pub fn script_check(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], id: u64) -> Option<Vec<u8>> {
+    if !ctx.cluster.on { return .None }
+    let keys: Vec<u64> = []
+    command_keys(p, buf, id, mut keys)
+    if keys.len() == 0 { return .None }
+    let (slot, same) = slot_of_keys(p, buf, keys)
+    if !same {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Command '${pulse.table.COMMANDS[id].name}' in script attempted to access keys that don't hash to the same slot")
+        return .Some(b.into_vec())
+    }
+    let st = ctx.cluster
+    if st.owners[slot.to_u64()] == pulse.cluster.NONE {
+        return .Some(b"ERR Script attempted to access a slot not served".to_vec())
+    }
+    if !st.slot_local(slot) {
+        return .Some(b"ERR Script attempted to access a non local key in a cluster node".to_vec())
+    }
+    let write = is_write(p, buf, id)
+    if !pulse.cluster_io.majority_healthy(ctx) {
+        if !(st.allow_reads_when_down && !write) {
+            return .Some(b"ERR Script attempted to execute a command while the cluster is down".to_vec())
+        }
+    }
+    if !st.state_ok && st.require_full {
+        if !(st.allow_reads_when_down && !write) {
+            return .Some(b"ERR Script attempted to execute a command while the cluster is down".to_vec())
+        }
+    }
+    .None
+}
+
+/// Checks that a command's key slot is the one a script was called for, if any. Returns whether
+/// the slot is fine.
+pub fn script_allowed(ctx: pulse.ctx.Ctx, slot: u16) -> bool {
+    !ctx.cluster.on || ctx.cluster.slot_local(slot)
+}
+
+/// Consumes ASKING or READONLY flags when a new connection session starts from RESET.
+pub fn reset_session(mut ses: pulse.ctx.Session) {
+    ses.asking = false
+    ses.readonly = false
+}

@@ -259,6 +259,11 @@ pub fn Db.key_size(mut db: Db, k: [u8], now: i64) -> Option<u64> {
     .Some(std.mem.size_of<Entry>() + 8 + pulse.dict.block_size(db.entries[i].blob.cap()) + value_size(db, db.entries[i].kind, db.entries[i].id))
 }
 
+/// The memory that entry `i` and its value take.
+pub fn Db.entry_size(db: Db, i: u64) -> u64 {
+    std.mem.size_of<Entry>() + 8 + pulse.dict.block_size(db.entries[i].blob.cap()) + value_size(db, db.entries[i].kind, db.entries[i].id)
+}
+
 /// How readily entry `i` of a database goes, the highest first, or `.None` when it must stay.
 fn Db.rank(db: Db, e: Entry, order: Order, volatile: bool, dice: u64) -> Option<u64> {
     if e.flags & KEY_NO_EVICT != 0 || volatile && e.expire_ms == 0 { return .None }

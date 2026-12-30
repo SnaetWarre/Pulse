@@ -72,9 +72,9 @@ fn reply_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.
     pulse.resp.bulk(mut out, "id")
     pulse.resp.integer(mut out, ses.id.to_i64())
     pulse.resp.bulk(mut out, "mode")
-    pulse.resp.bulk(mut out, "standalone")
+    pulse.resp.bulk(mut out, if ctx.cluster.on { "cluster" } else { "standalone" })
     pulse.resp.bulk(mut out, "role")
-    pulse.resp.bulk(mut out, "master")
+    pulse.resp.bulk(mut out, if ctx.repl.role == pulse.repl.ROLE_MASTER { "master" } else { "replica" })
     pulse.resp.bulk(mut out, "modules")
     push_modules(mut out, resp)
 }
@@ -703,6 +703,8 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     ses.authenticated = ctx.users.open()
     for kind in [pulse.ctx.CHANNEL, pulse.ctx.PATTERN, pulse.ctx.SHARD] { let _ = ctx.unsubscribe_all(ses.slot, kind) }
     ses.restricted_pubsub = false
+    ses.asking = false
+    ses.readonly = false
     pulse.resp.simple(mut out, "RESET")
     .Continue
 }
