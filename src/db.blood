@@ -1547,12 +1547,17 @@ priv fn note_set(mut db: Db, k: [u8]) {
 }
 
 /// `set` for a command that changes the string at `k`, and doesn't replace it.
+@cold
+fn expire_now(mut db: Db, k: [u8], i: u64) {
+    if db.replica { remove_at(mut db, i) } else { drop_expired(mut db, k, i) }
+}
+
 pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let hash = hash_of(db, k)
     let found = seek(db, k, hash)
     if found is .Some(old) {
         if late(db, old) {
-            if db.replica { remove_at(mut db, old) } else { drop_expired(mut db, k, old) }
+            expire_now(mut db, k, old)
             found = .None
         }
     }
@@ -1560,7 +1565,7 @@ pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
         return
     }
-    if expire_ms != 0 || db.entries[i].expire_ms != 0 { note_expiry(mut db, i, expire_ms) }
+    if (expire_ms | db.entries[i].expire_ms) != 0 { note_expiry(mut db, i, expire_ms) }
     db.entries[i].flags &= KEY_NO_EVICT
     let was = db.entries[i].blob.len()
     if db.entries[i].kind != .Str {

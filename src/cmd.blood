@@ -269,19 +269,22 @@ fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
     }
 }
 
+@cold
+fn finish_journal(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
+    ctx.db.journal_here()
+    if !ctx.capture_journal {
+        if ctx.has_override {
+            ctx.db.journal.push_bytes(ctx.override.view_of())
+        } else {
+            journal_raw(mut ctx.db, p, buf)
+        }
+    }
+}
+
 @inline(always)
 fn finish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
     if ctx.prop_default || ctx.has_override {
-        if ctx.db.journaling && !ctx.replay {
-            ctx.db.journal_here()
-            if !ctx.capture_journal {
-                if ctx.has_override {
-                    ctx.db.journal.push_bytes(ctx.override.view_of())
-                } else {
-                    journal_raw(mut ctx.db, p, buf)
-                }
-            }
-        }
+        if ctx.db.journaling && !ctx.replay { finish_journal(mut ctx, p, buf) }
         if ctx.has_override {
             ctx.has_override = false
             ctx.override.clear()
@@ -582,7 +585,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         return .None
     }
     if ctx.scripts.busy && !while_busy(p, buf, id) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(pulse.script.busy_text(ctx))) }
-    if ctx.repl.gates && !ses.from_master {
+    if ctx.repl.gates & 1u8 != 0 && !ses.from_master {
         if repl_gate(mut ctx, mut ses, id, top, mut out) is .Some(r) { return .Some(r) }
     }
     // Nothing seems to change during a pause.
