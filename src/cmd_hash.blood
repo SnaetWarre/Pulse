@@ -213,6 +213,22 @@ fn hash_set_field(mut ctx: pulse.ctx.Ctx, id: u32, field: [u8], value: [u8], kee
 /// Looks up a hash or set and removes the fields that expired, which it logs and tells subscribers.
 pub fn look_live(mut ctx: pulse.ctx.Ctx, k: [u8], kind: pulse.db.Kind, now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
     let .Some(f) = ctx.db.look(k, kind, now)? else { return .None }
+    settle(mut ctx, f, k, kind, now)?
+}
+
+/// `look_live` for a command that only reads: `Db.hash_get` and the like take what it returns.
+@inline(always)
+pub fn glance_live(mut ctx: pulse.ctx.Ctx, k: [u8], kind: pulse.db.Kind, now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
+    let .Some(f) = ctx.db.glance(k, kind, now)? else { return .None }
+    // A folded value has no fields that expire.
+    if f.id == pulse.db.FOLDED { return .Some(f) }
+    ctx.db.watch_size(kind, f.id)
+    settle(mut ctx, f, k, kind, now)?
+}
+
+/// Removes the fields that expired from the value `f` of `k`.
+@inline(always)
+priv fn settle(mut ctx: pulse.ctx.Ctx, f: pulse.db.Found, k: [u8], kind: pulse.db.Kind, now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
     let earliest = ctx.db.hash_next_expiry(f.id)
     if earliest == 0i64 || now == 0i64 || earliest > now { return .Some(f) }
     let gone = ctx.db.hash_expire_fields(f.id, now)
@@ -274,11 +290,11 @@ fn cmd_store(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 
 fn cmd_hget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_hash(mut ctx, k, now)? else {
+    let .Some(f) = glance_live(mut ctx, k, .Hash, now)? else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
-    if ctx.db.hashes.at[f.id].map.get(p.arg(buf, 2)) is .Some(v) {
+    if ctx.db.hash_get(f, p.arg(buf, 2)) is .Some(v) {
         pulse.resp.bulk(mut out, v)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -289,11 +305,11 @@ fn cmd_hget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
 fn cmd_hmget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
     let n = p.argc() - 2u64
-    let maybe = look_hash(mut ctx, k, now)?
+    let maybe = glance_live(mut ctx, k, .Hash, now)?
     pulse.resp.array(mut out, n)
     let i: u64 = 0
     while i < n {
-        if maybe is .Some(f) && ctx.db.hashes.at[f.id].map.get(p.arg(buf, 2u64 + i)) is .Some(v) {
+        if maybe is .Some(f) && ctx.db.hash_get(f, p.arg(buf, 2u64 + i)) is .Some(v) {
             pulse.resp.bulk(mut out, v)
         } else {
             pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -305,15 +321,32 @@ fn cmd_hmget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 
 fn cmd_hdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_live(mut ctx, k, kind, now)? else {
+    let .Some(f) = glance_live(mut ctx, k, kind, now)? else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
     let removed: i64 = 0
+    let first: u64 = 2
+    if f.id == pulse.db.FOLDED {
+        // A folded set of integers loses them as it is. A folded hash has to be opened.
+        while first < p.argc() && ctx.db.folded_remove(f.entry, p.arg(buf, first)) is .Some(gone) {
+            if gone { removed += 1 }
+            first += 1
+        }
+        if first == p.argc() {
+            if removed > 0 {
+                ctx.changed(k)
+                ctx.event(pulse.ctx.EV_SET, "srem", k)
+            }
+            pulse.resp.integer(mut out, removed)
+            return .Continue
+        }
+        f = ctx.db.look_again(k, kind, now)? ?? f
+    }
     // SREM doesn't tell which members.
     let tell = kind == .Hash && ctx.hears_fields(pulse.ctx.EV_HASH)
     let gone: Vec<u64> = []
-    for i in 2..p.argc() {
+    for i in first..p.argc() {
         if !ctx.db.hashes.at[f.id].map.remove(p.arg(buf, i)) { continue }
         removed += 1
         if tell { gone.push(i) }
@@ -351,32 +384,32 @@ fn cmd_hsetnx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 
 fn cmd_hexists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_live(mut ctx, k, kind, now)? else {
+    let .Some(f) = glance_live(mut ctx, k, kind, now)? else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
-    let yes = ctx.db.hashes.at[f.id].map.get(p.arg(buf, 2)) is .Some(_)
+    let yes = ctx.db.hash_has(f, p.arg(buf, 2))
     pulse.resp.integer(mut out, if yes { 1 } else { 0 })
     .Continue
 }
 
 fn cmd_hlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_live(mut ctx, k, kind, now)? else {
+    let .Some(f) = glance_live(mut ctx, k, kind, now)? else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
-    pulse.resp.integer(mut out, ctx.db.hashes.at[f.id].map.len().to_i64())
+    pulse.resp.integer(mut out, ctx.db.hash_len(f).to_i64())
     .Continue
 }
 
 fn cmd_hstrlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_hash(mut ctx, k, now)? else {
+    let .Some(f) = glance_live(mut ctx, k, .Hash, now)? else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
-    let n: u64 = if ctx.db.hashes.at[f.id].map.get(p.arg(buf, 2)) is .Some(v) { v.len() } else { 0u64 }
+    let n: u64 = if ctx.db.hash_get(f, p.arg(buf, 2)) is .Some(v) { v.len() } else { 0u64 }
     pulse.resp.integer(mut out, n.to_i64())
     .Continue
 }
@@ -400,18 +433,16 @@ fn cmd_hkeys(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 
 fn cmd_hgetall(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_hash(mut ctx, k, now)? else {
+    let .Some(f) = glance_live(mut ctx, k, .Hash, now)? else {
         pulse.resp.map(mut out, ses.resp, 0)
         return .Continue
     }
-    let n = ctx.db.hashes.at[f.id].map.len()
+    let n = ctx.db.hash_len(f)
     pulse.resp.map(mut out, ses.resp, n)
-    let i: u64 = 0
-    while i < n {
-        let (field, value) = ctx.db.hashes.at[f.id].map.at(i)
+    let at: u64 = 0
+    while ctx.db.hash_next(f, mut at) is .Some((field, value)) {
         pulse.resp.bulk(mut out, field)
         pulse.resp.bulk(mut out, value)
-        i += 1
     }
     .Continue
 }

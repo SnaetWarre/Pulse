@@ -19,6 +19,7 @@ struct Waste {
     hashes: Vec<Hash> = []
     zsets: Vec<ZSet> = []
     streams: Vec<pulse.stream.Stream> = []
+    vectors: Vec<pulse.vector.VectorSet> = []
     /// About how many elements all of them hold.
     waiting: u64 = 0
 }
@@ -31,7 +32,7 @@ fn Waste.takes(mut w: Waste, n: u64) -> bool {
 }
 
 fn Waste.empty(w: Waste) -> bool {
-    w.entries.len() == 0 && w.lists.len() == 0 && w.hashes.len() == 0 && w.zsets.len() == 0 && w.streams.len() == 0
+    w.entries.len() == 0 && w.lists.len() == 0 && w.hashes.len() == 0 && w.zsets.len() == 0 && w.streams.len() == 0 && w.vectors.len() == 0
 }
 
 /// Adds `more` to what waits in `held`.
@@ -42,17 +43,19 @@ fn pile<T>(mut held: Vec<T>, move more: Vec<T>) {
 /// Moves the values of all pools to the waste.
 fn waste_pools(mut db: Db) {
     // Also places without a value, of keys that went before.
-    db.waste.waiting += db.lists.at.len() + db.hashes.at.len() + db.zsets.at.len() + db.streams.at.len() + db.arrays.at.len()
+    db.waste.waiting += db.lists.at.len() + db.hashes.at.len() + db.zsets.at.len() + db.streams.at.len() + db.arrays.at.len() + db.vectors.at.len()
     pile(mut db.waste.lists, std.mem.take(mut db.lists.at))
     pile(mut db.waste.hashes, std.mem.take(mut db.hashes.at))
     pile(mut db.waste.zsets, std.mem.take(mut db.zsets.at))
     pile(mut db.waste.streams, std.mem.take(mut db.streams.at))
     pile(mut db.waste_arrays, std.mem.take(mut db.arrays.at))
+    pile(mut db.waste.vectors, std.mem.take(mut db.vectors.at))
     db.lists.free = []
     db.hashes.free = []
     db.zsets.free = []
     db.streams.free = []
     db.arrays.free = []
+    db.vectors.free = []
 }
 
 /// Whether `free_some` has work.
@@ -96,6 +99,12 @@ priv fn free_one(mut w: Waste, most: u64) -> u64 {
         return m + 1
     }
     if w.lists.len() > 0 { return shorten(mut w.lists, most) }
+    if w.vectors.len() > 0 {
+        let i = w.vectors.len() - 1
+        let (done, gone) = pulse.vector.clear_some(mut w.vectors[i], most)
+        if gone { w.vectors.truncate(i) }
+        return done
+    }
     shorten(mut w.streams, 1)
 }
 

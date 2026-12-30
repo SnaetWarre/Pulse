@@ -26,6 +26,8 @@ fn tally(db: Db, entries: Vec<Entry>, mut blessed: u64) -> u64 needs { std.test.
         // Also those that were not looked at last.
         assert counted(db, e.kind, e.id) == value_size(db, e.kind, e.id)
         if e.flags & KEY_NO_EVICT != 0 { blessed += if e.expire_ms != 0 { 1_000_001 } else { 1 } }
+        // A folded value is in the block of its key.
+        if e.id == FOLDED { continue }
         match e.kind {
             .Hash | .Set => assert db.hashes.at[e.id].map.heap_ok(),
             .ZSet => assert db.zsets.at[e.id].scores.heap_ok() && db.zsets.at[e.id].order.bytes_ok(),
@@ -40,14 +42,14 @@ fn tally(db: Db, entries: Vec<Entry>, mut blessed: u64) -> u64 needs { std.test.
 fn sizes_ok(db: Db, entries: Vec<Entry>, sizes: Vec<u64>) -> bool {
     let all = no_sizes()
     for e in entries {
-        let n = match e.kind {
+        let n = if e.id == FOLDED { count_of(e.blob.view_of()[e.klen.to_u64()..e.blob.len()]) } else { match e.kind {
             .Str => e.blob.len() - e.klen.to_u64(),
             .List => db.lists.at[e.id].items.len(),
             .Hash | .Set => db.hashes.at[e.id].map.len(),
             .ZSet => db.zsets.at[e.id].scores.len(),
             .Stream => db.streams.at[e.id].len(),
             _ => 0,
-        }
+        } }
         let step: u64 = 0
         while n > 0 { step += 1; n /= 2 }
         all[first_step(e.kind) + step] += 1

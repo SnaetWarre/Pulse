@@ -17,7 +17,7 @@
 Pulse is a small in-memory data store that speaks the Redis protocol. It is written in [Blood](https://blood-lang.org), a new systems language from Anomaly.
 
 - **Works with Redis clients.** Pulse speaks RESP2 and RESP3, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it.
-- **Behaves like Redis 8.12.2.** It has [239 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, places, HyperLogLog and keys, and runs Lua scripts and functions. We send the same bytes to both servers and compare the replies.
+- **Behaves like Redis 8.12.2.** It has [252 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, vector sets, places, HyperLogLog and keys, and runs Lua scripts and functions. We send the same bytes to both servers and compare the replies.
 - **TLS 1.2 and 1.3 when asked.** `tls-port` beside the plain port, with Redis's `tls-*` settings, certificate verification and client certificates, through the system's OpenSSL 3 loaded only when TLS is configured.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart.** Pulse saves snapshots like Redis does, and reads the `dump.rdb` of a Redis server. `--aof <path>` also writes every change to an append-only file.
@@ -104,6 +104,7 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Sorted sets | 38 | 352 of 352 |
 | Streams, with consumer groups | 20 | 256 of 256 |
 | Arrays | 18 | 164 of 164 |
+| Vector sets | 13 | 112 of 112 |
 | Geo | 10 | 126 of 126 |
 | HyperLogLog | 5 | 40 of 40 |
 | Keys and expiry, with `MIGRATE` | 32 | 286 of 286 |
@@ -130,7 +131,7 @@ A key that has expired is removed when a command touches it. A periodic sweep re
 
 Pulse keeps its data in `dump.rdb`, in the format of Redis 8.12.2. It loads the file when it starts, and Redis can load what Pulse saved. By default it saves when 1 key changed in an hour, 100 in 5 minutes or 10,000 in a minute, as Redis does, and when it stops. `--save`, `--dir` and `--dbfilename` change that. `SAVE`, `BGSAVE`, `LASTSAVE` and `SHUTDOWN` work too.
 
-To move from Redis, stop it with `SHUTDOWN SAVE` and start Pulse with `--dir` set to the directory of its `dump.rdb`. Pulse loads all types except vector sets, functions and hash templates. When a file holds one of those, or is damaged, Pulse says so and doesn't start, so that it never replaces that file with less.
+To move from Redis, stop it with `SHUTDOWN SAVE` and start Pulse with `--dir` set to the directory of its `dump.rdb`. Pulse loads all types except functions and hash templates. When a file holds one of those, or is damaged, Pulse says so and doesn't start, so that it never replaces that file with less.
 
 A save in the background runs in a child process, and clients only wait while Pulse makes that process. With 1,000,000 keys of about 70 bytes the longest wait we saw was 9 ms, and 13 ms with Redis. The new file gets its name only when it is complete and on disk, so a crash or a full disk leaves the old one as it was. When a save in the background fails, Pulse refuses writes until one succeeds, as Redis does (`stop-writes-on-bgsave-error`).
 
@@ -207,7 +208,7 @@ Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, 
 
 ## Known limitations
 
-- Vector sets and Lua's interactive debugger are not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
+- Lua's interactive debugger is not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
 - Cluster mode has slots, redirects, `CLUSTER` commands, sharded pub/sub routing, a persistent `nodes.conf`, a full-mesh cluster bus with membership, gossip, failure detection, replication and TLS, and cross-node publish and sharded publish; cluster details are in [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis). Like Redis 8.12.2, `cluster-enabled yes` refuses to start unless `cluster-bus-port-protected-mode no` or `tls-cluster yes` is set. Automatic failover and slot migration are not implemented yet.
 - TLS needs OpenSSL 3 shared libraries on the machine, and Linux/Unix. TLS 1.0 and 1.1 are refused by OpenSSL's default security level. `tls-replication yes` makes the replica link use TLS with certificate and host-name checks; `MIGRATE` keeps using plain TCP as Redis 8.12.2 does even when `tls-replication` is on.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
@@ -215,7 +216,7 @@ Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, 
 - If syncing the append-only file fails, Pulse stops.
 - The key table shrinks only when three quarters of it are empty, or a quarter when memory is short under `maxmemory`.
 - Without `maxmemory` Pulse keeps accepting keys until the machine runs out of memory. With it, Pulse evicts keys or refuses writes, as `maxmemory-policy` says. It goes by its own total of what keys and client buffers take, which was 1% to 33% below what the system counted in our tests.
-- Collections take more memory than in Redis. 200,000 fields in one hash took 46 MB instead of 16 MB, and 50,000 hashes of three short fields 36 MB instead of 5 MB. Strings of 100 bytes took 48 MB instead of 34 MB.
+- Collections take more memory than in Redis. Measured by `used_memory` after loading 50,000 collections of three short elements each, small lists took 13 MB instead of 4 MB, hashes 8 MB instead of 5 MB, sets 7 MB instead of 4 MB and sorted sets 7 MB instead of 4 MB. Strings of 100 bytes took 12 MB instead of 8 MB, and 200,000 fields in one hash took 20 MB instead of 9 MB.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
 - The commands queued by `MULTI` can take up to `client-query-buffer-limit`, 1 GiB unless you set it.
@@ -250,8 +251,10 @@ This is a proof for small cases only: one client that sends four inline `INCR` c
 | [`src/resp.blood`](src/resp.blood) | RESP parser and reply encoders |
 | [`src/db.blood`](src/db.blood) | Keyspace, data types and expiry |
 | [`src/deque.blood`](src/deque.blood) | The items of a list, packed in blocks |
+| [`src/fold.blood`](src/fold.blood) | Small hashes, sets and sorted sets that nobody uses, kept in the block of their key |
 | [`src/cmd.blood`](src/cmd.blood), `src/cmd_*.blood` | Command checks and dispatch, and one file per command group |
 | [`src/table.blood`](src/table.blood) | Every Redis 8.12.2 command, generated by `tools/gen_table.py` |
+| [`src/vector.blood`](src/vector.blood), `src/vfilter.blood` | HNSW vector sets, quantization, projection and the FILTER expression language |
 | [`src/aof.blood`](src/aof.blood) | Append-only file |
 | [`src/backup.blood`](src/backup.blood) | Online backups and their files |
 | [`src/snapshot.blood`](src/snapshot.blood) | Writing and loading `dump.rdb` |

@@ -307,16 +307,24 @@ fn cmd_zrem(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
 
 fn cmd_zcard(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let n: i64 = 0i64
-    if ctx.db.look(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
-        n = ctx.db.zsets.at[f.id].order.len().to_i64()
+    if ctx.db.glance(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
+        if f.id == pulse.db.FOLDED { n = ctx.db.folded_len(f.entry).to_i64() } else {
+            ctx.db.watch_size(.ZSet, f.id)
+            n = ctx.db.zsets.at[f.id].order.len().to_i64()
+        }
     }
     pulse.resp.integer(mut out, n)
     .Continue
 }
 
 fn cmd_zscore(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    if ctx.db.look(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
-        if zs_get(ctx.db.zsets.at[f.id], p.arg(buf, 2)) is .Some(s) {
+    if ctx.db.glance(p.arg(buf, 1), .ZSet, now)? is .Some(f) {
+        let member = p.arg(buf, 2)
+        let score: Option<f64> = if f.id == pulse.db.FOLDED { ctx.db.folded_score(f.entry, member) } else {
+            ctx.db.watch_size(.ZSet, f.id)
+            zs_get(ctx.db.zsets.at[f.id], member)
+        }
+        if score is .Some(s) {
             reply_score(mut out, ses.resp, s)
             return .Continue
         }
