@@ -1,0 +1,475 @@
+/// The libraries `cmsgpack` and `struct`.
+namespace pulse.lua
+
+fn push_be(mut out: Vec<u8>, v: u64, bytes: u64) {
+    let i = bytes
+    while i > 0 {
+        i -= 1
+        out.push((v >> (i * 8)).to_u8())
+    }
+}
+
+/// How deep `pack` goes into tables. What is deeper becomes nil.
+const PACK_DEPTH: u32 = 16
+/// Each level takes two slots of a stack of 8000 in Redis.
+const UNPACK_DEPTH: u64 = 3_900
+
+fn Vm.msgpack_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    if id == 0 {
+        if c.n == 0 { fail vm.bad_arg(c, 0, "MessagePack pack needs input.") }
+        let out: Vec<u8> = []
+        for i in 1..c.n + 1 { vm.pack_value(mut out, vm.arg(c, i), 0)? }
+        vm.heap.work(out.len() / 8)
+        return vm.ret(c, vm.heap.str_move(move out)?)
+    }
+    let limit: i64 = 0
+    let from: i64 = 0
+    if id == 3 { limit = vm.int_arg(c, 2)? }
+    let s = vm.str_arg(c, 1)?
+    let len = vm.heap.bytes(s).len()
+    if id == 2 {
+        limit = 1
+        from = vm.opt_int(c, 2, 0)?
+    } else if id == 3 {
+        from = vm.opt_int(c, 3, 0)?
+    }
+    if limit < 0 || from < 0 {
+        fail vm.heap.fail("Invalid request to unpack with offset of ${from.to_i32()} and limit of $len.")
+    }
+    if from.to_u64() > len { fail vm.heap.fail("Start offset ${from.to_i32()} greater than input length $len.") }
+    let all = limit == 0 && from == 0
+    if all { limit = std.i64.MAX }
+    vm.heap.work((len - from.to_u64()) / 8)
+    let at = from.to_u64()
+    let values: Vec<Value> = []
+    let extra: u64 = UNPACK_DEPTH * 48 + 8_000 * 16
+    vm.heap.temp(extra)?
+    let done: Option<u64> = try {
+        while at < len && values.len().to_i64() < limit {
+            if values.len() > 7_900 {
+                fail vm.heap.fail("stack overflow (too many return values at once; use unpack_one or unpack_limit instead.)")
+            }
+            values.push(vm.unpack_value(s, mut at)?)
+        }
+        vm.room(c.at + values.len() + 1)?
+        let j = c.at
+        if !all {
+            vm.stack[j] = .Num(if at < len { at.to_f64() } else { -1.0 })
+            j += 1
+        }
+        for v in values {
+            vm.stack[j] = v
+            j += 1
+        }
+        .Some(j - c.at)
+    } catch { Raise {} => .None }
+    vm.heap.untemp(extra)
+    let .Some(n) = done else { fail Raise {} }
+    .Ret(n)
+}
+
+fn Vm.pack_value(mut vm: Vm, mut out: Vec<u8>, v: Value, depth: u32) fails { Raise } {
+    vm.heap.reserve(out.len() + 16)?
+    match v {
+        .Bool(b) => out.push(if b { 0xc3 } else { 0xc2 }),
+        .Num(x) => pack_number(mut out, x),
+        .Str(s) => {
+            let b = vm.heap.bytes(s)
+            let n = b.len()
+            vm.heap.reserve(out.len() + n)?
+            if n < 32 { out.push(0xa0 | n.to_u8()) } else if n < 256 {
+                out.push(0xd9)
+                push_be(mut out, n, 1)
+            } else if n < 65_536 {
+                out.push(0xda)
+                push_be(mut out, n, 2)
+            } else {
+                out.push(0xdb)
+                push_be(mut out, n, 4)
+            }
+            out.push_bytes(vm.heap.bytes(s))
+        },
+        .Table(t) if depth < PACK_DEPTH => {
+            // An array if the keys are 1 to n.
+            let n: u64 = 0
+            let most: f64 = 0.0
+            let array = true
+            let at: u64 = 0
+            while vm.heap.entry_from(t, at) is .Some((next, k, _)) {
+                at = next
+                n += 1
+                if k is .Num(x) && x > 0.0 && std.f64.floor(x) == x { if x > most { most = x } } else { array = false }
+            }
+            if array && most == n.to_f64() {
+                push_size(mut out, n, 0x90, 0xdc)
+                for i in 1..n + 1 { vm.pack_value(mut out, vm.heap.get_int(t, i), depth + 1)? }
+                return
+            }
+            push_size(mut out, n, 0x80, 0xde)
+            at = 0
+            while vm.heap.entry_from(t, at) is .Some((next, k, x)) {
+                at = next
+                vm.pack_value(mut out, k, depth + 1)?
+                vm.pack_value(mut out, x, depth + 1)?
+            }
+        },
+        _ => out.push(0xc0),
+    }
+}
+
+fn push_size(mut out: Vec<u8>, n: u64, short: u8, long: u8) {
+    if n < 16 { out.push(short | n.to_u8()) } else if n < 65_536 {
+        out.push(long)
+        push_be(mut out, n, 2)
+    } else {
+        out.push(long + 1)
+        push_be(mut out, n, 4)
+    }
+}
+
+fn pack_number(mut out: Vec<u8>, x: f64) {
+    let whole = x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.to_i64().to_f64() == x
+    if !whole {
+        if x.to_f32().to_f64() == x {
+            out.push(0xca)
+            push_be(mut out, x.to_f32().to_bits().to_u64(), 4)
+        } else {
+            out.push(0xcb)
+            push_be(mut out, x.to_bits(), 8)
+        }
+        return
+    }
+    let n = x.to_i64()
+    let u = n.to_u64()
+    if n >= 0 {
+        if n < 128 { out.push(n.to_u8()) } else if n < 256 {
+            out.push(0xcc)
+            push_be(mut out, u, 1)
+        } else if n < 65_536 {
+            out.push(0xcd)
+            push_be(mut out, u, 2)
+        } else if n < 4_294_967_296 {
+            out.push(0xce)
+            push_be(mut out, u, 4)
+        } else {
+            out.push(0xcf)
+            push_be(mut out, u, 8)
+        }
+    } else if n >= -32 { out.push(n.to_u8()) } else if n >= -128 {
+        out.push(0xd0)
+        push_be(mut out, u, 1)
+    } else if n >= -32_768 {
+        out.push(0xd1)
+        push_be(mut out, u, 2)
+    } else if n >= -2_147_483_648 {
+        out.push(0xd2)
+        push_be(mut out, u, 4)
+    } else {
+        out.push(0xd3)
+        push_be(mut out, u, 8)
+    }
+}
+
+/// Takes `n` bytes as a big-endian number.
+fn Vm.take_be(mut vm: Vm, s: u32, mut at: u64, n: u64) -> u64 fails { Raise } {
+    let b = vm.heap.bytes(s)
+    if b.len() - at < n { fail vm.heap.fail("Missing bytes in input.") }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | b[at + i].to_u64() }
+    at += n
+    v
+}
+
+/// A table that is being read. `left` counts keys and values that are still to come.
+@derive(Copy)
+struct Unpacking { table: u32, left: u64, count: u64, map: bool, has_key: bool, key: Value }
+
+fn Vm.unpack_value(mut vm: Vm, s: u32, mut at: u64) -> Value fails { Raise } {
+    let open: Vec<Unpacking> = []
+    loop {
+        let c = vm.take_be(s, mut at, 1)?
+        let v: Value = .Nil
+        // The size of an array or map that begins here.
+        let size: u64 = 0
+        let table = false
+        let map = false
+        let text = std.u64.MAX
+        match c {
+            0xc0 => {},
+            0xc2 => v = .Bool(false),
+            0xc3 => v = .Bool(true),
+            0xca => v = .Num(std.f32.from_bits(vm.take_be(s, mut at, 4)?.to_u32()).to_f64()),
+            0xcb => v = .Num(std.f64.from_bits(vm.take_be(s, mut at, 8)?)),
+            0xcc | 0xcd | 0xce | 0xcf => v = .Num(vm.take_be(s, mut at, 1u64 << (c - 0xcc))?.to_f64()),
+            0xd0 => v = .Num(vm.take_be(s, mut at, 1)?.to_i8().to_f64()),
+            0xd1 => v = .Num(vm.take_be(s, mut at, 2)?.to_i16().to_f64()),
+            0xd2 => v = .Num(vm.take_be(s, mut at, 4)?.to_i32().to_f64()),
+            0xd3 => v = .Num(vm.take_be(s, mut at, 8)?.to_i64().to_f64()),
+            0xd9 | 0xda | 0xdb => text = vm.take_be(s, mut at, 1u64 << (c - 0xd9))?,
+            0xdc | 0xdd => {
+                size = vm.take_be(s, mut at, if c == 0xdc { 2 } else { 4 })?
+                table = true
+            },
+            0xde | 0xdf => {
+                size = vm.take_be(s, mut at, if c == 0xde { 2 } else { 4 })?
+                table = true
+                map = true
+            },
+            _ => {
+                if c < 0x80 { v = .Num(c.to_f64()) } else if c >= 0xe0 { v = .Num(c.to_f64() - 256.0) } else if c >= 0xa0 && c < 0xc0 { text = c & 31 } else if c >= 0x90 && c < 0xa0 {
+                    size = c & 15
+                    table = true
+                } else if c < 0x90 {
+                    size = c & 15
+                    table = true
+                    map = true
+                } else { fail vm.heap.fail("Bad data format in input.") }
+            },
+        }
+        if text != std.u64.MAX {
+            if vm.heap.bytes(s).len() - at < text { fail vm.heap.fail("Missing bytes in input.") }
+            vm.heap.reserve(text + 64)?
+            let part = copy_bytes(vm.heap.bytes(s)[at..at + text])
+            at += text
+            v = vm.heap.str_move(move part)?
+        }
+        if table {
+            let t = vm.heap.table(0, 0)?
+            v = .Table(t)
+            if size > 0 {
+                if open.len() >= UNPACK_DEPTH {
+                    let what = if map { "mp_decode_to_lua_hash" } else { "mp_decode_to_lua_array" }
+                    fail vm.heap.fail("stack overflow (in function $what)")
+                }
+                open.push(Unpacking { table: t, left: if map { size * 2 } else { size }, count: 0, map, has_key: false, key: .Nil })
+                continue
+            }
+        }
+        loop {
+            if open.len() == 0 { return v }
+            let l = open.len() - 1
+            open[l].left -= 1
+            if !open[l].map {
+                open[l].count += 1
+                vm.heap.set_int(open[l].table, open[l].count, v)?
+            } else if open[l].has_key {
+                open[l].has_key = false
+                if open[l].key is .Nil { fail vm.heap.fail_plain("table index is nil") }
+                if open[l].key is .Num(x) && x != x { fail vm.heap.fail_plain("table index is NaN") }
+                vm.heap.set(open[l].table, open[l].key, v)?
+            } else {
+                open[l].key = v
+                open[l].has_key = true
+            }
+            if open[l].left > 0 { break }
+            v = .Table(open[l].table)
+            open.truncate(l)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// struct
+
+/// Where `pack` and `unpack` are in a format.
+@derive(Copy)
+struct Format { at: u64 = 0, little: bool = true, align: u64 = 1 }
+
+/// A number in a format, or `other` if there is none.
+fn Vm.format_number(mut vm: Vm, s: u32, mut f: Format, other: u64) -> u64 fails { Raise } {
+    if !is_num(peek(vm.heap.bytes(s), f.at)) { return other }
+    let n: u64 = 0
+    while is_num(peek(vm.heap.bytes(s), f.at)) {
+        n = n * 10 + (vm.heap.bytes(s)[f.at] - '0').to_u64()
+        if n > 2_147_483_647 { fail vm.heap.fail("integral size overflow") }
+        f.at += 1
+    }
+    n
+}
+
+/// The next option and its size. Takes care of the options for byte order and alignment.
+fn Vm.next_option(mut vm: Vm, s: u32, mut f: Format) -> Option<(u8, u64)> fails { Raise } {
+    loop {
+        if f.at >= vm.heap.bytes(s).len() { return .None }
+        let o = vm.heap.bytes(s)[f.at]
+        f.at += 1
+        match o {
+            '>' => f.little = false,
+            '<' => f.little = true,
+            '!' => {
+                let a = vm.format_number(s, mut f, 8)?
+                if a == 0 || a & (a - 1) != 0 { fail vm.heap.fail("alignment $a is not a power of 2") }
+                f.align = a
+            },
+            ' ' => {},
+            _ => {
+                let size: u64 = match o {
+                    'b' | 'B' | 'x' => 1,
+                    'h' | 'H' => 2,
+                    'l' | 'L' | 'T' | 'd' => 8,
+                    'f' => 4,
+                    'c' => vm.format_number(s, mut f, 1)?,
+                    'i' | 'I' => vm.format_number(s, mut f, 4)?,
+                    _ => 0,
+                }
+                if (o == 'i' || o == 'I') && size > 32 { fail vm.heap.fail("integral size $size is larger than limit of 32") }
+                return .Some((o, size))
+            },
+        }
+    }
+}
+
+/// Bytes to skip before a value of `size` at position `at`.
+fn padding(f: Format, o: u8, size: u64, at: u64) -> u64 {
+    if size == 0 || o == 'c' { return 0 }
+    let a = std.num.min(size, f.align)
+    if a <= 1 { return 0 }
+    (a - (at & (a - 1))) & (a - 1)
+}
+
+fn put_bytes(mut out: Vec<u8>, v: u64, size: u64, little: bool) {
+    for i in 0..size {
+        let k = if little { i } else { size - 1 - i }
+        out.push(if k < 8 { (v >> (k * 8)).to_u8() } else { 0 })
+    }
+}
+
+fn get_bytes(b: [u8], little: bool) -> u64 {
+    let v: u64 = 0
+    let n = b.len()
+    for i in 0..n {
+        let k = if little { i } else { n - 1 - i }
+        if k < 8 { v = v | (b[i].to_u64() << (k * 8)) }
+    }
+    v
+}
+
+fn Vm.struct_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    let s = vm.str_arg(c, 1)?
+    let f = Format {}
+    if id == 0 { return vm.struct_pack(c, s)? }
+    if id == 1 { return vm.struct_unpack(c, s)? }
+    let total: u64 = 0
+    while vm.next_option(s, mut f)? is .Some((o, size)) {
+        total += padding(f, o, size, total)
+        match o {
+            'b' | 'B' | 'h' | 'H' | 'l' | 'L' | 'T' | 'd' | 'f' | 'x' | 'i' | 'I' | 'c' => {},
+            's' => fail vm.bad_arg(c, 1, "option 's' has no fixed size"),
+            _ => {
+                let what = std.text.from_utf8_lossy([o].to_vec())
+                fail vm.bad_arg(c, 1, "invalid format option '$what'")
+            },
+        }
+        if o == 'c' && size == 0 { fail vm.bad_arg(c, 1, "option 'c0' has no fixed size") }
+        total += size
+        if total > 2_147_483_647 { fail vm.bad_arg(c, 1, "format result too large") }
+    }
+    vm.ret(c, .Num(total.to_f64()))
+}
+
+/// A number for `pack`. It has no words for a missing one.
+fn Vm.pack_arg(mut vm: Vm, c: Args, i: u64) -> f64 fails { Raise } {
+    if i > c.n { fail vm.bad_arg(c, i, "number expected, got nil") }
+    vm.num_arg(c, i)?
+}
+
+fn Vm.struct_pack(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
+    let f = Format {}
+    let out: Vec<u8> = []
+    let arg: u64 = 2
+    while vm.next_option(s, mut f)? is .Some((o, size)) {
+        for _ in 0..padding(f, o, size, out.len()) { out.push(0) }
+        vm.heap.reserve(out.len() + 64)?
+        match o {
+            'b' | 'B' | 'h' | 'H' | 'l' | 'L' | 'T' | 'i' | 'I' => {
+                let x = vm.pack_arg(c, arg)?
+                arg += 1
+                put_bytes(mut out, to_u64_c(x), size, f.little)
+            },
+            'x' => out.push(0),
+            'f' => {
+                let x = vm.pack_arg(c, arg)?
+                arg += 1
+                put_bytes(mut out, x.to_f32().to_bits().to_u64(), 4, f.little)
+            },
+            'd' => {
+                let x = vm.pack_arg(c, arg)?
+                arg += 1
+                put_bytes(mut out, x.to_bits(), 8, f.little)
+            },
+            'c' | 's' => {
+                if arg > c.n { fail vm.bad_arg(c, arg, "string expected, got nil") }
+                let t = vm.str_arg(c, arg)?
+                arg += 1
+                let len = vm.heap.bytes(t).len()
+                let n = if o == 's' || size == 0 { len } else { size }
+                if len < n { fail vm.bad_arg(c, arg, "string too short") }
+                vm.heap.reserve(out.len() + n + 1)?
+                out.push_bytes(vm.heap.bytes(t)[0..n])
+                if o == 's' { out.push(0) }
+            },
+            _ => {
+                let what = std.text.from_utf8_lossy([o].to_vec())
+                fail vm.bad_arg(c, 1, "invalid format option '$what'")
+            },
+        }
+    }
+    vm.ret(c, vm.heap.str_move(move out)?)
+}
+
+fn Vm.struct_unpack(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
+    let f = Format {}
+    let d = vm.str_arg(c, 2)?
+    let len = vm.heap.bytes(d).len()
+    let first = vm.opt_int(c, 3, 1)?
+    if first < 0 { fail vm.bad_arg(c, 2, "data string too short") }
+    if first == 0 { fail vm.bad_arg(c, 3, "offset must be 1 or greater") }
+    let at = first.to_u64() - 1
+    let values: Vec<Value> = []
+    while vm.next_option(s, mut f)? is .Some((o, size)) {
+        at = at.saturating_add(padding(f, o, size, at))
+        if size > len || at > len - size { fail vm.bad_arg(c, 2, "data string too short") }
+        if values.len() > 7_900 { fail vm.heap.fail("too many results to unpack") }
+        let end = at + size
+        match o {
+            'b' | 'h' | 'l' | 'i' => {
+                let v = get_bytes(vm.heap.bytes(d)[at..end], f.little)
+                if size > 0 && size < 8 && (v >> (size * 8 - 1)) & 1 == 1 { v = v | (std.u64.MAX << (size * 8)) }
+                values.push(.Num(v.to_i64().to_f64()))
+            },
+            'B' | 'H' | 'L' | 'T' | 'I' => values.push(.Num(get_bytes(vm.heap.bytes(d)[at..end], f.little).to_f64())),
+            'x' => {},
+            'f' => values.push(.Num(std.f32.from_bits(get_bytes(vm.heap.bytes(d)[at..end], f.little).to_u32()).to_f64())),
+            'd' => values.push(.Num(std.f64.from_bits(get_bytes(vm.heap.bytes(d)[at..end], f.little)))),
+            'c' => {
+                if size == 0 {
+                    // The number before it is the size.
+                    let last: Value = if values.len() == 0 { .Nil } else { values.pop() ?? .Nil }
+                    let .Num(x) = last else { fail vm.heap.fail("format 'c0' needs a previous size") }
+                    let n = to_int(x).to_i32().to_i64()
+                    if n < 0 || n.to_u64() > len - at { fail vm.bad_arg(c, 2, "data string too short") }
+                    end = at + n.to_u64()
+                }
+                let part = copy_bytes(vm.heap.bytes(d)[at..end])
+                values.push(vm.heap.str_move(move part)?)
+            },
+            's' => {
+                end = at
+                while end < len && vm.heap.bytes(d)[end] != 0 { end += 1 }
+                if end == len { fail vm.heap.fail("unfinished string in data") }
+                let part = copy_bytes(vm.heap.bytes(d)[at..end])
+                values.push(vm.heap.str_move(move part)?)
+                end += 1
+            },
+            _ => {
+                let what = std.text.from_utf8_lossy([o].to_vec())
+                fail vm.bad_arg(c, 1, "invalid format option '$what'")
+            },
+        }
+        at = end
+    }
+    vm.room(c.at + values.len() + 1)?
+    for i in 0..values.len() { vm.stack[c.at + i] = values[i] }
+    vm.stack[c.at + values.len()] = .Num((at + 1).to_f64())
+    .Ret(values.len() + 1)
+}
