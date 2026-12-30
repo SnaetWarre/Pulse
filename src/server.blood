@@ -933,6 +933,23 @@ priv fn streams_pumpable(ctx: pulse.ctx.Ctx, conns: Vec<Conn>) -> bool needs { p
     false
 }
 
+/// Closes a client that went over its query limit, after sending the replies it already earned.
+priv fn cut_query(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
+    ctx.bounds.cut_query += 1
+    c.closing = true
+    c.eof = true
+    c.paused = false
+    c.capture = false
+    c.capture_ready = false
+    c.inbox = std.bytes.Bytes.new()
+    c.parser.args.clear()
+    c.parser.start = 0
+    c.parser.pos = 0
+    c.parser.left = 0
+    c.parser.bulk = .None
+    c.turn_from = 0
+}
+
 /// Runs the commands in `inbox`, up to the end of the client's turn.
 priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets, pulse.save.Disk, pulse.tls.Ops } {
     if !c.yielded { c.turn_from = c.parser.start }
@@ -951,15 +968,13 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
             let need = len.saturating_add(2u64)
             if avail < need { avail } else { need }
         } else if c.parser.left == 0u64 && c.parser.args.len() == 0u64 && c.parser.bulk is .None {
-            // Between requests only bytes together with a MULTI queue count. A complete request of
-            // many arguments has already left this tail and can be longer than the limit.
-            if c.session.traffic.queued > 0u64 { avail } else { 0u64 }
+            // Between requests the completed commands are processed before this is checked again.
+            0u64
         } else {
             avail
         }
         if pending > 0u64 && pending.saturating_add(c.session.traffic.queued) > ctx.bounds.query {
-            ctx.bounds.cut_query += 1
-            drop_client(mut ctx, mut c)
+            cut_query(mut ctx, mut c)
         }
     }
     if c.stream_watch >= 0i64 {
@@ -967,6 +982,10 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
         return
     }
     if !c.closing { run_inbox(mut c, mut ctx, now, lim) }
+    if !c.closing && !c.dropped && c.session.traffic.queued > 0u64 {
+        let asked = if c.paused || c.yielded { 0u64 } else { c.inbox.len().saturating_sub(c.parser.start) }
+        if asked.saturating_add(c.session.traffic.queued) > ctx.bounds.query { cut_query(mut ctx, mut c) }
+    }
     let wait = unsent(ctx, c)
     if !c.closing && !c.dropped && wait > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, wait) { drop_client(mut ctx, mut c) }
     record(mut c, mut ctx, true)
@@ -1068,6 +1087,21 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
                 break
             },
             .Ready => {
+                if c.session.multi && c.session.traffic.queued > 0u64 {
+                    let top = c.parser.command(c.inbox.view_of())
+                    let immediate = if top is .Some(id) {
+                        id == pulse.table.C_MULTI || id == pulse.table.C_EXEC || id == pulse.table.C_DISCARD || id == pulse.table.C_WATCH
+                    } else { false }
+                    if !immediate {
+                        let buf = c.inbox.view_of()
+                        let adding: u64 = 0
+                        for i in 0..c.parser.argc() { adding = adding.saturating_add(c.parser.arg(buf, i).len()) }
+                        if c.session.traffic.queued.saturating_add(adding) > ctx.bounds.query {
+                            cut_query(mut ctx, mut c)
+                            break
+                        }
+                    }
+                }
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
                 if ctx.max_bulk_len != bulk_limit {
                     bulk_limit = ctx.max_bulk_len
