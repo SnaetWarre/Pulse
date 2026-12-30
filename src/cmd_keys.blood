@@ -690,10 +690,8 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         ctx.replacing(ctx.db.active, ctx.db.active)
         ctx.db.flush()
     }
-    if had {
-        ctx.prop_default = true
-        ctx.dirty += 1
-    }
+    ctx.prop_default = true
+    if had { ctx.dirty += 1 }
     pulse.track.flushed(mut ctx, mut ses, mut out)
     if all && !ctx.replay && ctx.save.has_rules() { ctx.wishes.push(pulse.files.Wish { task: .Disk(.Emptied), command: pulse.table.C_FLUSHALL, back: 0 }); ctx.db.news = true }
     pulse.resp.simple(mut out, "OK")

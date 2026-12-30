@@ -68,7 +68,7 @@ Pulse also starts with a Redis configuration file, with settings as options, or 
 ./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
 ```
 
-It refuses a setting that asks for something it can't do yet, such as `replicaof` or `cluster-enabled yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port` and `appendonly` while Pulse runs.
+It refuses a setting that asks for something it can't do yet, such as `cluster-enabled yes` or `tls-port`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port` and `appendonly` while Pulse runs.
 
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
@@ -90,12 +90,12 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Streams, with consumer groups | 20 | 256 of 256 |
 | Geo | 10 | 126 of 126 |
 | HyperLogLog | 5 | 40 of 40 |
-| Keys and expiry, without `MIGRATE` | 32 | 280 of 282 |
+| Keys and expiry, with `MIGRATE` | 32 | 286 of 286 |
 | Transactions | 5 | 32 of 32 |
 | Pub/sub, with shard channels | 9 | 138 of 138 |
 | Connections, with client-side caching | 6 | 154 of 154 |
 
-A case is one request or a short series, in RESP2 and RESP3. The 2 that differ need `MIGRATE`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
+A case is one request or a short series, in RESP2 and RESP3. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
 
 These work, but we have not compared them with Redis in the same depth yet:
 
@@ -184,9 +184,13 @@ Pulse against Redis 8.12.2 with `redis-benchmark` 8.12.2, each limited to one CP
 
 These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at 2.10 GHz and Linux 6.8, with 50 clients, 64-byte values and 100,000 possible keys. "Log on" means `--aof` for Pulse and `appendfsync everysec` for Redis. The machine also ran a few idle background services. With several threads, `redis-benchmark` measures time in steps of 0.25 s and the runs took about 1 to 6 s, so treat small differences between rows as noise. Run it yourself with `tests/bench.sh`.
 
+## Replication and MIGRATE
+
+Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, including chains, partial resynchronisation after a lost link, `REPLICAOF` switching and promotion, `WAIT`, `WAITAOF`, `FAILOVER` and `MIGRATE` with every option. Replicas hide expired keys without deleting them, and the replication stream uses the same deterministic commands as the append-only file. Redis 8's dual-channel RDB transfer is not implemented: Pulse offers the classic single-channel sync, and a Redis 8 replica falls back to it. `repl-diskless-sync-delay` and `repl-diskless-sync-max-replicas` are accepted but do not delay or batch the snapshot yet, and the master's "diskless" snapshot is written to a temporary file in `dir` before it is streamed.
+
 ## Known limitations
 
-- Arrays, vector sets, Lua, replication, clustering and TLS are not supported yet.
+- Arrays, vector sets, Lua and functions, clustering and TLS are not supported yet.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - If syncing the append-only file fails, Pulse stops.

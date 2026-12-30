@@ -1,0 +1,63 @@
+/// Tests for the replication backlog and stream offsets.
+namespace pulse.repl
+
+priv fn new_ctx() -> pulse.ctx.Ctx {
+    pulse.ctx.Ctx.new(pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])), 1000)
+}
+
+priv fn ring(cap: u64) -> Backlog {
+    Backlog { buf: Vec.filled(cap, 0u8), cap, write: 0, len: 0, active: true, first: 1 }
+}
+
+test "backlog wraps and keeps correct offsets" {
+    let ctx = new_ctx()
+    ctx.repl.backlog = ring(8)
+    backlog_append(mut ctx, b"abcdef")
+    let out = std.bytes.Bytes.new()
+    backlog_copy(ctx, 2, 6, mut out)
+    assert out.view_of().eq(b"bcde")
+    backlog_append(mut ctx, b"ghij") // keeps cdefghij at offsets 3..10
+    assert ctx.repl.backlog.len == 8
+    assert ctx.repl.backlog.first == 3
+    out.clear()
+    backlog_copy(ctx, 3, 11, mut out)
+    assert out.view_of().eq(b"cdefghij")
+    out.clear()
+    backlog_copy(ctx, 5, 9, mut out)
+    assert out.view_of().eq(b"efgh")
+    // Out of range asks copy nothing.
+    out.clear()
+    backlog_copy(ctx, 2, 5, mut out)
+    assert out.len() == 0
+}
+
+test "master stream ignores writes while the backlog is inactive" {
+    let ctx = new_ctx()
+    ctx.repl.role = ROLE_MASTER
+    master_stream(mut ctx, b"abc")
+    assert ctx.repl.offset == 0
+    ctx.repl.backlog = ring(16)
+    master_stream(mut ctx, b"abc")
+    assert ctx.repl.offset == 3
+    assert ctx.repl.backlog.len == 3
+    assert ctx.repl.backlog.first == 1
+}
+
+test "replica keeps its processed offset and backlog" {
+    let ctx = new_ctx()
+    ctx.repl.role = ROLE_REPLICA
+    feed_raw(mut ctx, b"xy")
+    assert ctx.repl.offset == 2
+    assert ctx.repl.backlog.active
+    let out = std.bytes.Bytes.new()
+    backlog_copy(ctx, 1, 3, mut out)
+    assert out.view_of().eq(b"xy")
+}
+
+test "output buffer limits count for replicas" {
+    let ctx = new_ctx()
+    let _ = ctx.config_set(b"client-output-buffer-limit", "replica 16kb 0 0")
+    ctx.repl.peers.push(Peer { id: 1, state: 3 })
+    assert peer_over_limit(mut ctx, 0, 16384, 1000) == false
+    assert peer_over_limit(mut ctx, 0, 16385, 1000) == true
+}

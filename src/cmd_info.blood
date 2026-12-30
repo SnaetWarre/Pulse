@@ -10,6 +10,7 @@ const SECTIONS: [str; 17] = ["server", "clients", "memory", "persistence", "thre
 const RARE: [str; 3] = ["commandstats", "latencystats", "streams"]
 
 pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.repl.pump_journal(mut ctx)
     let b = std.bytes.Bytes.with_capacity(8192)
     for name in SECTIONS {
         let common = !pulse.config.listed(RARE, std.bytes.of_str(name))

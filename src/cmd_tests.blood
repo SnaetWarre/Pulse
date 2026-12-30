@@ -135,7 +135,9 @@ test "unknown command formatting" {
     let db = new_db()
     expect(mut db, rq(["FOO"]), 1000, b"-ERR unknown command 'FOO'\r\n")
     expect(mut db, rq(["FOO", "a", "b"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' 'b' \r\n")
-    expect(mut db, rq(["PSYNC", "?", "-1"]), 1000, b"-ERR Pulse does not support 'psync' yet\r\n")
+    // PSYNC now starts a full resync; its id and offset are random and zero.
+    let psync = run(mut db, rq(["PSYNC", "?", "-1"]), 1000)
+    assert psync.len() >= 16 && psync.view_of()[0..12].eq(b"+FULLRESYNC ") && psync.view_of()[psync.len() - 4..].eq(b" 0\r\n")
     // Command names are cut at 128 bytes.
     let n128 = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -677,13 +679,12 @@ test "journal bytes for each writing command" {
     db.journal.clear()
     expect(mut db, rq(["PERSIST", "e2"]), 1000, b":0\r\n")
     assert db.journal.len() == 0
-    // FLUSHDB only when there is something to remove.
+    // FLUSHDB is logged even when the database is empty, as Redis propagates it to replicas.
     expect(mut db, rq(["FLUSHDB"]), 1000, b"+OK\r\n")
-    let nonempty = std.bytes.eq(db.journal.view_of(), b"*1\r\n$7\r\nFLUSHDB\r\n")
-    assert nonempty
+    assert std.bytes.eq(db.journal.view_of(), b"*1\r\n$7\r\nFLUSHDB\r\n")
     db.journal.clear()
     expect(mut db, rq(["FLUSHDB"]), 1000, b"+OK\r\n")
-    assert db.journal.len() == 0
+    assert std.bytes.eq(db.journal.view_of(), b"*1\r\n$7\r\nFLUSHDB\r\n")
     expect(mut db, rq(["SET", "z", "1"]), 1000, b"+OK\r\n")
     db.journal.clear()
     expect(mut db, rq(["FLUSHDB", "SYNC"]), 1000, b"+OK\r\n")

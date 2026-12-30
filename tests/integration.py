@@ -6029,6 +6029,71 @@ def dump_restore_hostile(ctx):
         ctx.check("still_there", c.command("PING")[0] == b"+PONG\r\n", "no reply")
 
 
+
+@test("replication_pair", checks=("sync", "write", "wait", "readonly", "reconnect"), timeout=60)
+def replication_pair(ctx):
+    """A master and its replica sync, stream, wait for ACKs and reconnect after a cut."""
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    try:
+        expect_raw(m, ("SET", "pre", "value"), b"+OK\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        synced = False
+        while time.monotonic() < deadline:
+            if r.command("GET", "pre")[0] == b"$5\r\nvalue\r\n":
+                synced = True
+                break
+            time.sleep(0.03)
+        ctx.check("sync", synced, "initial data did not arrive")
+        expect_raw(m, ("SET", "streamed", "1"), b"+OK\r\n")
+        ctx.check("wait", m.command("WAIT", "1", "3000")[0] == b":1\r\n", "WAIT did not see the replica")
+        ctx.check("write", r.command("GET", "streamed")[0] == b"$1\r\n1\r\n", "streamed write missing")
+        expect_raw(r, ("SET", "local", "x"), b"-READONLY You can't write against a read only replica.\r\n")
+        ctx.check("readonly", True)
+        m.command("CLIENT", "KILL", "TYPE", "replica")
+        time.sleep(0.15)
+        expect_raw(m, ("SET", "after", "2"), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if r.command("GET", "after")[0] == b"$1\r\n2\r\n":
+                ctx.check("reconnect", True)
+                break
+            time.sleep(0.05)
+        else:
+            ctx.check("reconnect", False, "write after the cut did not arrive")
+    finally:
+        m.close()
+        r.close()
+
+
+@test("migrate_pair", checks=("move", "delete", "ttl", "busy", "nokey"), timeout=60)
+def migrate_pair(ctx):
+    """MIGRATE moves values, TTLs and deletes the source keys."""
+    source = ctx.start_target()
+    dest = ctx.start_target()
+    s = ctx.conn(source)
+    d = ctx.conn(dest)
+    try:
+        expect_raw(s, ("SET", "one", "1"), b"+OK\r\n")
+        expect_raw(s, ("RPUSH", "list", "a", "b"), b":2\r\n")
+        expect_raw(s, ("PEXPIRE", "one", "60000"), b":1\r\n")
+        expect_raw(s, ("MIGRATE", "127.0.0.1", dest.port, "one", "0", "2000"), b"+OK\r\n")
+        ctx.check("move", d.command("GET", "one")[0] == b"$1\r\n1\r\n", "value did not arrive")
+        ctx.check("delete", s.command("GET", "one")[0] == b"$-1\r\n", "source key stayed")
+        ttl = d.command("PTTL", "one")[0]
+        ctx.check("ttl", ttl.startswith(b":") and int(ttl[1:-2]) > 1000, f"bad TTL {ttl!r}")
+        expect_raw(s, ("MIGRATE", "127.0.0.1", dest.port, "list", "0", "2000", "REPLACE"), b"+OK\r\n")
+        ctx.check("busy", d.command("LRANGE", "list", "0", "-1")[0] == b"*2\r\n$1\r\na\r\n$1\r\nb\r\n", "list did not move")
+        expect_raw(s, ("MIGRATE", "127.0.0.1", dest.port, "missing", "0", "2000"), b"+NOKEY\r\n")
+        ctx.check("nokey", True)
+    finally:
+        s.close()
+        d.close()
+
+
 def crc64_jones(data):
     crc = 0
     for byte in data:

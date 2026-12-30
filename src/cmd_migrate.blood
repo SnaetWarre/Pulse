@@ -330,6 +330,13 @@ pub fn fulfil_job(mut ctx: pulse.ctx.Ctx, id: u64, mut out: std.bytes.Bytes) nee
         match dial(host, job.port, deadline) {
             .Ok(opened) => {
                 fd = opened
+                while ctx.migrate.sockets.len() >= MAX_SOCKETS {
+                    let old: u64 = 0
+                    for j in 0..ctx.migrate.sockets.len() {
+                        if ctx.migrate.sockets[j].last_used_ms < ctx.migrate.sockets[old].last_used_ms { old = j }
+                    }
+                    close_cached(mut ctx, old)
+                }
                 ctx.migrate.sockets.push(Cached { host: job.host.clone(), port: job.port, fd, last_db: -1, last_used_ms: now })
                 at = .Some(ctx.migrate.sockets.len() - 1)
             },

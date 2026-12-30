@@ -151,6 +151,7 @@ pub struct Link {
     pub rdb_mem: std.bytes.Bytes = std.bytes.Bytes.new()
     pub rdb_tail: Vec<u8> = []
     pub rdb_marker_at: u64 = 0
+    pub ack_retry_at_ms: i64 = 0
     pub failover: bool = false
 }
 
@@ -234,12 +235,23 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
         while j < rest.len && rest.byte(j) == ' ' { j += 1 }
         port = (pulse.cmd.parse_int(std.bytes.of_str(rest[j..rest.len])) ?? 0).to_u16()
         if host.len > 0 { set_replica(mut ctx, host, port, now, true) }
+        if ctx.save.loaded.repl_offset >= 0 && ctx.save.loaded.repl_id.len > 0 {
+            ctx.repl.replid = ctx.save.loaded.repl_id.clone()
+            ctx.repl.offset = ctx.save.loaded.repl_offset
+            if ctx.repl.backlog.active {
+                ctx.repl.backlog.cap = 0
+                ctx.repl.backlog.buf = []
+                ctx.repl.backlog.len = 0
+                ctx.repl.backlog.write = 0
+                ctx.repl.backlog.first = ctx.repl.offset + 1
+            }
+        }
     }
     refresh_gates(mut ctx)
 }
 
 pub fn wants_journal(ctx: pulse.ctx.Ctx) -> bool {
-    ctx.repl.role == ROLE_MASTER && (ctx.repl.backlog.active || ctx.repl.peers.len() > 0)
+    ctx.repl.role == ROLE_MASTER && ctx.repl.backlog.active
 }
 
 pub fn refresh_journaling(mut ctx: pulse.ctx.Ctx) {
@@ -617,7 +629,7 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
             if jj2.fd >= 0 { close_file(jj2.fd) }
             if jj2.temp.len > 0 { std.sys.Fs.remove(jj2.temp) ?? () }
             let _ = ctx.repl.jobs.try_remove(ji.to_u64())
-            if jj2.frame == 2 && room > moved + 40 {
+            if jj2.frame == 2 && room >= moved + 40 {
                 out.push_bytes(std.bytes.of_str(jj2.marker))
                 moved += 40
             } else if jj2.frame == 2 {
@@ -727,7 +739,7 @@ pub fn psync(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         let prev = ctx.repl.replid2 != zero_replid() && pulse.ctx.bytes_eq_str(replid, ctx.repl.replid2)
         if cur || prev {
             let b = ctx.repl.backlog
-            let low = if b.active && b.len > 0 { b.first } else if cur { ctx.repl.offset + 1 } else { ctx.repl.offset + 1 }
+            let low = if b.active && b.len > 0 { b.first } else if cur { ctx.repl.offset + 1 } else { 0i64 }
             let high = if cur { ctx.repl.offset + 1 } else { ctx.repl.second_offset }
             if offset >= low && offset <= high {
                 ctx.repl.stats_partial_ok += 1
@@ -843,11 +855,19 @@ pub fn set_replica(mut ctx: pulse.ctx.Ctx, host: str, port: u16, now: i64, fresh
     ctx.repl.link.last_io_ms = 0
     ctx.repl.link.last_ack_sent_ms = 0
     ctx.repl.link.auth_failed = false
+    ctx.repl.link.ack_retry_at_ms = 0
     ctx.repl.link.failover = false
     let val = "$host $port"
     let _ = ctx.config_set(b"replicaof", val)
     refresh_journaling(mut ctx)
     refresh_gates(mut ctx)
+}
+
+fn kick_subpeers(mut ctx: pulse.ctx.Ctx) {
+    for i in 0..ctx.repl.peers.len() {
+        if ctx.repl.peers[i].state != 255 { ctx.repl.peers[i].state = 255 }
+    }
+    ctx.db.news = true
 }
 
 pub fn promote(mut ctx: pulse.ctx.Ctx, now: i64) {
@@ -865,7 +885,8 @@ pub fn promote(mut ctx: pulse.ctx.Ctx, now: i64) {
     if ctx.repl.link.fd >= 0 || ctx.repl.link.state != 0 { link_set_down(mut ctx, now, 0) }
     if ctx.repl.link.fd < 0 { ctx.repl.link.close_wanted = false }
     let _ = ctx.config_set(b"replicaof", "")
-    // Sub-replicas stay connected; partial resync accepts the old id through replid2.
+    // Make sub-replicas reconnect so they learn the new replication id.
+    kick_subpeers(mut ctx)
     refresh_journaling(mut ctx)
     refresh_gates(mut ctx)
 }
@@ -1105,7 +1126,9 @@ fn link_online_mark(mut ctx: pulse.ctx.Ctx, now: i64) {
         ctx.repl.link.down_since_ms = 0
         ctx.repl.link.attempts_current = 1
         ctx.repl.link.last_ack_sent_ms = 0
+        ctx.repl.link.last_io_ms = now
         send_ack(mut ctx, ctx.repl.offset)
+        ctx.repl.link.ack_retry_at_ms = now + 130
         refresh_journaling(mut ctx)
     }
     ctx.repl.link.state = 4
@@ -1379,7 +1402,6 @@ fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox:
                 if (ctx.aof.is_some() || ctx.backup.capturing()) && !is_getack && !is_ping {
                     ctx.db.journal.push_bytes(raw.view_of())
                 }
-                ctx.repl.net_in += raw.len()
                 ctx.repl.link.last_io_ms = now
                 feed_raw(mut ctx, raw.view_of())
                 if is_getack { send_ack(mut ctx, before) }
@@ -1392,6 +1414,7 @@ fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox:
     let gone = parser.compact()
     if gone > 0 { inbox.consume(gone) }
     ctx.repl.link.parser = parser
+    if ses.slot != 0 { ctx.note(ses, true) }
     if inbox.len() > pulse.resp.MAX_REQUEST + 65_536u64 { keep = false }
     if inbox.len() == 0 { inbox.clear() }
     let _ = keep
@@ -1476,6 +1499,7 @@ fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbo
 
 pub fn link_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, data: [u8], now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
     if ctx.repl.link.state == 0 || ctx.repl.link.fd < 0 { return false }
+    ctx.repl.net_in += data.len()
     let inbox = std.mem.replace(mut ctx.repl.link.inbox, std.bytes.Bytes.new())
     inbox.push_bytes(data)
     let got = link_feed_inner(mut ctx, mut ses, move inbox, now)
@@ -1515,6 +1539,8 @@ pub fn link_closed(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     }
     ctx.repl.link.state = 0
     ctx.repl.link.syncing = false
+    ctx.repl.link.last_io_ms = 0
+    ctx.repl.link.ack_retry_at_ms = 0
     ctx.repl.link.hs_step = 0
     ctx.repl.link.hs_lines = 0
     ctx.repl.link.inbox.clear()
@@ -1596,6 +1622,19 @@ pub fn next_wake(ctx: pulse.ctx.Ctx) -> i64 {
             let due = r.failover_deadline_ms
             if out == 0 || due < out { out = due }
         }
+        // A snapshot worker or waiting replica needs looking at again soon.
+        if r.jobs.len() > 0 {
+            let due = now + 5
+            if out == 0 || due < out { out = due }
+        }
+        for i in 0..r.peers.len() {
+            let p = r.peers[i]
+            let left = if p.pending.len() > p.pending_at { true } else { false }
+            if p.state == 1 || p.state == 2 || left {
+                let due = now + 5
+                if out == 0 || due < out { out = due }
+            }
+        }
     } else {
         let l = r.link
         if l.configured && l.state == 0 {
@@ -1615,6 +1654,16 @@ pub fn next_wake(ctx: pulse.ctx.Ctx) -> i64 {
                 let due_to = l.last_io_ms + t
                 if out == 0 || due_to < out { out = due_to }
             }
+        }
+    }
+    if ctx.migrate.sockets.len() > 0 {
+        let mnow = pulse.cmd_migrate.idle_ms()
+        for i in 0..ctx.migrate.sockets.len() {
+            let s = ctx.migrate.sockets[i]
+            if s.fd < 0 { continue }
+            let left = s.last_used_ms + pulse.cmd_migrate.IDLE_MS - mnow
+            let due = now + if left > 0 { left } else { 0i64 }
+            if out == 0 || due < out { out = due }
         }
     }
     if out != 0 && out <= now { return 1 } // in the past: act now
@@ -1698,6 +1747,10 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse
         }
         if ctx.repl.link.state == 4 {
             let due = ctx.repl.link.last_ack_sent_ms + 1000
+            if ctx.repl.link.ack_retry_at_ms != 0 && now >= ctx.repl.link.ack_retry_at_ms {
+                send_ack(mut ctx, ctx.repl.offset)
+                ctx.repl.link.ack_retry_at_ms = 0
+            }
             if now >= due {
                 send_ack(mut ctx, ctx.repl.offset)
             }
@@ -1902,6 +1955,7 @@ fn find_failover_peer(ctx: pulse.ctx.Ctx, host: str, port: u16, to: bool) -> i64
 }
 
 pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pump_journal(mut ctx)
     let argc = p.argc()
     if argc == 2 && pulse.cmd.name_is(p.arg(buf, 1), "ABORT") {
         if ctx.repl.failover_state == 0 { return pulse.cmd.fail_with(mut out, "ERR No failover in progress.") }
@@ -2044,6 +2098,7 @@ fn promote_on_failover(mut ctx: pulse.ctx.Ctx, req_id: [u8], now: i64) -> bool {
     ctx.repl.replid = ctx.new_run_id()
     let _ = ctx.config_set(b"replicaof", "")
     log_line(mut ctx, "Failover request received for replid $old_id")
+    kick_subpeers(mut ctx)
     refresh_journaling(mut ctx)
     refresh_gates(mut ctx)
     true

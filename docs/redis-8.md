@@ -123,8 +123,14 @@ Messages, expired-key events and waiting clients are served between two commands
 
 Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG` and `ACL` commands.
 
-- `MIGRATE` is missing.
-- Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
+- Replication works in both roles with Redis 8.12.2 and Pulse: `PSYNC`, `SYNC`, `REPLCONF`, `REPLICAOF`/`SLAVEOF`, chained replicas, partial resync, `WAIT`, `WAITAOF`, `FAILOVER`, `ROLE` and the `INFO` fields. These differ:
+  - Redis 8's dual-channel RDB transfer (`RDBCHANNELSYNC` and `rdb-channel-repl`) is not implemented. Pulse never offers the capability and ignores it when a replica offers it; it uses the classic single-channel length or `$EOF:` transfer, which Redis 8 replicas and Pulse replicas accept from each other.
+  - A "diskless" full sync is still written to a temporary file in `dir` (`temp-repl-<pid>-<n>.rdb`) by the forked child and then streamed from that file, instead of going through a pipe. The file is removed when sent or cancelled.
+  - `repl-diskless-sync-delay` and `repl-diskless-sync-max-replicas` are accepted and reported by `CONFIG GET` but do not delay or share a snapshot yet. `replica-lazy-flush`, `replica-announced no`, `replica-ignore-disk-write-errors`, `replica-ignore-maxmemory` and `repl-disable-tcp-nodelay` likewise have no effect beyond what `CONFIG GET` and `INFO` report. `replica-full-sync-buffer-limit` caps direct in-memory RDB reception and a syncing replica's pending stream buffer.
+  - A direct `repl-diskless-load` mode (`swapdb`, `flushdb`, `on-empty-db` on an empty database) buffers the RDB in memory while receiving and does not stop the event loop as Redis does; old data is still kept until a successful load, and `flushdb` clears it first as Redis does.
+  - `MIGRATE` keeps at most 1024 cached target sockets and closes idle ones after 10 seconds. Target TLS (no MIGRATE TLS option exists in Redis 8.12.2), cluster `RESTORE-ASKING` and cluster redirection are not implemented because there is no cluster mode or TLS yet. Array and JSON values cannot be dumped and so cannot be migrated.
+  - Scripts and functions are not supported yet, so their replication behaviour (and RDB function opcodes) is not present.
+- `WAIT` and `WAITAOF` count ACKed replicas, insert `REPLCONF GETACK *`, and work with real Redis replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
 - There is no cluster mode. `CLUSTER`, `ASKING`, `READONLY` and `READWRITE` give the error that Redis gives when it is off.
 - Pulse refuses to start with a `dump.rdb` that holds vector sets, arrays, functions or hash templates, and names what it found. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2.
 - `appendonly`, `appendfilename` and `appenddirname` choose the log file (`dir/appenddirname/appendfilename`). `BGREWRITEAOF` without AOF writes a log that the next start only loads with `appendonly yes`.
@@ -154,7 +160,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
 - Pulse listens on 127.0.0.1 unless told otherwise. `bind` takes IP addresses, `*`, `::*` and `localhost`, but no other host names. It takes at most 16,384 databases.
 - A `CONFIG SET` of `port`, `bind` or `dir` inside a transaction replies in its place, but what it asks of the system comes after `EXEC`. A `CONFIG GET` after it in the same transaction shows the new value even if it then fails. A connection that no one accepted yet when `bind` changes ends in Redis, and stays in Pulse if its address does.
-- At startup Pulse refuses the settings `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet.
+- At startup Pulse refuses the settings `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet.
 - `CONFIG REWRITE` and `ACL LOAD` inside a transaction do their work after `EXEC`, so the commands after them in it still see the old users.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `RELOAD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
 - An `aclfile` that is a directory, or that has a zero byte in a line, is an error. Redis takes the directory for an empty file. An unmatched parenthesis in the file is an error too, and crashes Redis 8.12.2.

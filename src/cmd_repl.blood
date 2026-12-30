@@ -16,6 +16,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 }
 
 fn role(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.repl.pump_journal(mut ctx)
     pulse.repl.role_reply(ctx, mut out)
     .Continue
 }
@@ -44,6 +45,7 @@ fn wait(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser
     }
     let .Some(replicas) = pulse.cmd.parse_int(p.arg(buf, 1)) else { return pulse.cmd.reply_not_integer(mut out) }
     let .Some(at) = deadline(p.arg(buf, 2), now, mut out) else { return .Continue }
+    pulse.repl.pump_journal(mut ctx)
     let target = ctx.repl.offset
     let count = pulse.repl.acked_replicas(ctx, target)
     if ses.in_exec || replicas <= 0 || count >= replicas {
@@ -52,6 +54,8 @@ fn wait(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser
     }
     if pulse.repl.wants_journal(ctx) || ctx.repl.backlog.active || ctx.repl.peers.len() > 0 {
         pulse.repl.master_stream(mut ctx, b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n")
+    } else if ctx.repl.role == pulse.repl.ROLE_MASTER {
+        ctx.repl.offset += 1
     }
     add_waiter(mut ctx, ses, target, replicas, false, false)
     ctx.block(mut ses, [], .None, at)
@@ -70,6 +74,7 @@ fn waitaof(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
     if local == 1 && !ctx.aof_on {
         return pulse.cmd.fail_with(mut out, "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.")
     }
+    pulse.repl.pump_journal(mut ctx)
     let target = ctx.repl.offset
     let count = pulse.repl.acked_replicas(ctx, target)
     if ses.in_exec || replicas == 0 || count >= replicas {
@@ -81,6 +86,8 @@ fn waitaof(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
     }
     if pulse.repl.wants_journal(ctx) || ctx.repl.backlog.active || ctx.repl.peers.len() > 0 {
         pulse.repl.master_stream(mut ctx, b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n")
+    } else if ctx.repl.role == pulse.repl.ROLE_MASTER {
+        ctx.repl.offset += 1
     }
     add_waiter(mut ctx, ses, target, replicas, true, local == 1)
     ctx.block(mut ses, [], .None, at)
