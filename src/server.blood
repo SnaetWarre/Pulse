@@ -148,6 +148,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
 
     let start_ms = std.sys.Clock.wall().ns / 1_000_000
     let ctx = pulse.ctx.Ctx.new(move db, start_ms)
+    if ctx.db.loaded.try_pop() is .Some(s) { ctx.scripts = move s }
+    ctx.lua_gc_stress = cfg.gc_stress
     ctx.aof_on = cfg.aof is .Some(_)
     if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
     ctx.process = pulse.process.Facts.read()
@@ -215,7 +217,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     while true {
         lim.input = ctx.bounds.query
         if ctx.ears_news { watch_ears(mut poll, mut ctx) }
-        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
+        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.scripts.busy { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -230,10 +232,10 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
         send_list.clear()
         closed_batch.clear()
 
-        if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
+        if !ctx.scripts.busy && (ctx.evicting || now_ns >= next_sweep) { ctx.tend_memory() }
         if now_ns >= next_sweep {
             ctx.process.refresh()
-            let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
+            let behind = ctx.pause_until_ms == 0 && !ctx.scripts.busy && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             retry_ears(mut ctx)
             pulse.bounds.tend(mut ctx)
@@ -241,6 +243,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
 
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut send_list, now_ms, lim)
+        keep_on(mut ctx, mut conns, mut send_list, now_ms, lim)
         for i in 0..ready.len() {
             let ev = ready[i]
             if ev.token.raw == SIGNALS {
@@ -297,10 +300,12 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
                 let keep = handle_client_impl(mut poll, mut conns[idx], mut ctx, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
                 if ctx.db.news { settle(mut ctx, mut conns, mut send_list, idx, now_ms, lim) }
                 if !keep {
-                    ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
+                    leave(mut ctx, mut conns[idx])
                     close_registered(mut poll, fd)
                     closed_batch.push(fd)
+                    let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
                     conns[idx] = conn_dead()
+                    if big { let _ = std.mem.trim_heap() }
                     client_count -= 1
                 }
             }
@@ -334,10 +339,12 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             let sent = unsent(conns[idx]) == 0
             record(mut conns[idx], mut ctx, sent)
             if !ok {
-                ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
+                leave(mut ctx, mut conns[idx])
                 close_registered(mut poll, fd)
                 closed_batch.push(fd)
+                let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
                 conns[idx] = conn_dead()
+                if big { let _ = std.mem.trim_heap() }
                 client_count -= 1
             }
         }
@@ -1061,9 +1068,57 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
     }
 }
 
+/// Takes a client that is gone out of the registry. A script that it waits for goes on without it.
+priv fn leave(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
+    ctx.remove_client(c.session.slot, c.session.id)
+    if !ctx.scripts.busy || ctx.scripts.owner != c.session.id { return }
+    let ses = std.mem.replace(mut c.session, pulse.ctx.Session.new())
+    ses.slot = 0
+    ses.fd = -1
+    ses.tracking = false
+    ctx.scripts.orphan = .Some(move ses)
+    pulse.script.disown(mut ctx)
+}
+
+/// Lets the script that keeps everyone waiting go on for a moment.
+priv fn keep_on(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
+    if !ctx.scripts.busy { return }
+    ctx.actor = ctx.scripts.owner
+    if std.mem.replace(mut ctx.scripts.orphan, .None) is .Some(s) {
+        let ses = move s
+        let sink = std.bytes.Bytes.new()
+        if !pulse.cmd.go_on(mut ctx, mut ses, now_ms, mut sink) {
+            ctx.scripts.orphan = .Some(move ses)
+            return
+        }
+        let _ = pulse.files.fulfil(mut ctx, 0, mut sink)
+        ctx.db.news = true
+        settle(mut ctx, mut conns, mut list, std.u64.MAX, now_ms, lim)
+        return
+    }
+    // Its connection may be about to close.
+    let .Some(i) = slot_of(conns, ctx.scripts.owner_fd, ctx.scripts.owner) else { return }
+    let before = conns[i].outbox.len()
+    if !pulse.cmd.go_on(mut ctx, mut conns[i].session, now_ms, mut conns[i].outbox) { return }
+    if conns[i].session.silent_wait { conns[i].outbox.truncate(before) }
+    if conns[i].session.loud.len() > 0 {
+        conns[i].outbox.push_bytes(conns[i].session.loud.view_of())
+        conns[i].session.loud = std.bytes.Bytes.new()
+    }
+    if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, conns[i].session.id, mut conns[i].outbox) { conns[i].closing = true }
+    ctx.unblock(mut conns[i].session)
+    queue_send(mut list, mut conns[i])
+    // What the script changed comes before the next command of its client.
+    conns[i].yielded = true
+    ctx.db.news = true
+    settle(mut ctx, mut conns, mut list, i, now_ms, lim)
+}
+
 /// Ends the waits whose time is up.
 priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     ctx.count_turn()
+    // Nothing happens to anyone while a script runs.
+    if ctx.scripts.busy { return }
     // What expired between two commands is nobody's doing.
     ctx.actor = 0
     ctx.drain_expired()
@@ -1104,7 +1159,7 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             deliver_pushes(mut ctx, mut conns, mut list, lim)
             run_orders(mut ctx, mut conns, mut list, mut served, now_ms)
             ctx.db.news = ctx.db.news || ctx.orders.len() > 0
-            while ctx.pop_ready() is .Some((fd, sid)) {
+            while !ctx.scripts.busy && ctx.pop_ready() is .Some((fd, sid)) {
                 // Nobody would get what a client that hung up is served.
                 let .Some(i) = slot_of(conns, fd, sid) else { continue }
                 if conns[i].eof { continue }
@@ -1118,7 +1173,7 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             if resumed is .Some(i) {
                 at = i
                 resumed = .None
-            } else if ctx.pop_postponed() is .Some((fd, sid)) {
+            } else if !ctx.scripts.busy && ctx.pop_postponed() is .Some((fd, sid)) {
                 // Each client a pause held back runs all it has sent before the next one does.
                 let .Some(i) = slot_of(conns, fd, sid) else { continue }
                 if conns[i].eof { continue }
@@ -1212,6 +1267,8 @@ priv fn drop_client(mut c: Conn) {
     c.dropped = true
     c.closing = true
     c.paused = false
+    let big = c.outbox.cap() > 16 * 1_048_576 || c.inbox.cap() > 16 * 1_048_576
     c.outbox = std.bytes.Bytes.new()
     c.out_at = 0
+    if big { let _ = std.mem.trim_heap() }
 }

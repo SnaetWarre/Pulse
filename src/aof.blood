@@ -40,12 +40,25 @@ priv fn truncate_quiet(fd: std.os.Fd, len: u64) needs { std.sys.Fs } {
 priv fn replay(fd: std.os.Fd, path: str, mut db: pulse.db.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
     let ctx = pulse.cmd.lend(mut db, 0)
     defer pulse.cmd.give_back(mut ctx, mut db)
-    let dropped = replay_into(fd, path, mut ctx)?
+    let blank = pulse.db.Db.new(ctx.db.key)
+    blank.databases = ctx.db.databases
+    blank.loaded_ms = ctx.db.loaded_ms
+    let (whole, dropped) = replay_into(fd, path, mut ctx, std.u64.MAX)?
+    if whole is .Some(at) {
+        // The last transaction has no end, so nothing of it may stay. That is rare enough to begin again.
+        ctx.db = move blank
+        ctx.scripts = pulse.script.Scripts {}
+        let (_, more) = replay_into(fd, path, mut ctx, at)?
+        dropped += more
+    }
     ctx.db.journal_db = ctx.db.active
     dropped
 }
 
-priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+/// Repeats what is in the first `most` bytes of the file. Returns where a transaction begins that has
+/// no end, and how many bytes after the last whole request were cut off.
+priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx, most: u64) -> (Option<u64>, u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let multi: Option<u64> = .None
     let ses = pulse.ctx.Session.new()
     let sink = std.bytes.Bytes.new()
     let parser = pulse.resp.Parser { max_bulk: MAX_LOGGED, max_args: MAX_LOGGED }
@@ -53,6 +66,7 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
     let base: u64 = 0
     let end: u64 = 0
     let eof: bool = false
+    let size = try { std.sys.Fs.size(fd)? } catch { e => fail named(e, path) }
     loop {
         if buf.len() > 0 && parser.start < buf.len() && buf.view_of()[parser.start] != '*' {
             fail Corrupt { at: base + parser.start }
@@ -63,9 +77,16 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
                 if parser.start >= buf.len() || buf.view_of()[parser.start] != '*' {
                     fail Corrupt { at }
                 }
-                if !pulse.cmd.replay(mut ctx, mut ses, parser, buf.view_of(), mut sink) {
-                    fail Corrupt { at }
-                }
+                let good = if is_word(parser, buf.view_of(), "MULTI") {
+                    let first = multi is .None
+                    multi = .Some(at)
+                    first
+                } else if is_word(parser, buf.view_of(), "EXEC") {
+                    let open = multi is .Some(_)
+                    multi = .None
+                    open
+                } else { pulse.cmd.replay(mut ctx, mut ses, parser, buf.view_of(), mut sink) }
+                if !good { fail Corrupt { at } }
                 parser.finish()
             }
             .Bad(_) | .Quoted => {
@@ -77,7 +98,8 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
                 base = base + gone
                 if eof {
                     let start: u64 = base + parser.start
-                    let dropped: u64 = end - start
+                    let dropped: u64 = size - start
+                    if multi is .Some(_) { return (multi, 0) }
                     if dropped > 0 {
                         try {
                             std.sys.Fs.truncate(fd, start)?
@@ -90,10 +112,10 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
                             e => fail named(e, path)
                         }
                     }
-                    return dropped
+                    return (.None, dropped)
                 }
                 let n: u64 = try {
-                    std.sys.Fs.read_at(fd, end, CHUNK, mut buf)?
+                    if end >= most { 0 } else { std.sys.Fs.read_at(fd, end, pulse.cmd.least(CHUNK, most - end), mut buf)? }
                 } catch {
                     e => fail named(e, path)
                 }
@@ -103,6 +125,9 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
         }
     }
 }
+
+/// Whether a request is this word and nothing else.
+priv fn is_word(p: pulse.resp.Parser, buf: [u8], word: str) -> bool { p.argc() == 1 && pulse.cmd.name_is(p.arg(buf, 0), word) }
 
 /// Opens (or creates) and locks the file at `path`, then replays it into `db`. A request cut short at
 /// the end, as a crash leaves, is cut off the file; its size in bytes is returned beside the handle.
