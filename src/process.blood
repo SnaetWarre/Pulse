@@ -154,22 +154,30 @@ pub fn split(top: i32) -> Side needs { Sys, std.os.Libc, std.sys.Fs } {
     for fd in [ends.read, ends.write] {
         let _ = try { std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK)? } catch { std.os.Errno { .. } => 0 }
     }
+    // Every descriptor of the parent, including ones numbered above `top`, such as the pipe's
+    // read end when it took a high number after many clients connected. Read the list before
+    // forking, so the child only has to close them.
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/proc/self/fd")? } catch { std.sys.IoError { .. } => [] }
+    let close_list: Vec<i32> = if entries.len() == 0 {
+        let xs: Vec<i32> = []
+        for fd in 3..top { if fd != ends.write { xs.push(fd) } }
+        xs
+    } else {
+        let xs: Vec<i32> = []
+        for e in entries {
+            if pulse.cmd.parse_int(std.bytes.of_str(e.name)) is .Some(n) {
+                let fd = n.to_i32()
+                if fd > 2 && fd != ends.write { xs.push(fd) }
+            }
+        }
+        xs
+    }
     let pid = Sys.fork()
     if pid == 0 {
-        // Every descriptor of the parent, including ones numbered above `top`, such as the pipe's
-        // read end when it took a high number after many clients connected.
-        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/proc/self/fd")? } catch { std.sys.IoError { .. } => [] }
-        if entries.len() == 0 {
-            for fd in 3..top { if fd != ends.write { let _ = Sys.close(fd) } }
-        } else {
-            for e in entries {
-                if pulse.cmd.parse_int(std.bytes.of_str(e.name)) is .Some(n) {
-                    let fd = n.to_i32()
-                    // Raw close: a TLS connection or listener must not run SSL_shutdown or send
-                    // an alert or close_notify from the child.
-                    if fd > 2 && fd != ends.write { let _ = Sys.close(fd) }
-                }
-            }
+        for fd in close_list {
+            // Raw close: a TLS connection or listener must not run SSL_shutdown or send
+            // an alert or close_notify from the child.
+            let _ = Sys.close(fd)
         }
         let _ = Sys.close(ends.read)
         drop_ring()
