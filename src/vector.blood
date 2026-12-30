@@ -96,6 +96,7 @@ fn stride_for_bits(dim: u64) -> u64 {
 /// their padded flat vectors.
 pub struct Query {
     pub is_bin: bool = false
+    pub shadow: bool = false
     pub dim: u64 = 0
     pub qscale: f32 = 0.0
     pub qbytes: Vec<u8> = []
@@ -430,7 +431,16 @@ fn make_query_from_node(vs: VectorSet, slot: u32) -> Query {
     i = 0
     while i < dim { vec.push(d[i] / n); i += 1 }
     while vec.len() < vs.stride_f32 { vec.push(0.0f32) }
-    Query { is_bin: false, dim: dim, vec: move vec }
+    let q = Query { is_bin: false, dim: dim, vec: move vec }
+    if vs.dim >= 64u64 {
+        let qbase = slot_q_base(vs, slot)
+        let sb = Vec.with_capacity(vs.stride_q8)
+        i = 0
+        while i < vs.stride_q8 { sb.push(vs.q8s[qbase + i]); i += 1u64 }
+        q.qbytes = move sb
+        q.qscale = vs.nodes[slot.to_u64()].rscale
+    }
+    q
 }
 
 /// Fast internal similarity for graph traversal; monotonic in Redis's similarity.
@@ -443,6 +453,12 @@ fn sim_fast(vs: VectorSet, q: Query, slot: u32) -> f32 {
         let base = s * stride
         let h = hamming(q.bits.view_of(), vs.bitss[base..base + stride])
         return 1.0f32 - (h.to_f32() / vs.dim.to_f32())
+    }
+    if q.shadow && vs.quant == Q_F32 {
+        let stride = vs.stride_q8
+        let base = s * stride
+        let d = dot_i8(q.qbytes.view_of(), vs.q8s[base..base + stride])
+        return d.to_f32() * q.qscale * vs.nodes[sl].rscale
     }
     if vs.quant == Q_Q8 {
         let stride = vs.stride_q8
@@ -785,65 +801,20 @@ fn prune_node(mut vs: VectorSet, owner: u32, layer: u64) {
         vs.nodes[owner.to_u64()].links[layer] = move old
         return
     }
-    if old.len() != limit + 1u64 {
-        let cands = old.clone()
-        let kept = select_diverse(vs, owner, mut cands, limit)
-        vs.nodes[owner.to_u64()].links[layer] = move kept
-        let i: u64 = 0
-        while i < old.len() {
-            let drop = old[i]
-            i += 1u64
-            if !has_link(vs.nodes[owner.to_u64()].links[layer], drop.node) {
-                let d = drop.node.to_u64()
-                if d < vs.nodes.len() && vs.nodes[d].alive && layer < vs.nodes[d].links.len() {
-                    remove_link(mut vs.nodes[d].links[layer], owner)
-                }
+    sort_links_desc(mut old)
+    let kept: Vec<Link> = Vec.with_capacity(limit)
+    let i: u64 = 0
+    while i < old.len() {
+        let link = old[i]
+        if i < limit { kept.push(link) } else {
+            let d = link.node.to_u64()
+            if d < vs.nodes.len() && vs.nodes[d].alive && layer < vs.nodes[d].links.len() {
+                remove_link(mut vs.nodes[d].links[layer], owner)
             }
         }
-        return
-    }
-    // The link just added is the last one. Drop either it or the existing
-    // neighbour it makes redundant, checking the new link against the list
-    // once instead of re-running the whole pairwise selection.
-    let ci = old.len() - 1u64
-    let c = old[ci]
-    let dominated_c = false
-    let has_dom = false
-    let best_dom: u64 = 0u64
-    let best_excess: f32 = 0.0f32
-    let i: u64 = 0
-    while i < ci {
-        let e = old[i]
-        let s = sim_graph(vs, c.node, e.node)
-        if s > c.w { dominated_c = true }
-        if s > e.w {
-            let ex = s - e.w
-            if !has_dom || ex > best_excess { best_excess = ex; best_dom = i }
-        }
         i += 1u64
     }
-    let drop_i: u64 = if dominated_c { ci } else if has_dom { best_dom } else {
-        let min_i = ci
-        let min_w = c.w
-        let j: u64 = 0
-        while j < ci {
-            if old[j].w < min_w { min_w = old[j].w; min_i = j }
-            j += 1u64
-        }
-        min_i
-    }
-    let kept: Vec<Link> = Vec.with_capacity(limit)
-    i = 0
-    while i < old.len() {
-        if i != drop_i { kept.push(old[i]) }
-        i += 1u64
-    }
-    let drop = old[drop_i]
     vs.nodes[owner.to_u64()].links[layer] = move kept
-    let d = drop.node.to_u64()
-    if d < vs.nodes.len() && vs.nodes[d].alive && layer < vs.nodes[d].links.len() {
-        remove_link(mut vs.nodes[d].links[layer], owner)
-    }
 }
 
 /// Adds a link in both directions. If either side prunes the link away, both
@@ -1069,17 +1040,10 @@ fn place_node(mut vs: VectorSet, slot: u32, move node: Node, name: [u8], was_new
     if was_new { vs.sorted.insert(0.0f64, name) }
 }
 
-@inline(always)
-fn link_weight_from_fast(vs: VectorSet, center: u32, s: f32) -> f32 {
-    if vs.quant == Q_Q8 {
-        return s * (vs.nodes[center.to_u64()].range / 16129.0f32)
-    }
-    s
-}
-
 fn attach_node(mut vs: VectorSet, slot: u32, level: u8, ef: u64) {
     if slot == NO_SLOT { return }
     let q = make_query_from_node(vs, slot)
+    if vs.quant == Q_F32 && vs.dim >= 64u64 { q.shadow = true }
     if vs.count == 0 || vs.entry == NO_SLOT {
         vs.entry = slot
         vs.max_level = level
@@ -1110,7 +1074,7 @@ fn attach_node(mut vs: VectorSet, slot: u32, level: u8, ef: u64) {
             r += 1u64
             let nb = res.node
             if nb == slot || nb.to_u64() >= vs.nodes.len() || !vs.nodes[nb.to_u64()].alive { continue }
-            let w = link_weight_from_fast(vs, slot, res.s)
+            let w = sim_links(vs, slot, nb)
             let good = true
             let curlinks = vs.nodes[slot.to_u64()].links[layer_i]
             let k: u64 = 0u64
