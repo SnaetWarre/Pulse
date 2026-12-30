@@ -309,7 +309,8 @@ pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     if len < ctx.backup[0].journal_from { ctx.backup[0].journal_from = 0 }
     if len <= ctx.backup[0].journal_from { return }
     let bytes = ctx.db.journal.view_of()[ctx.backup[0].journal_from..len].to_vec()
-    ctx.backup[0].journal_from = len
+    // The journal is cleared right after this, either here or by Aof.append.
+    ctx.backup[0].journal_from = 0
     append_incr(mut ctx, bytes.view_of())
     if ctx.aof.is_none() { ctx.db.journal.clear() }
 }

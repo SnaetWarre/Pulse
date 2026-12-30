@@ -77,7 +77,7 @@ fn cmd_exists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 fn cmd_touch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let count: i64 = 0
     for i in 1..p.argc() {
-        if ctx.db.look_any(p.arg(buf, i), now) is .Some(_) { count += 1 }
+        if ctx.db.exists(p.arg(buf, i), now) { count += 1 }
     }
     pulse.resp.integer(mut out, count)
     .Continue

@@ -1,0 +1,202 @@
+namespace pulse.db
+
+priv fn folding_db() -> Db {
+    let db = Db.new(std.crypto.SipKey.from_bytes([9; 16]))
+    db.opened.keep = 0
+    db
+}
+
+/// Folds what can be, as if nobody used it for a while.
+priv fn fold_all(mut db: Db) {
+    db.clock += REST
+    while db.folding() { db.fold_some() }
+}
+
+priv fn is_folded(db: Db, k: [u8]) -> bool { if seek(db, k, hash_of(db, k)) is .Some(i) { db.entries[i].id == FOLDED } else { false } }
+
+priv fn put_score(mut db: Db, k: [u8], member: [u8], score: f64) fails { WrongType } {
+    let id = Db.make(mut db, k, .ZSet, 0)?.id
+    let _ = db.zsets.at[id].scores.set(member, pulse.cmd_zset.score_bytes(score))
+    db.zsets.at[id].order.insert(score, member)
+}
+
+/// The position of the open value of `k`.
+priv fn opened(mut db: Db, k: [u8], kind: Kind) -> u32 fails { WrongType } { Db.make(mut db, k, kind, 0)?.id }
+
+priv fn glanced(mut db: Db, k: [u8], kind: Kind) -> Found fails { WrongType } { db.glance(k, kind, 0)? ?? Found { entry: 0, id: 0 } }
+
+priv fn holds(v: Option<[u8]>, want: [u8]) -> bool { if v is .Some(x) { x.eq(want) } else { false } }
+
+test "a folded hash opens as it was" {
+    let db = folding_db()
+    let long: Vec<u8> = Vec.filled(200, 'x')
+    for i in 0..40u64 {
+        let f = Vec.with_capacity(8)
+        f.push_byte('f')
+        f.push_u64(i)
+        let _ = db.hset(b"h", f, long.view_of()[0..(i % 3) * 100], 0)?
+    }
+    let _ = db.hset(b"small", b"", b"", 0)?
+    let _ = db.hset(b"small", b"a", b"1", 0)?
+    let before = db.hashes.at[opened(mut db, b"small", .Hash)?].map.clone()
+    fold_all(mut db)
+    assert is_folded(db, b"small")
+    audit(mut db)
+    let f = glanced(mut db, b"small", .Hash)?
+    assert f.id == FOLDED && db.hash_len(f) == 2
+    assert holds(db.hash_get(f, b"a"), b"1") && holds(db.hash_get(f, b""), b"") && db.hash_get(f, b"b") is .None
+    let after = opened(mut db, b"small", .Hash)?
+    assert !is_folded(db, b"small")
+    for i in 0..2u64 {
+        assert db.hashes.at[after].map.at(i).0.eq(before.at(i).0) && db.hashes.at[after].map.at(i).1.eq(before.at(i).1)
+    }
+    audit(mut db)
+    assert db.hget(b"h", b"f", 0)? is .None
+}
+
+test "a folded value opened by look_any is counted again" {
+    let db = folding_db()
+    let _ = db.hset(b"h", b"f", b"1", 0)?
+    let id = Db.make(mut db, b"s", .Set, 0)?.id
+    let _ = db.hashes.at[id].map.set(b"7", b"")
+    fold_all(mut db)
+    assert is_folded(db, b"h") && is_folded(db, b"s")
+    let (kh, ih) = db.look_any(b"h", 0) ?? (.Str, FOLDED)
+    assert kh == .Hash && ih != FOLDED && !is_folded(db, b"h")
+    audit(mut db)
+    let (ks, sid) = db.look_any(b"s", 0) ?? (.Str, FOLDED)
+    assert ks == .Set && sid != FOLDED && !is_folded(db, b"s")
+    audit(mut db)
+}
+
+test "folded integers keep their width, order and limits" {
+    let ends: [i64; 7] = [0, -32_768, 32_767, 32_768, -2_147_483_649, std.i64.MIN, std.i64.MAX]
+    for last in 1..8u64 {
+        let db = folding_db()
+        let id = Db.make(mut db, b"s", .Set, 0)?.id
+        for j in 0..last {
+            let t = std.bytes.Bytes.new()
+            t.push_i64(ends[j])
+            let _ = db.hashes.at[id].map.set(t.view_of(), b"")
+        }
+        fold_all(mut db)
+        assert is_folded(db, b"s") && db.encoding(b"s", 0) == .Some("intset")
+        let f = glanced(mut db, b"s", .Set)?
+        assert db.hash_len(f) == last
+        for j in 0..7u64 {
+            let t = std.bytes.Bytes.new()
+            t.push_i64(ends[j])
+            assert db.hash_has(f, t.view_of()) == (j < last)
+        }
+        assert !db.hash_has(f, b"01") && !db.hash_has(f, b"x") && !db.hash_has(f, b"")
+        assert db.folded_add(f.entry, b"0", 512) == .Some(false)
+        assert db.folded_add(f.entry, b"x", 512) is .None && db.folded_add(f.entry, b"5", last) is .None
+        assert db.folded_add(f.entry, b"-5", 512) == .Some(true)
+        assert db.folded_remove(f.entry, b"77") == .Some(false) && db.folded_remove(f.entry, b"-5") == .Some(true)
+        assert !db.hash_has(f, b"-5") && db.hash_len(f) == last && db.folded_add(f.entry, b"-5", 512) == .Some(true)
+        let sorted = db.folded_sorted(f.entry)
+        assert sorted.len() == last + 1
+        for j in 0..last { assert sorted[j] < sorted[j + 1] }
+        audit(mut db)
+        let open = opened(mut db, b"s", .Set)?
+        assert db.hashes.at[open].ints && db.hashes.at[open].map.len() == last + 1
+        for j in 0..last { assert pulse.cmd.parse_int(db.hashes.at[open].map.at(j).0) == .Some(ends[j]) }
+        assert db.hashes.at[open].map.at(last).0.eq(b"-5")
+    }
+}
+
+test "a folded sorted set keeps every bit of its scores" {
+    let db = folding_db()
+    let scores: [f64; 9] = [0.0, -0.0, 1.5, -40_000.0, 32_767.0, 3_000_000_000.0, 1.0e300, std.f64.INFINITY, -std.f64.INFINITY]
+    for i in 0..9u64 {
+        let m = Vec.with_capacity(8)
+        m.push_u64(i)
+        put_score(mut db, b"z", m, scores[i])?
+    }
+    fold_all(mut db)
+    assert is_folded(db, b"z")
+    audit(mut db)
+    let f = glanced(mut db, b"z", .ZSet)?
+    assert db.folded_len(f.entry) == 9 && db.folded_score(f.entry, b"9") is .None
+    for i in 0..9u64 {
+        let m = Vec.with_capacity(8)
+        m.push_u64(i)
+        assert (db.folded_score(f.entry, m) ?? 77.0).to_bits() == scores[i].to_bits()
+    }
+    let id = opened(mut db, b"z", .ZSet)?
+    assert db.zsets.at[id].order.len() == 9 && db.zsets.at[id].order.check_invariants()
+    assert db.zsets.at[id].order.rank(-std.f64.INFINITY, b"8") == .Some(0) && db.zsets.at[id].order.rank(std.f64.INFINITY, b"7") == .Some(8)
+    audit(mut db)
+}
+
+test "folded values move, copy, expire and go like open ones" {
+    let db = folding_db()
+    let _ = db.hset(b"a", b"f", b"1", 0)?
+    let _ = db.hset(b"gone", b"f", b"1", 0)?
+    fold_all(mut db)
+    assert db.rename_key(b"a", b"a longer name for the same key", 0) == .Renamed
+    assert is_folded(db, b"a longer name for the same key")
+    assert db.copy_key(b"a longer name for the same key", b"c", 3, false, 0) == .Copied
+    assert db.move_key(b"a longer name for the same key", 2, 0) == .Moved
+    assert db.remove(b"gone", 0) && db.len() == 0
+    audit(mut db)
+    for n in 2..4u64 {
+        assert db.use_db(n)
+        let k: [u8] = if n == 3 { b"c" } else { b"a longer name for the same key" }
+        assert is_folded(db, k) && holds(db.hget(k, b"f", 0)?, b"1")
+        assert !is_folded(db, k)
+    }
+    // An open one that moves can still be folded afterwards.
+    assert db.move_key(b"c", 5, 0) == .Moved
+    assert db.swap_db(5, 6)
+    fold_all(mut db)
+    assert db.active == 3 && db.use_db(6) && is_folded(db, b"c")
+    // A string takes the place of a folded value, and a flush drops one.
+    db.set(b"c", b"text", 0)
+    assert holds(db.get(b"c", 0)?, b"text")
+    assert db.look_any(b"c", 0) == .Some((Kind.Str, 0u32)) && holds(db.get(b"c", 0)?, b"text")
+    db.flush_all()
+    assert db.held == 0
+}
+
+test "large values and those with fields that expire stay open" {
+    let db = folding_db()
+    for i in 0..65u64 {
+        let f = Vec.with_capacity(8)
+        f.push_u64(i)
+        let _ = db.hset(b"many", f, b"v", 0)?
+    }
+    let _ = db.hset(b"timed", b"f", b"v", 0)?
+    let id = opened(mut db, b"timed", .Hash)?
+    db.hashes.at[id].timed = true
+    db.hash_set_field_expiry(id, b"f", 5000)
+    fold_all(mut db)
+    assert !is_folded(db, b"many") && !is_folded(db, b"timed")
+    assert holds(db.hget(b"timed", b"f", 1000)?, b"v")
+}
+
+test "a value that is folded again waits until nobody uses it" {
+    let db = folding_db()
+    db.clock = 100
+    let _ = db.hset(b"h", b"f", b"1", 0)?
+    // A new one goes at once.
+    db.fold_some()
+    assert is_folded(db, b"h")
+    let _ = db.hset(b"h", b"f", b"2", 0)?
+    assert !db.folding() && db.will_fold()
+    db.clock += REST - 1
+    assert !db.folding()
+    let _ = db.hset(b"h", b"f", b"3", 0)?
+    db.clock += 1
+    assert db.folding()
+    db.fold_some()
+    assert !is_folded(db, b"h") && !db.folding() && db.will_fold()
+    db.clock += REST
+    db.fold_some()
+    assert is_folded(db, b"h") && !db.will_fold()
+    // The log has no time, and there they go by number.
+    let _ = db.hset(b"h", b"f", b"4", 0)?
+    db.fold_early()
+    assert is_folded(db, b"h") && holds(db.hget(b"h", b"f", 0)?, b"4")
+    audit(mut db)
+}
