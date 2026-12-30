@@ -220,6 +220,21 @@ fn lower(text: [u8]) -> str {
     b.to_str() ?? ""
 }
 
+/// Two names the reference's ACL lists and rules know, though its command table does not.
+pub const HIDDEN_COMMANDS: [str; 2] = ["bitconvert", "bitroarop"]
+
+pub fn hidden_command(name: [u8]) -> bool {
+    for h in HIDDEN_COMMANDS {
+        if pulse.ctx.eq_ci(name, h) { return true }
+    }
+    false
+}
+
+/// Whether a category includes the two hidden commands.
+pub fn hidden_in_category(bit: u64) -> bool {
+    bit == 3u64 || bit == 5u64 || bit == 16u64
+}
+
 /// The category called `name`, without the `@`.
 pub fn category(name: [u8]) -> Option<u64> {
     for i in 0..pulse.table.ACL_NAMES.len {
@@ -242,6 +257,14 @@ fn Permits.command_rule(mut p: Permits, plus: bool, name: [u8]) -> Option<str> {
         return .None
     }
     let bar = std.bytes.find_byte(name, 0, name.len(), '|')
+    if hidden_command(name[0..bar]) {
+        let rest = if bar == name.len() { bar } else { bar + 1 }
+        if bar < name.len() && (!plus || rest == name.len() || std.bytes.find_byte(name, rest, name.len(), '|') < name.len()) {
+            return .Some(UNKNOWN)
+        }
+        p.note(plus, lower(name))
+        return .None
+    }
     let top = pulse.table.lookup(name[0..bar]) ?? return .Some(UNKNOWN)
     if bar == name.len() {
         p.set(top, plus)
