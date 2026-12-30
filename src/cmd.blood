@@ -197,6 +197,46 @@ fn reply_unknown(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8]) {
     pulse.resp.error(mut out, b.view_of())
 }
 
+/// Starts grouping the log's writes from now on. Returns where they begin, to hand to `journal_end`,
+/// or nothing when nothing is logged. Nothing is written yet: a group with fewer than two writes
+/// stays exactly as it was, and two or more get `MULTI` and `EXEC` around them.
+pub fn journal_begin(ctx: pulse.ctx.Ctx) -> Option<u64> {
+    if !ctx.db.journaling || ctx.replay { return .None }
+    .Some(ctx.db.journal.len())
+}
+
+/// Wraps the writes from `mark` on as one transaction when there are at least two, so a crash that
+/// leaves its end off loses none of them and an empty or one-command group costs nothing extra.
+pub fn journal_end(mut ctx: pulse.ctx.Ctx, mark: Option<u64>) {
+    let .Some(at) = mark else { return }
+    if !ctx.db.journaling || ctx.replay || at >= ctx.db.journal.len() { return }
+    let all = ctx.db.journal.view_of()
+    let tail = all[at..all.len()]
+    let parser = pulse.resp.Parser { max_bulk: 4_294_967_295, max_args: 4_294_967_295 }
+    let wrap_at: u64 = 0
+    let count: u64 = 0
+    loop {
+        match parser.next(tail) {
+            .Ready => {
+                if pulse.cmd.name_is(parser.arg(tail, 0), "SELECT") {
+                    if count == 0 { wrap_at = parser.pos }
+                } else {
+                    count += 1
+                }
+                parser.finish()
+            }
+            _ => break,
+        }
+    }
+    if count < 2 { return }
+    let cut = at + wrap_at
+    let rest = ctx.db.journal.view_of()[cut..ctx.db.journal.len()].to_vec()
+    ctx.db.journal.truncate(cut)
+    ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
+    ctx.db.journal.push_bytes(rest.view_of())
+    ctx.db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
+}
+
 fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
     if buf[p.start] == 42u8 {
         db.journal.push_bytes(buf[p.start..p.pos])
@@ -445,7 +485,7 @@ pub fn is_confirmation(p: pulse.resp.Parser, buf: [u8]) -> bool { confirms(resol
 fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, top: u64) -> Option<u64> {
     let argc = p.argc()
     let id = top
-    if arity_ok(id, argc) && pulse.table.SUBS[top] != 0 && argc >= 2 {
+    if pulse.table.SUBS[top] != 0 && argc >= 2 {
         let sub = p.arg(buf, 1)
         let .Some(found) = pulse.table.lookup_sub(top, sub) else {
             let b = std.bytes.Bytes.new()
@@ -489,6 +529,10 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     // Nothing seems to change during a pause.
     if ctx.pause_until_ms == 0 && !ctx.scripts.busy && ctx.db.over() && !ctx.make_room(ses.id) && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
         return refuse(mut ctx, mut ses, mut out, id, "OOM command not allowed when used memory > 'maxmemory'.")
+    }
+    if ctx.save.refusing && (flags & pulse.table.FLAG_WRITE != 0 || id == pulse.table.C_PING || id == pulse.table.C_EXEC && ses.multi_writes) {
+        let why = if ctx.save.aof_error.len() > 0 { ctx.save.aof_error.view_of() } else { pulse.save.REFUSED }
+        return refuse(mut ctx, mut ses, mut out, id, why)
     }
     if ses.monitor && (flags & pulse.table.FLAG_READONLY != 0 || writes(id)) {
         return refuse(mut ctx, mut ses, mut out, id, "ERR Replica can't interact with the keyspace")
@@ -587,7 +631,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 /// permission to check, subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
-        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0
+        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:

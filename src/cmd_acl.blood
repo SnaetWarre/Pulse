@@ -19,7 +19,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_ACL_LOG => show_log(mut ctx, ses, p, buf, mut out),
         pulse.table.C_ACL_SAVE | pulse.table.C_ACL_LOAD => {
             if (ctx.config_get(b"aclfile") ?? "").len == 0 { return .Some(pulse.cmd.fail_with(mut out, "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration.")) }
-            pulse.files.wish(mut ctx, if id == pulse.table.C_ACL_SAVE { .SaveUsers } else { .LoadUsers }, mut out)
+            pulse.files.wish(mut ctx, id, if id == pulse.table.C_ACL_SAVE { .SaveUsers } else { .LoadUsers }, mut out)
             .Continue
         },
         pulse.table.C_ACL_HELP => pulse.cmd.reply_lines(mut out, HELP),

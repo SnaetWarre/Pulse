@@ -422,6 +422,7 @@ pub struct Ctx {
     pub aof_path: str = ""
     pub loading: bool = false
     pub shutdown: bool = false
+    pub save: pulse.save.State = pulse.save.State {}
     pub users: pulse.acl.Users = pulse.acl.Users {}
     pub scripts: pulse.script.Scripts = pulse.script.Scripts {}
     /// How long a script may run before others get BUSY, 0 for as long as it likes.
@@ -445,6 +446,13 @@ pub struct Ctx {
     pub override: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Keyspace events emitted since the last drain.
     pub event_count: u64 = 0
+    /// Cold fields added after the first set stay together at the end, so hot fields keep their places.
+    /// The path came from `--aof`, rather than the settings.
+    pub aof_explicit: bool = false
+    /// The open append-only file, when there is one.
+    pub aof: Option<pulse.aof.Aof> = .None
+    /// The state of `BACKUP`, made on the first BACKUP command so plain commands don't build it.
+    pub backup: Vec<pulse.backup.State> = []
     /// The `array-` settings.
     pub shape: pulse.array.Shape = pulse.array.Shape {}
     /// Set by GET when it starts a large reply that the server sends in pieces.
@@ -594,6 +602,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
+    if eq_ci(name, "save") || eq_ci(name, "stop-writes-on-bgsave-error") || eq_ci(name, "auto-aof-rewrite-percentage") || eq_ci(name, "auto-aof-rewrite-min-size") || eq_ci(name, "appendfsync") { pulse.save.configure(mut ctx) }
     if eq_ci(name, "tracking-table-max-keys") { ctx.track.max_keys = ctx.config_u64(name) }
     if eq_ci(name, "requirepass") && ctx.users.all[0] is .Some(_) {
         let u = ctx.users.duplicate(0)
@@ -602,6 +611,12 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
         ctx.users.all[0] = .Some(move u)
     }
     if ctx.notify_flags != 0u32 { ctx.db.hooked = true }
+}
+
+/// Whether `enable-protected-configs` lets the client of `ses` change where files are.
+pub fn Ctx.may_set_protected(ctx: Ctx, ses: Session) -> bool {
+    let allowed = ctx.config_get(b"enable-protected-configs") ?? "no"
+    allowed == "yes" || allowed == "local" && ctx.clients[ses.slot].addr.starts_with("127.")
 }
 
 /// `config_u64` for a parameter that can be negative.

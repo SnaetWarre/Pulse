@@ -119,15 +119,30 @@ fn clients(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
 }
 
 fn persistence(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
-    b.push_str("# Persistence\r\n")
-    push_zeros(mut b, "loading async_loading current_cow_peak current_cow_size current_cow_size_age")
-    b.push_str("current_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:${ctx.dirty}\r\nrdb_bgsave_in_progress:0\r\n")
-    b.push_str("rdb_last_save_time:${ctx.start_ms / 1000}\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\n")
-    push_zeros(mut b, "rdb_saves rdb_saves_consecutive_failures rdb_last_cow_size rdb_last_load_keys_expired rdb_last_load_keys_loaded")
-    b.push_str("aof_enabled:${if ctx.aof_on { 1u8 } else { 0u8 }}\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n")
-    b.push_str("aof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\n")
-    push_zeros(mut b, "aof_last_cow_size backup_in_progress module_fork_in_progress module_fork_last_cow_size")
+    let s = ctx.save
+    let w = s.progress()
+    let (peak, own, done, all): (u64, u64, u64, u64) = if w is .Some(p) { (p.peak, p.own, p.written, p.keys) } else { (0, 0, 0, 0) }
+    let own_age: i64 = if w is .Some(p) && p.told_ms != 0 { (ctx.now_ms - p.told_ms) / 1000 } else { 0 }
+    let age: i64 = if w is .Some(p) { (ctx.now_ms - p.since_ms) / 1000 } else { -1 }
+    let (saving, rewriting) = (s.running(.Save), s.running(.Rewrite))
+    b.push_str("# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:$peak\r\ncurrent_cow_size:$own\r\ncurrent_cow_size_age:$own_age\r\ncurrent_fork_perc:")
+    pulse.cmd_stats.push_hundredths(mut b, if all == 0 { 0 } else { done * 10000 / all })
+    b.push_str("\r\ncurrent_save_keys_processed:$done\r\ncurrent_save_keys_total:$all\r\nrdb_changes_since_last_save:${ctx.dirty}\r\nrdb_bgsave_in_progress:${bit(saving)}\r\n")
+    b.push_str("rdb_last_save_time:${s.last_ms / 1000}\r\nrdb_last_bgsave_status:${went(s.saves.ok)}\r\nrdb_last_bgsave_time_sec:${s.saves.seconds}\r\nrdb_current_bgsave_time_sec:${if saving { age } else { -1 }}\r\n")
+    b.push_str("rdb_saves:${s.saves.started}\r\nrdb_saves_consecutive_failures:${s.saves.failures}\r\nrdb_last_cow_size:${s.saves.own}\r\nrdb_last_load_keys_expired:${s.loaded.expired}\r\nrdb_last_load_keys_loaded:${s.loaded.keys}\r\n")
+    b.push_str("aof_enabled:${bit(ctx.aof_on)}\r\naof_rewrite_in_progress:${bit(rewriting)}\r\naof_rewrite_scheduled:${bit(s.want_rewrite)}\r\naof_last_rewrite_time_sec:${s.rewrites.seconds}\r\naof_current_rewrite_time_sec:${if rewriting { age } else { -1 }}\r\n")
+    b.push_str("aof_last_bgrewrite_status:${went(s.rewrites.ok)}\r\naof_rewrites:${s.rewrites.started}\r\naof_rewrites_consecutive_failures:${s.rewrites.failures}\r\naof_last_write_status:${if s.aof_error.len() == 0 { "ok" } else { "err" }}\r\naof_last_cow_size:${s.rewrites.own}\r\n")
+    b.push_str("backup_in_progress:${bit(pulse.backup.in_progress(ctx))}\r\n")
+    push_zeros(mut b, "module_fork_in_progress module_fork_last_cow_size")
+    if ctx.aof_on {
+        b.push_str("aof_current_size:${s.log_size}\r\naof_base_size:${s.log_base}\r\naof_pending_rewrite:0\r\naof_buffer_length:${ctx.db.journal.len()}\r\n")
+        push_zeros(mut b, "aof_pending_bio_fsync aof_delayed_fsync")
+    }
 }
+
+fn bit(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+fn went(ok: bool) -> str { if ok { "ok" } else { "err" } }
 
 fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     let net = ctx.net
@@ -149,7 +164,8 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("total_eviction_exceeded_time:${ctx.over_ms + exceeded}\r\ncurrent_eviction_exceeded_time:$exceeded\r\n")
     b.push_str("keyspace_hits:${ctx.db.hits}\r\nkeyspace_misses:${ctx.db.misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")
     b.push_str("pubsub_patterns:${ctx.topic_names(pulse.ctx.PATTERN).len()}\r\npubsubshard_channels:${ctx.topic_names(pulse.ctx.SHARD).len()}\r\n")
-    push_zeros(mut b, "latest_fork_usec total_forks migrate_cached_sockets slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time")
+    b.push_str("latest_fork_usec:${ctx.save.fork_us}\r\ntotal_forks:${ctx.save.forks}\r\n")
+    push_zeros(mut b, "migrate_cached_sockets slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time")
     b.push_str("tracking_total_keys:${ctx.track.keys()}\r\ntracking_total_items:${ctx.track.items}\r\ntracking_total_prefixes:${ctx.track.prefixes()}\r\n")
     b.push_str("unexpected_error_replies:0\r\ntotal_error_replies:${ctx.stats.error_replies}\r\ndump_payload_sanitizations:0\r\n")
     b.push_str("total_reads_processed:${net.reads}\r\ntotal_writes_processed:${net.writes}\r\n")

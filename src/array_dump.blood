@@ -105,7 +105,7 @@ pub fn as_double(v: [u8], mut scratch: Vec<u8>) -> Option<f64> {
     if v.eq(scratch) { .Some(x) } else { .None }
 }
 
-pub fn Array.write(a: Array, mut out: Vec<u8>) {
+pub fn Array.write(a: Array, mut out: Vec<u8>, pack: bool) {
     pulse.rdb.push_len(mut out, a.count)
     pulse.rdb.push_len(mut out, if a.last == NONE { 0 } else { 1 })
     if a.last != NONE { pulse.rdb.push_len(mut out, a.last) }
@@ -126,7 +126,7 @@ pub fn Array.write(a: Array, mut out: Vec<u8>) {
             out.push_bytes(v)
         } else {
             out.push_byte(AS_STRING)
-            pulse.rdb.write_string(mut out, v)
+            pulse.rdb.write_string(mut out, v, pack)
         }
         next = a.next(at, false)
     }

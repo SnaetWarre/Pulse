@@ -731,14 +731,14 @@ EVAL_RO "return redis.pcall('set','a','1')" 0
 EVAL "return redis.call('pfdebug','encoding','hll')" 0
 
 # FUNCTION RESTORE with more than one library.
-FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('f',function() return 22 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('f',function() return 22 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 FUNCTION LIST
 FCALL f 0
-FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('f',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('f',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 FUNCTION RESTORE "\xf5\x40\x42#!lua name=a\nredis.register_function('g',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
 FUNCTION LIST
 FCALL f 0
-FUNCTION RESTORE "\xf5\x40\x42#!lua name=b\nredis.register_function('g',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FUNCTION RESTORE "\xf5\x40\x42#!lua name=b\nredis.register_function('g',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 FUNCTION RESTORE "\xf5\x40\x42#!lua name=b\nredis.register_function('g',function() return 23 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
 FUNCTION LIST
 FCALL f 0
@@ -750,7 +750,7 @@ FUNCTION LIST
 FCALL f 0
 FUNCTION RESTORE "\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 2 end)\xf5\x40\x41#!lua name=c\nredis.register_function('g',function() return 2 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" FLUSH
 FCALL f 0
-FUNCTION RESTORE "\xf5\x40\x41#!lua name=d\nredis.register_function('h',function() return 2 end)\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 9 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" 
+FUNCTION RESTORE "\xf5\x40\x41#!lua name=d\nredis.register_function('h',function() return 2 end)\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 9 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 FCALL f 0
 FUNCTION RESTORE "\xf5\x40\x41#!lua name=d\nredis.register_function('h',function() return 2 end)\xf5\x40\x41#!lua name=b\nredis.register_function('f',function() return 9 end)\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00" REPLACE
 FCALL f 0
