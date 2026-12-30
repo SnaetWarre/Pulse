@@ -138,30 +138,44 @@ pub fn dot_i8(a: [u8], b: [u8]) -> i32 {
     let na = a.len()
     let nb = b.len()
     let n = if na < nb { na } else { nb }
-    let acc0 = std.simd.i32x4.splat(0i32)
-    let acc1 = std.simd.i32x4.splat(0i32)
-    let acc2 = std.simd.i32x4.splat(0i32)
-    let acc3 = std.simd.i32x4.splat(0i32)
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
+    let acc2 = std.simd.i32x8.splat(0i32)
+    let acc3 = std.simd.i32x8.splat(0i32)
     let k: u64 = 0
     while k + 64u64 <= n {
-        acc0 = std.simd.i8x16.sdot(acc0, std.simd.i8x16.load(a, k), std.simd.i8x16.load(b, k))
-        acc1 = std.simd.i8x16.sdot(acc1, std.simd.i8x16.load(a, k + 16u64), std.simd.i8x16.load(b, k + 16u64))
-        acc2 = std.simd.i8x16.sdot(acc2, std.simd.i8x16.load(a, k + 32u64), std.simd.i8x16.load(b, k + 32u64))
-        acc3 = std.simd.i8x16.sdot(acc3, std.simd.i8x16.load(a, k + 48u64), std.simd.i8x16.load(b, k + 48u64))
+        let a0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k))
+        let b0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k))
+        let a1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 16u64))
+        let b1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 16u64))
+        let a2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 32u64))
+        let b2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 32u64))
+        let a3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 48u64))
+        let b3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 48u64))
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(a0, b0))
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(a1, b1))
+        acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(a2, b2))
+        acc3 = std.simd.i32x8.wrapping_add(acc3, std.simd.i16x16.madd(a3, b3))
         k += 64u64
     }
     while k + 32u64 <= n {
-        acc0 = std.simd.i8x16.sdot(acc0, std.simd.i8x16.load(a, k), std.simd.i8x16.load(b, k))
-        acc1 = std.simd.i8x16.sdot(acc1, std.simd.i8x16.load(a, k + 16u64), std.simd.i8x16.load(b, k + 16u64))
+        let a0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k))
+        let b0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k))
+        let a1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 16u64))
+        let b1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 16u64))
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(a0, b0))
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(a1, b1))
         k += 32u64
     }
     while k + 16u64 <= n {
-        acc0 = std.simd.i8x16.sdot(acc0, std.simd.i8x16.load(a, k), std.simd.i8x16.load(b, k))
+        let a0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k))
+        let b0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k))
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(a0, b0))
         k += 16u64
     }
-    let s01 = std.simd.i32x4.wrapping_add(acc0, acc1)
-    let s23 = std.simd.i32x4.wrapping_add(acc2, acc3)
-    std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(s01, s23))
+    let s01 = std.simd.i32x8.wrapping_add(acc0, acc1)
+    let s23 = std.simd.i32x8.wrapping_add(acc2, acc3)
+    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(s01, s23))
 }
 
 pub fn dot_i8_strided(a: [u8], ao: u64, b: [u8], bo: u64, stride: u64) -> i32 {
