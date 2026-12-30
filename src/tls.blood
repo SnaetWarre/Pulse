@@ -75,7 +75,15 @@ pub struct SendPrep {
 
 /// Loads or reloads the OpenSSL contexts from the current settings. A failure leaves any
 /// previously working contexts untouched.
-priv fn do_configure(mut ctx: pulse.ctx.Ctx) -> Result<(), str> needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena } {
+priv fn do_configure(mut ctx: pulse.ctx.Ctx) -> Result<(), str> needs { pulse.ossl.Crypto, std.sys.Fs } {
+    // CStr paths live in an Arena and retire when its scope exits. A configure call can happen
+    // repeatedly during one server run, so it needs its own short-lived arena, not the server's.
+    provide { std.mem.Arena } {
+        configure_arena(mut ctx)
+    }
+}
+
+priv fn configure_arena(mut ctx: pulse.ctx.Ctx) -> Result<(), str> needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena } {
     let tls_on = ctx.config_u64(b"tls-port") > 0
     let cert_file = ctx.config_get(b"tls-cert-file") ?? ""
     let key_file = ctx.config_get(b"tls-key-file") ?? ""
@@ -883,7 +891,7 @@ pub service Ops {
 }
 
 /// The real implementation over OpenSSL via `Crypto`, file reads and the C-string arena.
-pub layer Live: Ops needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena, std.sys.Net } {
+pub layer Live: Ops needs { pulse.ossl.Crypto, std.sys.Fs, std.sys.Net } {
     fn configure(mut ctx: pulse.ctx.Ctx) -> Result<(), str> { do_configure(mut ctx) }
     fn shutdown_all(mut ctx: pulse.ctx.Ctx) { do_close(mut ctx) }
     fn alloc_server(mut ctx: pulse.ctx.Ctx, now_ms: i64) -> Result<u32, str> { do_alloc_server(mut ctx, now_ms) }
@@ -951,7 +959,7 @@ pub service Outgoing {
     fn peer_closed(c: Client) -> bool;
 }
 
-pub layer OutgoingLive: Outgoing needs { pulse.ossl.Crypto, std.mem.Arena, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub layer OutgoingLive: Outgoing needs { pulse.ossl.Crypto, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> {
         do_out_new(mut ctx, host)
     }
@@ -975,7 +983,13 @@ pub layer OutgoingLive: Outgoing needs { pulse.ossl.Crypto, std.mem.Arena, std.s
     fn peer_closed(c: Client) -> bool { c.peer_closed }
 }
 
-priv fn do_out_new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.ossl.Crypto, std.mem.Arena } {
+priv fn do_out_new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.ossl.Crypto } {
+    provide { std.mem.Arena } {
+        out_new_arena(mut ctx, host)
+    }
+}
+
+priv fn out_new_arena(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.ossl.Crypto, std.mem.Arena } {
     let ca_file = ctx.config_get(b"tls-ca-cert-file") ?? ""
     let ca_dir = ctx.config_get(b"tls-ca-cert-dir") ?? ""
     if ca_file.len == 0 && ca_dir.len == 0 { return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server") }
