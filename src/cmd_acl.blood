@@ -29,15 +29,18 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 
 pub const WRONG_PASSWORD: str = "WRONGPASS invalid username-password pair or user is disabled."
 
-/// Logs the client in if these are the name and password of a user. `with` is the command it used.
-pub fn log_in(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, user: [u8], pass: [u8], with: [u8]) -> bool {
+/// The one way for a client to become a user: `user` must exist and be on, and when
+/// `check_password` is set, `pass` must be one of its passwords. AUTH, HELLO AUTH and the
+/// client certificate CN setting all come through here. `with` is the command for ACL LOG
+/// when a password was tried.
+pub fn log_in(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, user: [u8], pass: [u8], check_password: bool, with: [u8]) -> bool {
     if ctx.users.find(user) is .Some(at) {
-        if ctx.users.accepts(at, pass) {
+        if ctx.users.admits(at, pass, check_password) {
             ctx.log_in(mut ses, at)
             return true
         }
     }
-    note(mut ctx, ses, .Auth, with, user)
+    if check_password { note(mut ctx, ses, .Auth, with, user) }
     false
 }
 
@@ -48,7 +51,7 @@ fn cmd_auth(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return pulse.cmd.fail_with(mut out, "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
     }
     let user: [u8] = if argc == 3u64 { p.arg(buf, 1) } else { b"default" }
-    if !log_in(mut ctx, mut ses, user, p.arg(buf, argc - 1), p.arg(buf, 0)) {
+    if !log_in(mut ctx, mut ses, user, p.arg(buf, argc - 1), true, p.arg(buf, 0)) {
         return pulse.cmd.fail_with(mut out, WRONG_PASSWORD)
     }
     pulse.resp.simple(mut out, "OK")

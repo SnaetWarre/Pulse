@@ -94,24 +94,26 @@ fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
 fn listeners(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     if ctx.tcp_ever {
         b.push_str("listener0:name=tcp")
-        // In the order of `bind`, without those that are missing.
-        for word in ctx.hosts {
-            for e in ctx.ears { if !e.unix && e.word == word { b.push_str(",bind=$word"); break } }
+        if ctx.port != 0 {
+            // In the order of `bind`, without those that are missing.
+            for word in ctx.hosts {
+                for e in ctx.ears { if !e.unix && !e.tls && e.word == word { b.push_str(",bind=$word"); break } }
+            }
+            b.push_str(",port=${ctx.port}")
         }
-        if ctx.port != 0 { b.push_str(",port=${ctx.port}") }
         b.push_str("\r\n")
     }
-    let tls_ear = false
-    for e in ctx.ears { if !e.unix && e.tls { tls_ear = true } }
-    if tls_ear {
+    if ctx.tls_ever {
         b.push_str("listener1:name=tls")
-        // In the order of `bind`, without those that are missing.
-        for word in ctx.hosts {
-            for e in ctx.ears {
-                if !e.unix && e.tls && e.word == word { b.push_str(",bind=$word"); break }
+        if ctx.tls_port != 0 {
+            // In the order of `bind`, without those that are missing.
+            for word in ctx.hosts {
+                for e in ctx.ears {
+                    if !e.unix && e.tls && e.word == word { b.push_str(",bind=$word"); break }
+                }
             }
+            b.push_str(",port=${ctx.tls_port}")
         }
-        if ctx.tls_port != 0 { b.push_str(",port=${ctx.tls_port}") }
         b.push_str("\r\n")
     }
     for e in ctx.ears { if e.unix { b.push_str("listener2:name=unix,bind=${e.word}\r\n") } }

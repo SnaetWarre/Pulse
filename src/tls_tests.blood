@@ -223,7 +223,11 @@ test "outgoing TLS client checks certificates and exchanges data" {
                             let _ = ctx.config_set(b"tls-client-cert-file", "$dir/client.pem")
                             let _ = ctx.config_set(b"tls-client-key-file", "$dir/client.key")
                             let _ = ctx.config_set(b"tls-ca-cert-file", "")
-                            assert pulse.tls.Ops.configure(mut ctx) is .Err(_)
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            match open_pair(mut ctx, "localhost") {
+                                .Ok(_) => assert false,
+                                .Err(msg) => assert msg.starts_with("TLS client requires tls-ca-cert-file"),
+                            }
                             let _ = ctx.config_set(b"tls-client-cert-file", "")
                             let _ = ctx.config_set(b"tls-client-key-file", "")
                             assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
@@ -231,6 +235,14 @@ test "outgoing TLS client checks certificates and exchanges data" {
                                 .Ok(_) => assert false,
                                 .Err(msg) => assert msg.starts_with("TLS client requires tls-ca-cert-file"),
                             }
+                            // Either client setting alone is stored, as Redis accepts it.
+                            let _ = ctx.config_set(b"tls-ca-cert-file", "$dir/root.pem")
+                            let _ = ctx.config_set(b"tls-client-cert-file", "")
+                            let _ = ctx.config_set(b"tls-client-key-file", "$dir/no-such-client-key.pem")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            let _ = ctx.config_set(b"tls-client-key-file", "")
+                            let _ = ctx.config_set(b"tls-client-cert-file", "$dir/no-such-client-cert.pem")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
                         }
                     }
                 }

@@ -578,9 +578,7 @@ priv fn maybe_tls_user(mut ctx: pulse.ctx.Ctx, mut c: Conn) needs { pulse.tls.Op
     let on_cn = pulse.ctx.str_eq_ci(ctx.config_get(b"tls-auth-clients-user") ?? "off", "CN")
     if pulse.tls.Ops.take_user_check(mut ctx, c.tls) && on_cn {
         if pulse.tls.Ops.peer_cn(mut ctx, c.tls) is .Some(cn) {
-            if ctx.users.find(std.bytes.of_str(cn)) is .Some(at) {
-                ctx.log_in(mut c.session, at)
-            }
+            let _ = pulse.cmd_acl.log_in(mut ctx, mut c.session, std.bytes.of_str(cn), b"", false, [])
         }
     }
 }

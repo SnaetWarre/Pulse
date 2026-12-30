@@ -33,7 +33,9 @@ pub extern service Dl {
 /// SSL_set1_host(3), SSL_get0_param(3), X509_VERIFY_PARAM_set1_ip_asc(3),
 /// SSL_set_tlsext_host_name(3), SSL_do_handshake(3), SSL_read(3), SSL_write(3),
 /// SSL_shutdown(3), SSL_get_error(3), SSL_get1_peer_certificate(3), SSL_ctrl(3),
-/// X509_get_subject_name(3), X509_NAME_get_text_by_NID(3), X509_free(3), BIO_s_mem(3),
+/// X509_get_subject_name(3), X509_NAME_get_index_by_NID(3), X509_NAME_get_entry(3),
+/// X509_NAME_ENTRY_get_data(3), ASN1_STRING_type(3), ASN1_STRING_length(3),
+/// ASN1_STRING_get0_data(3), X509_free(3), BIO_s_mem(3),
 /// BIO_new(3), BIO_free(3), BIO_new_mem_buf(3), BIO_read(3), BIO_write(3), BIO_ctrl(3),
 /// BIO_ctrl_pending(3), PEM_read_bio_PrivateKey(3), PEM_read_bio_Parameters(3),
 /// EVP_PKEY_free(3), ERR_get_error(3), ERR_error_string_n(3), ERR_clear_error(3),
@@ -121,7 +123,7 @@ pub const ERROR_WANT_READ: i32 = 2
 pub const ERROR_WANT_WRITE: i32 = 3
 pub const ERROR_ZERO_RETURN: i32 = 6
 
-/// NID_commonName from X509_NAME_get_text_by_NID(3) / obj_mac.h.
+/// NID_commonName from obj_mac.h / X509_NAME_get_index_by_NID(3).
 const NID_COMMON_NAME: i32 = 13
 
 /// ASN.1 string tags, from ASN1_STRING_type(3) / asn1.h.
@@ -268,68 +270,18 @@ pub layer OsslLayer: Crypto needs { std.Unsafe, Dl, Raw } {
         if ssl_h == 0 { return .Err("cannot load libssl.so.3: ${dl_error()}") }
         let crypto_h = provide { Dl } { Dl.dlopen(c"libcrypto.so.3", 2) }
         if crypto_h == 0 {
+            let why = dl_error()
             let _ = provide { Dl } { Dl.dlclose(ssl_h) }
-            return .Err("cannot load libcrypto.so.3: ${dl_error()}")
+            return .Err("cannot load libcrypto.so.3: $why")
         }
-        let o = Ossl {
-            tls_server_method: need(ssl_h, c"TLS_server_method")?,
-            tls_client_method: need(ssl_h, c"TLS_client_method")?,
-            ctx_new: need(ssl_h, c"SSL_CTX_new")?,
-            ctx_free: need(ssl_h, c"SSL_CTX_free")?,
-            ctx_use_certificate_chain_file: need(ssl_h, c"SSL_CTX_use_certificate_chain_file")?,
-            ctx_use_private_key: need(ssl_h, c"SSL_CTX_use_PrivateKey")?,
-            ctx_check_private_key: need(ssl_h, c"SSL_CTX_check_private_key")?,
-            ctx_load_verify_file: need(ssl_h, c"SSL_CTX_load_verify_file")?,
-            ctx_load_verify_dir: need(ssl_h, c"SSL_CTX_load_verify_dir")?,
-            ctx_set_verify: need(ssl_h, c"SSL_CTX_set_verify")?,
-            ctx_ctrl: need(ssl_h, c"SSL_CTX_ctrl")?,
-            ctx_set_options: need(ssl_h, c"SSL_CTX_set_options")?,
-            ctx_clear_options: need(ssl_h, c"SSL_CTX_clear_options")?,
-            ctx_set_cipher_list: need(ssl_h, c"SSL_CTX_set_cipher_list")?,
-            ctx_set_ciphersuites: need(ssl_h, c"SSL_CTX_set_ciphersuites")?,
-            ctx_set_num_tickets: need(ssl_h, c"SSL_CTX_set_num_tickets")?,
-            ctx_set_session_id_context: need(ssl_h, c"SSL_CTX_set_session_id_context")?,
-            ctx_set_timeout: need(ssl_h, c"SSL_CTX_set_timeout")?,
-            ctx_set0_tmp_dh_pkey: need(ssl_h, c"SSL_CTX_set0_tmp_dh_pkey")?,
-            ssl_new: need(ssl_h, c"SSL_new")?,
-            ssl_free: need(ssl_h, c"SSL_free")?,
-            ssl_set_bio: need(ssl_h, c"SSL_set_bio")?,
-            ssl_set_accept_state: need(ssl_h, c"SSL_set_accept_state")?,
-            ssl_set_connect_state: need(ssl_h, c"SSL_set_connect_state")?,
-            ssl_set1_host: need(ssl_h, c"SSL_set1_host")?,
-            ssl_get0_param: need(ssl_h, c"SSL_get0_param")?,
-            x509_verify_param_set1_ip_asc: need(crypto_h, c"X509_VERIFY_PARAM_set1_ip_asc")?,
-            ssl_ctrl: need(ssl_h, c"SSL_ctrl")?,
-            ssl_do_handshake: need(ssl_h, c"SSL_do_handshake")?,
-            ssl_read: need(ssl_h, c"SSL_read")?,
-            ssl_write: need(ssl_h, c"SSL_write")?,
-            ssl_shutdown: need(ssl_h, c"SSL_shutdown")?,
-            ssl_get_error: need(ssl_h, c"SSL_get_error")?,
-            ssl_get1_peer_certificate: need(ssl_h, c"SSL_get1_peer_certificate")?,
-            x509_get_subject_name: need(crypto_h, c"X509_get_subject_name")?,
-            x509_name_get_index_by_nid: need(crypto_h, c"X509_NAME_get_index_by_NID")?,
-            x509_name_get_entry: need(crypto_h, c"X509_NAME_get_entry")?,
-            x509_name_entry_get_data: need(crypto_h, c"X509_NAME_ENTRY_get_data")?,
-            asn1_string_type: need(crypto_h, c"ASN1_STRING_type")?,
-            asn1_string_length: need(crypto_h, c"ASN1_STRING_length")?,
-            asn1_string_get0_data: need(crypto_h, c"ASN1_STRING_get0_data")?,
-            x509_free: need(crypto_h, c"X509_free")?,
-            bio_s_mem: need(crypto_h, c"BIO_s_mem")?,
-            bio_new: need(crypto_h, c"BIO_new")?,
-            bio_free: need(crypto_h, c"BIO_free")?,
-            bio_new_mem_buf: need(crypto_h, c"BIO_new_mem_buf")?,
-            bio_read: need(crypto_h, c"BIO_read")?,
-            bio_write: need(crypto_h, c"BIO_write")?,
-            bio_ctrl: need(crypto_h, c"BIO_ctrl")?,
-            bio_ctrl_pending: need(crypto_h, c"BIO_ctrl_pending")?,
-            pem_read_bio_private_key: need(crypto_h, c"PEM_read_bio_PrivateKey")?,
-            pem_read_bio_parameters: need(crypto_h, c"PEM_read_bio_Parameters")?,
-            evp_pkey_free: need(crypto_h, c"EVP_PKEY_free")?,
-            err_get_error: need(crypto_h, c"ERR_get_error")?,
-            err_error_string_n: need(crypto_h, c"ERR_error_string_n")?,
-            err_clear_error: need(crypto_h, c"ERR_clear_error")?,
+        match symbols(ssl_h, crypto_h) {
+            .Ok(o) => .Ok(o),
+            .Err(msg) => {
+                let _ = provide { Dl } { Dl.dlclose(crypto_h) }
+                let _ = provide { Dl } { Dl.dlclose(ssl_h) }
+                .Err(msg)
+            },
         }
-        .Ok(o)
     }
 
     fn ctx_new(o: Ossl, server: bool) -> Result<u64, str> {
@@ -562,6 +514,67 @@ pub layer OsslLayer: Crypto needs { std.Unsafe, Dl, Raw } {
     }
 
     fn error_text(o: Ossl) -> str { error_text_now(o) }
+}
+
+priv fn symbols(ssl_h: u64, crypto_h: u64) -> Result<Ossl, str> needs { std.Unsafe, Dl } {
+    .Ok(Ossl {
+        tls_server_method: need(ssl_h, c"TLS_server_method")?,
+        tls_client_method: need(ssl_h, c"TLS_client_method")?,
+        ctx_new: need(ssl_h, c"SSL_CTX_new")?,
+        ctx_free: need(ssl_h, c"SSL_CTX_free")?,
+        ctx_use_certificate_chain_file: need(ssl_h, c"SSL_CTX_use_certificate_chain_file")?,
+        ctx_use_private_key: need(ssl_h, c"SSL_CTX_use_PrivateKey")?,
+        ctx_check_private_key: need(ssl_h, c"SSL_CTX_check_private_key")?,
+        ctx_load_verify_file: need(ssl_h, c"SSL_CTX_load_verify_file")?,
+        ctx_load_verify_dir: need(ssl_h, c"SSL_CTX_load_verify_dir")?,
+        ctx_set_verify: need(ssl_h, c"SSL_CTX_set_verify")?,
+        ctx_ctrl: need(ssl_h, c"SSL_CTX_ctrl")?,
+        ctx_set_options: need(ssl_h, c"SSL_CTX_set_options")?,
+        ctx_clear_options: need(ssl_h, c"SSL_CTX_clear_options")?,
+        ctx_set_cipher_list: need(ssl_h, c"SSL_CTX_set_cipher_list")?,
+        ctx_set_ciphersuites: need(ssl_h, c"SSL_CTX_set_ciphersuites")?,
+        ctx_set_num_tickets: need(ssl_h, c"SSL_CTX_set_num_tickets")?,
+        ctx_set_session_id_context: need(ssl_h, c"SSL_CTX_set_session_id_context")?,
+        ctx_set_timeout: need(ssl_h, c"SSL_CTX_set_timeout")?,
+        ctx_set0_tmp_dh_pkey: need(ssl_h, c"SSL_CTX_set0_tmp_dh_pkey")?,
+        ssl_new: need(ssl_h, c"SSL_new")?,
+        ssl_free: need(ssl_h, c"SSL_free")?,
+        ssl_set_bio: need(ssl_h, c"SSL_set_bio")?,
+        ssl_set_accept_state: need(ssl_h, c"SSL_set_accept_state")?,
+        ssl_set_connect_state: need(ssl_h, c"SSL_set_connect_state")?,
+        ssl_set1_host: need(ssl_h, c"SSL_set1_host")?,
+        ssl_get0_param: need(ssl_h, c"SSL_get0_param")?,
+        x509_verify_param_set1_ip_asc: need(crypto_h, c"X509_VERIFY_PARAM_set1_ip_asc")?,
+        ssl_ctrl: need(ssl_h, c"SSL_ctrl")?,
+        ssl_do_handshake: need(ssl_h, c"SSL_do_handshake")?,
+        ssl_read: need(ssl_h, c"SSL_read")?,
+        ssl_write: need(ssl_h, c"SSL_write")?,
+        ssl_shutdown: need(ssl_h, c"SSL_shutdown")?,
+        ssl_get_error: need(ssl_h, c"SSL_get_error")?,
+        ssl_get1_peer_certificate: need(ssl_h, c"SSL_get1_peer_certificate")?,
+        x509_get_subject_name: need(crypto_h, c"X509_get_subject_name")?,
+        x509_name_get_index_by_nid: need(crypto_h, c"X509_NAME_get_index_by_NID")?,
+        x509_name_get_entry: need(crypto_h, c"X509_NAME_get_entry")?,
+        x509_name_entry_get_data: need(crypto_h, c"X509_NAME_ENTRY_get_data")?,
+        asn1_string_type: need(crypto_h, c"ASN1_STRING_type")?,
+        asn1_string_length: need(crypto_h, c"ASN1_STRING_length")?,
+        asn1_string_get0_data: need(crypto_h, c"ASN1_STRING_get0_data")?,
+        x509_free: need(crypto_h, c"X509_free")?,
+        bio_s_mem: need(crypto_h, c"BIO_s_mem")?,
+        bio_new: need(crypto_h, c"BIO_new")?,
+        bio_free: need(crypto_h, c"BIO_free")?,
+        bio_new_mem_buf: need(crypto_h, c"BIO_new_mem_buf")?,
+        bio_read: need(crypto_h, c"BIO_read")?,
+        bio_write: need(crypto_h, c"BIO_write")?,
+        bio_ctrl: need(crypto_h, c"BIO_ctrl")?,
+        bio_ctrl_pending: need(crypto_h, c"BIO_ctrl_pending")?,
+        pem_read_bio_private_key: need(crypto_h, c"PEM_read_bio_PrivateKey")?,
+        pem_read_bio_parameters: need(crypto_h, c"PEM_read_bio_Parameters")?,
+        evp_pkey_free: need(crypto_h, c"EVP_PKEY_free")?,
+        err_get_error: need(crypto_h, c"ERR_get_error")?,
+        err_error_string_n: need(crypto_h, c"ERR_error_string_n")?,
+        err_clear_error: need(crypto_h, c"ERR_clear_error")?,
+    })
 }
 
 priv fn need(lib: u64, name: std.ffi.CStr) -> Result<u64, str> needs { std.Unsafe, Dl } {

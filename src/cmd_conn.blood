@@ -161,7 +161,7 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
             return .Continue
         }
     }
-    if have_auth && !pulse.cmd_acl.log_in(mut ctx, mut ses, new_user.view_of(), new_pass.view_of(), p.arg(buf, 0)) {
+    if have_auth && !pulse.cmd_acl.log_in(mut ctx, mut ses, new_user.view_of(), new_pass.view_of(), true, p.arg(buf, 0)) {
         return pulse.cmd.fail_with(mut out, pulse.cmd_acl.WRONG_PASSWORD)
     }
     if !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }

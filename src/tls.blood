@@ -106,10 +106,16 @@ priv fn do_configure(mut ctx: pulse.ctx.Ctx) -> Result<(), str> needs { pulse.os
     let client_key = ctx.config_get(b"tls-client-key-file") ?? ""
     let client_pass = ctx.config_get(b"tls-client-key-file-pass") ?? ""
     let has_ca = ca_file.len > 0 || ca_dir.len > 0
-    let client_ctx = if has_ca {
-        build_client(o, ctx, client_cert, client_key, client_pass, ca_file, ca_dir)?
-    } else if client_cert.len > 0 || client_key.len > 0 {
-        return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server")
+    // Redis builds the client context only for a complete certificate/key pair (or when a CA
+    // lets outgoing connections verify peers), and accepts either client setting on its own.
+    let client_ctx = if has_ca || client_cert.len > 0 && client_key.len > 0 {
+        match build_client(o, ctx, client_cert, client_key, client_pass, ca_file, ca_dir) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                if server_ctx != 0 { pulse.ossl.Crypto.ctx_free(o, server_ctx) }
+                return .Err(msg)
+            },
+        }
     } else {
         0u64
     }
@@ -137,7 +143,8 @@ priv fn build_server(
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
-    errdefer pulse.ossl.Crypto.ctx_free(o, ctx_h)
+    let kept = false
+    defer if !kept { pulse.ossl.Crypto.ctx_free(o, ctx_h) }
     if cert_file.len > 0 {
         let cert_c = try { std.ffi.CStr.from_str(cert_file)? } catch { std.Malformed { .. } => return .Err("tls-cert-file path contains a NUL byte") }
         match pulse.ossl.Crypto.ctx_use_cert_file(o, ctx_h, cert_c) {
@@ -249,6 +256,7 @@ priv fn build_server(
         .Ok(_) => {},
         .Err(msg) => return .Err(msg),
     }
+    kept = true
     .Ok(ctx_h)
 }
 
@@ -261,14 +269,12 @@ priv fn build_client(
     ca_file: str,
     ca_dir: str,
 ) -> Result<u64, str> needs { pulse.ossl.Crypto, std.sys.Fs, std.mem.Arena } {
-    if ca_file.len == 0 && ca_dir.len == 0 {
-        return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server")
-    }
     let ctx_h = match pulse.ossl.Crypto.ctx_new(o, false) {
         .Ok(v) => v,
         .Err(msg) => return .Err(msg),
     }
-    errdefer pulse.ossl.Crypto.ctx_free(o, ctx_h)
+    let kept = false
+    defer if !kept { pulse.ossl.Crypto.ctx_free(o, ctx_h) }
     if ca_file.len > 0 {
         let c = try { std.ffi.CStr.from_str(ca_file)? } catch { std.Malformed { .. } => return .Err("tls-ca-cert-file path contains a NUL byte") }
         match pulse.ossl.Crypto.ctx_load_ca_file(o, ctx_h, c) {
@@ -290,8 +296,7 @@ priv fn build_client(
         .Ok(_) => {},
         .Err(msg) => return .Err(msg),
     }
-    if key_file.len > 0 {
-        if cert_file.len == 0 { return .Err("tls-client-key-file requires tls-client-cert-file") }
+    if key_file.len > 0 && cert_file.len > 0 {
         let cert_c = try { std.ffi.CStr.from_str(cert_file)? } catch { std.Malformed { .. } => return .Err("tls-client-cert-file path contains a NUL byte") }
         match pulse.ossl.Crypto.ctx_use_cert_file(o, ctx_h, cert_c) {
             .Ok(_) => {},
@@ -308,6 +313,7 @@ priv fn build_client(
             .Err(msg) => return .Err("Failed to load client private key: $msg"),
         }
     }
+    kept = true
     .Ok(ctx_h)
 }
 
@@ -315,28 +321,31 @@ priv fn parse_protocols(text: str) -> Result<(i32, i32), str> {
     let min_v = pulse.ossl.VERSION_TLS1_3
     let max_v = pulse.ossl.VERSION_TLS1
     let any = false
+    if text.len == 0 { return .Ok((pulse.ossl.VERSION_TLS1_2, pulse.ossl.VERSION_TLS1_3)) }
     let from: u64 = 0
     let i: u64 = 0
     while i <= text.len {
         let at_end = i == text.len
         let c: u8 = if at_end { ' ' } else { text.byte(i) }
-        if c == ' ' || c == '\t' {
-            if i > from {
-                let w = text[from..i]
-                let v = if pulse.ctx.str_eq_ci(w, "TLSv1") { pulse.ossl.VERSION_TLS1 }
-                    else if pulse.ctx.str_eq_ci(w, "TLSv1.1") { pulse.ossl.VERSION_TLS1_1 }
-                    else if pulse.ctx.str_eq_ci(w, "TLSv1.2") { pulse.ossl.VERSION_TLS1_2 }
-                    else if pulse.ctx.str_eq_ci(w, "TLSv1.3") { pulse.ossl.VERSION_TLS1_3 }
-                    else { return .Err("Invalid tls-protocols specified. Use a combination of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'.") }
-                if !any || v < min_v { min_v = v }
-                if !any || v > max_v { max_v = v }
-                any = true
+        if c == ' ' {
+            // Redis splits on exactly one space; empty words from leading, trailing or
+            // doubled spaces are errors, as are tabs or other whitespace inside a token.
+            let w = text[from..i]
+            if w.len == 0 {
+                return .Err("Invalid tls-protocols specified. Use a combination of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'.")
             }
+            let v = if pulse.ctx.str_eq_ci(w, "TLSv1") { pulse.ossl.VERSION_TLS1 }
+                else if pulse.ctx.str_eq_ci(w, "TLSv1.1") { pulse.ossl.VERSION_TLS1_1 }
+                else if pulse.ctx.str_eq_ci(w, "TLSv1.2") { pulse.ossl.VERSION_TLS1_2 }
+                else if pulse.ctx.str_eq_ci(w, "TLSv1.3") { pulse.ossl.VERSION_TLS1_3 }
+                else { return .Err("Invalid tls-protocols specified. Use a combination of 'TLSv1', 'TLSv1.1', 'TLSv1.2' and 'TLSv1.3'.") }
+            if !any || v < min_v { min_v = v }
+            if !any || v > max_v { max_v = v }
+            any = true
             from = i + 1
         }
         i += 1
     }
-    if !any { return .Ok((pulse.ossl.VERSION_TLS1_2, pulse.ossl.VERSION_TLS1_3)) }
     .Ok((min_v, max_v))
 }
 
@@ -967,7 +976,10 @@ pub layer OutgoingLive: Outgoing needs { pulse.ossl.Crypto, std.mem.Arena, std.s
 }
 
 priv fn do_out_new(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.ossl.Crypto, std.mem.Arena } {
-    if ctx.tls.client_ctx == 0 { return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server") }
+    let ca_file = ctx.config_get(b"tls-ca-cert-file") ?? ""
+    let ca_dir = ctx.config_get(b"tls-ca-cert-dir") ?? ""
+    if ca_file.len == 0 && ca_dir.len == 0 { return .Err("TLS client requires tls-ca-cert-file or tls-ca-cert-dir to verify the server") }
+    if ctx.tls.client_ctx == 0 { return .Err("TLS client is not configured") }
     let .Some(o) = ctx.tls.ossl else { return .Err("TLS is not loaded") }
     let expected = ctx.config_get(b"tls-expected-peer-name") ?? ""
     let name = if expected.len > 0 { expected } else { host.clone() }

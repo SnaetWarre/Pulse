@@ -5761,7 +5761,8 @@ def tls_pubsub_blocking(ctx):
 
 @test(
     "tls_settings",
-    checks=("get", "protocols", "ciphers", "sessions", "reload", "bad_reload", "port_move", "ca_reload", "encrypted"),
+    checks=("get", "protocols", "protocol_spaces", "client_key_setting", "ciphers", "sessions", "reload", "bad_reload",
+            "port_move", "listener_zero", "ca_reload", "encrypted"),
     pulse_only=True, timeout=60,
 )
 def tls_settings(ctx):
@@ -5799,6 +5800,22 @@ def tls_settings(ctx):
     assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'tls-protocols')"), raw
     raw_get = admin.command("CONFIG", "GET", "tls-protocols")[0]
     assert b"TLSv1.2 TLSv1.3" in raw_get, raw_get
+    for bad in ("TLSv1.2  TLSv1.3", " TLSv1.2 TLSv1.3", "TLSv1.2 TLSv1.3 ", "TLSv1.2\tTLSv1.3"):
+        raw, _ = admin.command("CONFIG", "SET", "tls-protocols", bad)
+        assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'tls-protocols')"), (bad, raw)
+    raw_get = admin.command("CONFIG", "GET", "tls-protocols")[0]
+    assert b"TLSv1.2 TLSv1.3" in raw_get, raw_get
+    ctx.check("protocol_spaces", True)
+
+    # Redis accepts either client setting alone and stores it without building a client context.
+    missing_client = os.path.join(os.path.dirname(files["root.pem"]), "missing-client.pem")
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-key-file", missing_client), b"+OK\r\n")
+    assert missing_client.encode() in admin.command("CONFIG", "GET", "tls-client-key-file")[0]
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-key-file", ""), b"+OK\r\n")
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-cert-file", missing_client), b"+OK\r\n")
+    assert missing_client.encode() in admin.command("CONFIG", "GET", "tls-client-cert-file")[0]
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-cert-file", ""), b"+OK\r\n")
+    ctx.check("client_key_setting", True)
 
     # Cipher lists and ciphersuites.
     expect_raw(admin, ("CONFIG", "SET", "tls-ciphersuites", "TLS_AES_128_GCM_SHA256"), b"+OK\r\n")
@@ -5892,6 +5909,22 @@ def tls_settings(ctx):
     ctx.check("port_move", True)
     tls_port = other_port
 
+    # A port set to 0 leaves its listener line without bind or port, like Redis.
+    expect_raw(admin, ("CONFIG", "SET", "tls-port", "0"), b"+OK\r\n")
+    time.sleep(0.05)
+    info = admin.command("INFO", "server")[0]
+    assert b"listener1:name=tls\r\n" in info and b"listener1:name=tls," not in info, info
+    expect_raw(admin, ("CONFIG", "SET", "tls-port", str(other_port)), b"+OK\r\n")
+    expect_raw(admin, ("CONFIG", "SET", "port", "0"), b"+OK\r\n")
+    time.sleep(0.05)
+    info = admin.command("INFO", "server")[0]
+    assert b"listener0:name=tcp\r\n" in info and b"listener0:name=tcp," not in info, info
+    assert f"listener1:name=tls,bind=127.0.0.1,port={other_port}\r\n".encode() in info, info
+    assert f"tcp_port:{other_port}\r\n".encode() in info, info
+    expect_raw(admin, ("CONFIG", "SET", "port", str(port)), b"+OK\r\n")
+    time.sleep(0.05)
+    ctx.check("listener_zero", True)
+
     # A bad CA path fails and leaves the old trust store working.
     raw, _ = admin.command("CONFIG", "SET", "tls-ca-cert-file", os.path.join(os.path.dirname(files["root.pem"]), "nope.pem"))
     assert raw.startswith(b"-ERR CONFIG SET failed"), raw
@@ -5911,7 +5944,7 @@ def tls_settings(ctx):
 
 @test(
     "tls_startup_and_restart",
-    checks=("missing_cert", "missing_key", "bad_cert", "no_ca", "bad_protocol", "bad_ciphers",
+    checks=("missing_cert", "missing_key", "bad_cert", "no_ca", "client_key_only", "bad_protocol", "bad_ciphers",
             "bad_groups", "bad_ca", "same_port", "encrypted_key", "config_file", "restart"),
     pulse_only=True, timeout=60,
 )
@@ -5941,6 +5974,15 @@ def tls_startup_and_restart(ctx):
     ctx.check("bad_groups", fails(ok_args + ["--tls-groups", "NOPE"], "Failed to configure TLS groups"))
     missing = os.path.join(os.path.dirname(files["root.pem"]), "nope.pem")
     ctx.check("bad_ca", fails(ok_args + ["--tls-ca-cert-file", missing], "Failed to configure CA"))
+    key_port, key_tls = two_ports()
+    key_srv = ctx.start_pulse(port=key_port, extra_args=[
+        "--tls-port", str(key_tls), "--tls-cert-file", files["server.pem"], "--tls-key-file", files["server.key"],
+        "--tls-ca-cert-file", files["root.pem"], "--tls-auth-clients", "no",
+        "--tls-client-key-file", os.path.join(ctx.tmpdir, "no-such-key.pem"),
+    ])
+    assert tls_ping(ctx, key_tls)
+    key_srv.stop()
+    ctx.check("client_key_only", True)
     p_same = subprocess.Popen(base + ["--port", str(port), "--tls-port", str(port), "--tls-cert-file", files["server.pem"], "--tls-key-file", files["server.key"], "--tls-auth-clients", "no"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         out_same, _ = p_same.communicate(timeout=4)
@@ -6019,6 +6061,88 @@ def tls_cn_safety(ctx):
         expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"default"))
         c.close()
         ctx.check(check, True)
+    admin.close()
+
+
+@test(
+    "tls_cn_acl",
+    checks=("disabled_default_on", "disabled_default_off", "off_after", "changed_after", "deleted_after"),
+    pulse_only=True, timeout=40,
+)
+def tls_cn_acl(ctx):
+    files = tls_files(ctx)
+    disabled_cert = tls_cn_cert(ctx, "cn_disabled", subject="/CN=disabled")
+    default_cert = tls_cn_cert(ctx, "cn_default", subject="/CN=default")
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="yes"))
+    admin = ctx.conn(srv)
+    expect_raw(admin, ("CONFIG", "SET", "tls-auth-clients-user", "CN"), b"+OK\r\n")
+    expect_raw(admin, ("ACL", "SETUSER", "disabled", "off", ">pw", "~*", "+@all"), b"+OK\r\n")
+    expect_raw(admin, ("ACL", "SETUSER", "testclient", "reset", "on", ">pw", "+@all", "~x*"), b"+OK\r\n")
+    expect_raw(admin, ("SET", "secret:x", "TOPSECRET"), b"+OK\r\n")
+
+    # A certificate for a disabled user stays whatever the session already was.
+    c = TLSConn(tls_port, tls_context(ctx, cert=disabled_cert, key="client.key"))
+    expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"default"))
+    expect_raw(c, ("GET", "secret:x"), reply_bulk(b"TOPSECRET"))
+    c.close()
+    ctx.check("disabled_default_on", True)
+
+    expect_raw(admin, ("ACL", "SETUSER", "default", "off"), b"+OK\r\n")
+    for cert in (disabled_cert, default_cert):
+        c = TLSConn(tls_port, tls_context(ctx, cert=cert, key="client.key"))
+        raw, _ = c.command("GET", "secret:x")
+        assert raw.startswith(b"-NOAUTH Authentication required."), (cert, raw)
+        c.close()
+    ctx.check("disabled_default_off", True)
+    expect_raw(admin, ("ACL", "SETUSER", "default", "on"), b"+OK\r\n")
+
+    # A logged-in certificate client follows later ACL changes: off keeps the session,
+    # changed rules apply at once, and deletion closes it.
+    c = TLSConn(tls_port, tls_context(ctx, cert="client.pem"))
+    expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"testclient"))
+    expect_raw(c, ("SET", "x1", "v"), b"+OK\r\n")
+    expect_raw(c, ("GET", "x1"), reply_bulk(b"v"))
+    expect_raw(admin, ("ACL", "SETUSER", "testclient", "off"), b"+OK\r\n")
+    expect_raw(c, ("PING",), b"+PONG\r\n")
+    expect_raw(c, ("GET", "x1"), reply_bulk(b"v"))
+    expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"testclient"))
+    ctx.check("off_after", True)
+    expect_raw(admin, ("ACL", "SETUSER", "testclient", "reset", "on", ">pw", "+get", "~x*"), b"+OK\r\n")
+    raw, _ = c.command("SET", "x2", "v")
+    assert raw.startswith(b"-NOPERM"), raw
+    raw, _ = c.command("ACL", "WHOAMI")
+    assert raw.startswith(b"-NOPERM"), raw
+    expect_raw(c, ("GET", "x1"), reply_bulk(b"v"))
+    ctx.check("changed_after", True)
+    expect_raw(admin, ("ACL", "DELUSER", "testclient"), b":1\r\n")
+    assert c.expect_closed(2.0)
+    c.close()
+    ctx.check("deleted_after", True)
+    admin.close()
+
+
+@test("tls_failed_config_no_leak", checks=("bounded", "still_works"), pulse_only=True, timeout=60)
+def tls_failed_config_no_leak(ctx):
+    files = tls_files(ctx)
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    admin = ctx.conn(srv)
+    bad_key = os.path.join(os.path.dirname(files["root.pem"]), "missing-key.pem")
+    args = ("CONFIG", "SET", "tls-client-cert-file", files["client.pem"], "tls-client-key-file", bad_key)
+    raw, _ = admin.command(*args)
+    assert raw.startswith(b"-ERR CONFIG SET failed"), raw
+    time.sleep(0.05)
+    before = read_rss_bytes(srv.proc.pid)
+    for _ in range(1000):
+        raw, _ = admin.command(*args)
+        if not raw.startswith(b"-ERR CONFIG SET failed"):
+            raise AssertionError(f"unexpected reply: {raw!r}")
+    after = read_rss_bytes(srv.proc.pid)
+    # Without freeing the rebuilt context this grows by about 70 MiB.
+    ctx.check("bounded", after - before < 45 * 1024 * 1024, f"grew {after - before} bytes (before {before}, after {after})")
+    assert tls_ping(ctx, tls_port)
+    ctx.check("still_works", True)
     admin.close()
 
 
