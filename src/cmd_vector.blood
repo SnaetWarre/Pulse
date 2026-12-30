@@ -684,32 +684,34 @@ fn vsim(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
         if input.len() != expected { return fail_dim(mut out, input.len(), vs.dim) }
         pulse.vector.make_query_for(vs, input.view_of())
     }
-    let slots: Vec<u32> = if truth || vs.count <= 1024u64 {
-        pulse.vector.search_exact(vs, query, count, epsilon, prog, filter_on)
+    let exact = truth || vs.count <= 1024u64
+    let slots: Vec<u32> = if exact {
+        pulse.vector.search_exact(ctx.db.vectors.at[f.id], query, count, epsilon, prog, filter_on)
     } else {
-        pulse.vector.search_approx(vs, query, count, epsilon, ef, prog, filter_on, filter_ef)
+        pulse.vector.search_approx(mut ctx.db.vectors.at[f.id], query, count, epsilon, ef, prog, filter_on, filter_ef)
     }
+    let vsr = ctx.db.vectors.at[f.id]
     if !withscores && !withattribs {
         pulse.resp.array(mut out, slots.len())
-        for s in slots { pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of()) }
+        for s in slots { pulse.resp.bulk(mut out, vsr.nodes[s.to_u64()].name.view_of()) }
         return .Continue
     }
     if withscores && withattribs && ses.resp >= 3u8 {
         pulse.resp.map(mut out, ses.resp, slots.len())
         for s in slots {
-            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
+            pulse.resp.bulk(mut out, vsr.nodes[s.to_u64()].name.view_of())
             pulse.resp.array(mut out, 2u64)
-            float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
-            reply_attrib(mut out, ses.resp, vs, s)
+            float_reply(mut out, ses.resp, pulse.vector.score_query(vsr, query, s))
+            reply_attrib(mut out, ses.resp, vsr, s)
         }
         return .Continue
     }
     if withscores && withattribs {
         pulse.resp.array(mut out, slots.len() * 3u64)
         for s in slots {
-            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
-            float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
-            reply_attrib(mut out, ses.resp, vs, s)
+            pulse.resp.bulk(mut out, vsr.nodes[s.to_u64()].name.view_of())
+            float_reply(mut out, ses.resp, pulse.vector.score_query(vsr, query, s))
+            reply_attrib(mut out, ses.resp, vsr, s)
         }
         return .Continue
     }
@@ -717,14 +719,14 @@ fn vsim(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
         if ses.resp >= 3u8 {
             pulse.resp.map(mut out, ses.resp, slots.len())
             for s in slots {
-                pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
-                float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
+                pulse.resp.bulk(mut out, vsr.nodes[s.to_u64()].name.view_of())
+                float_reply(mut out, ses.resp, pulse.vector.score_query(vsr, query, s))
             }
         } else {
             pulse.resp.array(mut out, slots.len() * 2u64)
             for s in slots {
-                pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
-                float_reply(mut out, ses.resp, pulse.vector.score_query(vs, query, s))
+                pulse.resp.bulk(mut out, vsr.nodes[s.to_u64()].name.view_of())
+                float_reply(mut out, ses.resp, pulse.vector.score_query(vsr, query, s))
             }
         }
         return .Continue
@@ -733,14 +735,14 @@ fn vsim(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
     if ses.resp >= 3u8 {
         pulse.resp.map(mut out, ses.resp, slots.len())
         for s in slots {
-            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
-            reply_attrib(mut out, ses.resp, vs, s)
+            pulse.resp.bulk(mut out, vsr.nodes[s.to_u64()].name.view_of())
+            reply_attrib(mut out, ses.resp, vsr, s)
         }
     } else {
         pulse.resp.array(mut out, slots.len() * 2u64)
         for s in slots {
-            pulse.resp.bulk(mut out, vs.nodes[s.to_u64()].name.view_of())
-            reply_attrib(mut out, ses.resp, vs, s)
+            pulse.resp.bulk(mut out, vsr.nodes[s.to_u64()].name.view_of())
+            reply_attrib(mut out, ses.resp, vsr, s)
         }
     }
     .Continue

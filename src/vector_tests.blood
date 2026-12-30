@@ -85,7 +85,7 @@ test "HNSW search finds nearest neighbors" (seed: u64) {
     while qi < 5u64 {
         let q = make_query_for(vs, raw[qi].view_of())
         let exact = search_exact(vs, q, 3u64, -1.0, pulse.vfilter.Program { ok: false }, false)
-        let approx = search_approx(vs, q, 3u64, -1.0, 32u64, pulse.vfilter.Program { ok: false }, false, 0u64)
+        let approx = search_approx(mut vs, q, 3u64, -1.0, 32u64, pulse.vfilter.Program { ok: false }, false, 0u64)
         assert exact.len() == 3u64 && approx.len() == 3u64
         if exact[0] == approx[0] { hits += 1u64 }
         qi += 1u64
@@ -104,4 +104,116 @@ test "dump payload has module framing" {
     assert out.len() > 20u64
     assert out[0] == 7u8
     assert out[1] == 0x81u8 && out[9] == 0u8
+}
+
+test "SIMD kernels match naive values for every small length and offset" {
+    let len: u64 = 1
+    while len <= 130u64 {
+        let sq = stride_for_q8(len)
+        let sf = stride_for_f32(len)
+        let sb = stride_for_bits(len)
+        let off: u64 = 0
+        while off < 4u64 {
+            // Q8: unaligned byte offsets.
+            let a: Vec<u8> = []
+            let b: Vec<u8> = []
+            let need = off + sq
+            while a.len() < need { a.push_byte(0u8) }
+            while b.len() < need { b.push_byte(0u8) }
+            let i: u64 = 0
+            let expect: i32 = 0
+            while i < len {
+                let x: i8 = (((i * 37u64 + len * 11u64 + off * 3u64) % 251u64).to_i32() - 125i32).to_i8()
+                let y: i8 = (((i * 53u64 + len * 7u64 + off) % 253u64).to_i32() - 126i32).to_i8()
+                a[off + i] = x.to_u8()
+                b[off + i] = y.to_u8()
+                expect += x.to_i32() * y.to_i32()
+                i += 1u64
+            }
+            assert dot_i8_strided(a.view_of(), off, b.view_of(), off, sq) == expect
+
+            // F32: unaligned float offsets, zeros in the padding.
+            let fa: Vec<f32> = []
+            let fb: Vec<f32> = []
+            let fneed = off + sf
+            while fa.len() < fneed { fa.push(0.0f32) }
+            while fb.len() < fneed { fb.push(0.0f32) }
+            let j: u64 = 0
+            let naive: f32 = 0.0f32
+            while j < len {
+                let x = (((j * 19u64 + len * 5u64 + off) % 41u64).to_f64() - 20.0) / 10.0
+                let y = (((j * 23u64 + len * 3u64 + off * 2u64) % 43u64).to_f64() - 21.0) / 9.0
+                fa[off + j] = x.to_f32()
+                fb[off + j] = y.to_f32()
+                naive = naive + fa[off + j] * fb[off + j]
+                j += 1u64
+            }
+            let got = dot_f32_strided(fa.view_of(), off, fb.view_of(), off, sf)
+            assert std.f32.abs(got - naive) < 0.01f32
+
+            // Binary: bytes with unaligned offset.
+            let ba: Vec<u8> = []
+            let bb: Vec<u8> = []
+            let bneed = off + sb
+            while ba.len() < bneed { ba.push_byte(0u8) }
+            while bb.len() < bneed { bb.push_byte(0u8) }
+            let nb = (len + 7u64) / 8u64
+            let k: u64 = 0
+            let hb: u64 = 0
+            while k < nb {
+                let x = ((k * 37u64 + len * 13u64 + off) % 256u64).to_u8()
+                let y = ((k * 53u64 + len * 7u64 + off * 5u64) % 256u64).to_u8()
+                ba[off + k] = x
+                bb[off + k] = y
+                hb += (x ^ y).to_u64().popcount()
+                k += 1u64
+            }
+            assert hamming_strided(ba.view_of(), off, bb.view_of(), off, sb) == hb
+            off += 1u64
+        }
+        len += 1u64
+    }
+}
+
+test "neighbor lists stay within bounds and links are symmetric" {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    let vs = new(key, 2u64, 4u64, 0u64, 4u64, Q_Q8)
+    let seedv: u64 = 99u64
+    let i: u64 = 0
+    while i < 60u64 {
+        let v: Vec<f32> = []
+        let d: u64 = 0
+        while d < 4u64 {
+            seedv = seedv.wrapping_mul(6364136223846793005u64).wrapping_add(1u64)
+            let r = ((seedv >> 33) % 2001u64).to_f64() / 1000.0 - 1.0
+            v.push(r.to_f32())
+            d += 1
+        }
+        let name = pulse.num.format_i64(i.to_i64())
+        let _ = add(mut vs, std.bytes.of_str(name), b"", false, v.view_of(), 32u64)
+        i += 1u64
+    }
+    assert vs.count == 60u64 && vs.nodes.len() >= 60u64
+    let s: u64 = 0
+    while s < vs.nodes.len() {
+        let n = vs.nodes[s]
+        if n.alive {
+            let l: u64 = 0
+            while l < n.links.len() {
+                let cap = if l == 0u64 { vs.m * 2u64 } else { vs.m }
+                assert n.links[l].len() <= cap
+                let j: u64 = 0
+                while j < n.links[l].len() {
+                    let nb = n.links[l][j].node
+                    assert vs.nodes[nb.to_u64()].alive
+                    // The stored weight is the similarity between the two vectors.
+                    let w = sim_links(vs, s.to_u32(), nb)
+                    assert std.f32.abs(n.links[l][j].w - w) < 0.00001f32
+                    j += 1
+                }
+                l += 1
+            }
+        }
+        s += 1
+    }
 }
