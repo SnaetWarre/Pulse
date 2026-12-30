@@ -1220,7 +1220,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
             c.inbox.consume(gone)
         }
     }
-    if c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
+    if !c.capture && c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
         let rest = std.bytes.Bytes.with_capacity(c.inbox.len())
         rest.push_bytes(c.inbox.view_of())
         c.inbox = move rest
