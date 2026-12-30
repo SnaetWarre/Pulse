@@ -3149,18 +3149,20 @@ def subscriber_behind(ctx):
 @test("blocked_client_input", checks=("closed", "alive"), pulse_only=True, timeout=60)
 def blocked_client_input(ctx):
     srv = ctx.start_pulse()
-    with socket.create_connection((srv.host, srv.port), timeout=5) as s:
-        s.sendall(resp("BLPOP", "nothing", "0"))
-        sent = 0
-        chunk = resp("SET", "k", b"x" * 1_000_000)
-        try:
-            while sent < 400_000_000:
-                s.sendall(chunk)
-                sent += len(chunk)
-            closed = False
-        except OSError:
-            closed = not isinstance(sys.exc_info()[1], socket.timeout)
-        ctx.check("closed", closed, f"sent {sent} bytes")
+    with ctx.conn(srv) as admin:
+        expect_raw(admin, ("CONFIG", "SET", "client-query-buffer-limit", "4mb"), b"+OK\r\n")
+        with socket.create_connection((srv.host, srv.port), timeout=5) as s:
+            s.sendall(resp("BLPOP", "nothing", "0"))
+            sent = 0
+            chunk = resp("SET", "k", b"x" * 1_000_000)
+            try:
+                while sent < 20_000_000:
+                    s.sendall(chunk)
+                    sent += len(chunk)
+                closed = False
+            except OSError:
+                closed = not isinstance(sys.exc_info()[1], socket.timeout)
+            ctx.check("closed", closed, f"sent {sent} bytes")
     ctx.check("alive", ping_ok(srv.host, srv.port))
 
 
