@@ -298,7 +298,7 @@ pub const ROLE_REPLICA: u8 = 1
 
 fn refresh_plain_ok(mut ctx: pulse.ctx.Ctx) {
     ctx.repl.plain_ok = ctx.repl.role == ROLE_MASTER && !ctx.repl.readonly && ctx.repl.min_replicas == 0
-        && !ctx.db.journaling && !ctx.db.replica
+        && !ctx.db.replica
 }
 
 pub fn refresh_gates(mut ctx: pulse.ctx.Ctx) {
@@ -519,12 +519,18 @@ fn feed_raw(mut ctx: pulse.ctx.Ctx, data: [u8]) {
 pub fn note_client_write(mut ctx: pulse.ctx.Ctx, slot: u64, sid: u64, at: u64) {
     if slot >= ctx.clients.len() || ctx.clients[slot].id != sid { return }
     ctx.clients[slot].woff_journal = at
-    let keep: Vec<Woff> = []
-    for w in ctx.repl.pending_woffs {
-        if !(w.slot == slot && w.sid == sid) { keep.push(move w) }
+    // Without a stream nothing works the offset out later, so the list would only grow.
+    if !ctx.db.journal_repl_on {
+        ctx.clients[slot].woff_repl = ctx.repl.offset
+        return
     }
-    keep.push(Woff { slot, sid, journal: at })
-    ctx.repl.pending_woffs = move keep
+    // A client can be in the list more than once: `resolve_woffs` goes through it in order, so the last one counts.
+    let n = ctx.repl.pending_woffs.len()
+    if n > 0 && ctx.repl.pending_woffs[n - 1].slot == slot && ctx.repl.pending_woffs[n - 1].sid == sid {
+        ctx.repl.pending_woffs[n - 1].journal = at
+    } else {
+        ctx.repl.pending_woffs.push(Woff { slot, sid, journal: at })
+    }
 }
 
 /// The replication offset for a client's last write; it is its own last write, not the server's.

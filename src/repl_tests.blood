@@ -159,6 +159,20 @@ test "WAIT targets the client's own last write and ACKs only rise" {
     assert ctx.repl.peers[0].ack_offset == 999
 }
 
+test "writes of clients are not remembered while there is no stream" {
+    let ctx = new_ctx()
+    ctx.db.journaling = true
+    ctx.repl.offset = 40
+    ctx.clients[0].id = 7
+    note_client_write(mut ctx, 0, 7, 3)
+    assert ctx.repl.pending_woffs.len() == 0
+    assert ctx.clients[0].woff_journal == 3 && ctx.clients[0].woff_repl == 40
+    ctx.db.journal_repl_on = true
+    note_client_write(mut ctx, 0, 7, 6)
+    note_client_write(mut ctx, 0, 7, 9)
+    assert ctx.repl.pending_woffs.len() == 1 && ctx.repl.pending_woffs[0].journal == 9
+}
+
 priv fn db_note(mut ctx: pulse.ctx.Ctx, slot: u64, sid: u64, at: u64) {
     ctx.clients[slot].woff_journal = at
     ctx.repl.pending_woffs.push(Woff { slot, sid, journal: at })
