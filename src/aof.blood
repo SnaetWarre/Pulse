@@ -97,12 +97,19 @@ priv fn sync_raw(raw: i32, how: std.os.SyncMode) needs { std.sys.Fs } fails { st
 
 /// Where the new log is while it isn't complete.
 pub fn temp_of(path: str) -> str { "$path.rewrite" }
+
 /// Where the log goes when the Redis settings name it: `dir/appenddirname/appendfilename`.
 pub fn default_path(ctx: pulse.ctx.Ctx) -> str {
     let dir = ctx.config_get(b"dir") ?? "."
     let ad = ctx.config_get(b"appenddirname") ?? "appendonlydir"
     let af = ctx.config_get(b"appendfilename") ?? "appendonly.aof"
     if ad.len == 0 { "$dir/$af" } else { "$dir/$ad/$af" }
+}
+
+/// How many bytes the file at `path` has, 0 when there is none.
+pub fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let about = std.sys.Fs.stat(path) ?? return 0
+    about.len
 }
 
 /// Makes the directory of `appendpath` when it is missing.

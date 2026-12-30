@@ -654,6 +654,10 @@ priv fn load(cfg: pulse.config.Start, mut ctx: pulse.ctx.Ctx) -> Option<pulse.ao
     if ctx.aof_path.len == 0 {
         pulse.aof.ensure_dir(ctx)?
         ctx.aof_path = pulse.aof.default_path(ctx)
+        // Redis keeps its log in several files that a manifest names. Pulse would start empty next to them.
+        if pulse.aof.size_of(ctx.aof_path) == 0 && pulse.aof.size_of("${ctx.aof_path}.manifest") > 0 {
+            fail pulse.snapshot.Broken { why: "${ctx.aof_path}.manifest belongs to an append-only file of Redis, which Pulse can't read. Let Redis SAVE, then start Pulse with another appenddirname, so that it loads dump.rdb" }
+        }
     }
     ctx.aof_on = true
     ctx.db.loaded_ms = now

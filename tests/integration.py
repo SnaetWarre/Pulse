@@ -5876,6 +5876,33 @@ def aof_unreadable_directory(ctx):
         os.chmod(d, 0o700)
 
 
+@test("aof_of_redis", checks=("refused", "untouched", "moved"), pulse_only=True, timeout=60)
+def aof_of_redis(ctx):
+    """Pulse doesn't start empty next to Redis's append-only files, and takes the data over from a snapshot."""
+    d = os.path.join(ctx.tmpdir, "fromredis")
+    os.mkdir(d)
+    port = free_port()
+    redis = subprocess.Popen([REDIS_SERVER, "--port", str(port), "--dir", d, "--appendonly", "yes", "--save", ""],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: raw_answers("127.0.0.1", port))
+        with Conn("127.0.0.1", port) as c:
+            expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+            expect_raw(c, ("SAVE",), b"+OK\r\n")
+    finally:
+        redis.terminate()
+        redis.wait()
+    files = sorted(os.listdir(os.path.join(d, "appendonlydir")))
+    args = ["--port", str(free_port()), "--dir", d, "--appendonly", "yes"]
+    rc, _, err = pulse_expect_exit(ctx, args, timeout=5.0)
+    ctx.check("refused", rc == 1 and "appendonly.aof.manifest belongs to an append-only file of Redis" in str(err), f"rc={rc} {err!r}")
+    ctx.check("untouched", sorted(os.listdir(os.path.join(d, "appendonlydir"))) == files, "files changed")
+    srv = ctx.start_pulse(extra_args=["--dir", d, "--appendonly", "yes", "--appenddirname", "pulselog"])
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "k"), b"$1\r\nv\r\n", "not taken over from dump.rdb")
+        ctx.check("moved", os.path.getsize(os.path.join(d, "pulselog", "appendonly.aof")) > 0)
+
+
 @test(
     "aof_second_server_fails",
     checks=("second_fails", "first_alive"),
