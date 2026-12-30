@@ -271,7 +271,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
         ctx.save.log_base = end
         ctx.save.log_whole = whole
         ctx.db.journal_aof_on = true
-        ctx.db.journal_aof_at = ctx.db.journal_end()
+        ctx.db.journal_aof_at = ctx.db.journal_visible_end()
         ctx.db.journal_aof_synced = ctx.db.journal_aof_at
 
         ctx.db.journaling = true
@@ -339,6 +339,7 @@ fn save_now(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs, std.os.Libc, pul
 }
 
 fn write_now(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if !ctx.db.journal_safe_snapshot() { return false }
     let (path, temp) = (path_of(ctx), temp_of(ctx, ctx.process.id))
     let style = pulse.snapshot.Style.of(ctx, false)
     try { pulse.snapshot.save(mut ctx, path, temp, style)? } catch {
@@ -415,6 +416,7 @@ fn reload(mut ctx: pulse.ctx.Ctx, save: bool, flush: bool, merge: bool) -> Optio
 
 /// Starts a child process that writes all keys as they are now.
 fn start(mut ctx: pulse.ctx.Ctx, job: Job) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if !ctx.db.journal_safe_snapshot() { return false }
     let me = ctx.process.id
     let top: i32 = 1024
     for c in ctx.clients { if c.fd >= top { top = c.fd + 1 } }
@@ -486,6 +488,7 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.proce
     if ctx.save.tail is .Some((from, to)) { add_tail(mut ctx, from, to) }
     pulse.backup.tend(mut ctx)
     if ctx.save.work is .Some(_) || ctx.save.tail is .Some(_) { return }
+    if !ctx.db.journal_safe_snapshot() { return }
     let rewrite = (ctx.save.want_rewrite || grown(ctx)) && ctx.save.aof_error.len() == 0
     if rewrite {
         ctx.save.want_rewrite = false

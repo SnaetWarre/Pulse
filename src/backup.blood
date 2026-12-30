@@ -304,7 +304,7 @@ fn append_incr(mut ctx: pulse.ctx.Ctx, data: [u8]) needs { std.sys.Fs } {
 pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     if ctx.db.journal_backup_on == false { return }
     if ctx.backup.len() == 0 || !ctx.backup[0].capturing() { return }
-    let end = ctx.db.journal_end()
+    let end = ctx.db.journal_visible_end()
     if end <= ctx.db.journal_backup_at { ctx.db.journal_trim(); return }
     if ctx.db.journal_backup_at < ctx.db.journal_base { ctx.db.journal_backup_at = ctx.db.journal_base }
     let bytes = ctx.db.journal_since(ctx.db.journal_backup_at).to_vec()
@@ -319,6 +319,7 @@ pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
 // Starting, sealing, aborting and cleaning up
 
 fn begin_snapshot(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if !ctx.db.journal_safe_snapshot() { return .Some("a script has uncommitted writes") }
     let seq: u64 = if ctx.aof_on {
         let n = if ctx.backup[0].next_seq < 2 { 2u64 } else { ctx.backup[0].next_seq }
         ctx.backup[0].next_seq = n.saturating_add(1)
@@ -380,7 +381,7 @@ fn begin_snapshot(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std
     ctx.db.journal_db = std.u64.MAX
     ctx.db.journaling = true
     ctx.db.journal_backup_on = true
-    ctx.db.journal_backup_at = ctx.db.journal_end()
+    ctx.db.journal_backup_at = ctx.db.journal_visible_end()
     .None
 }
 
@@ -448,6 +449,7 @@ pub fn start(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.L
 pub fn seal(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.process.Sys } {
     ensure(mut ctx)
     if !(ctx.backup[0].phase is .Incrementing) { return .Some("ERR No backup ready to seal (must be in the incrementing state)") }
+    if !ctx.db.journal_safe_snapshot() { return .Some("ERR Can't seal the backup while a script has uncommitted writes") }
     tap(mut ctx)
     if ctx.backup[0].incr_fd < 0 {
         ctx.backup[0].phase = .Failed
@@ -543,7 +545,7 @@ pub fn cleanup(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.
 pub fn tend(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     if ctx.backup.len() == 0 { return }
     if ctx.backup[0].phase is .Pending {
-        if !ctx.save.running(.Save) && !ctx.save.running(.Rewrite) {
+        if !ctx.save.running(.Save) && !ctx.save.running(.Rewrite) && ctx.db.journal_safe_snapshot() {
             match begin_snapshot(mut ctx) {
                 .None => {},
                 .Some(why) => {

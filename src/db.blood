@@ -269,6 +269,10 @@ pub struct Db {
     pub journal_repl_at: u64 = 0
     pub journal_backup_on: bool = false
     pub journal_backup_at: u64 = 0
+    /// An open group (script, transaction or streamed MULTI). Consumers see only complete groups.
+    pub journal_group: u8 = 0
+    pub journal_group_start: u64 = 0
+    pub journal_group_live: bool = false
     /// The database that the last request of the log runs in.
     pub journal_db: u64 = 0
     /// About how much memory the keys and values of all databases take. A value that is a collection
@@ -736,6 +740,7 @@ pub fn Db.average_ttl(db: Db, n: u64, now: i64) -> i64 {
 /// Makes the log's next request run in the active database.
 @inline(always)
 pub fn Db.journal_here(mut db: Db) {
+    if db.journal_group != 0 && db.journaling { db.journal_group_live = true }
     if db.journal_db != db.active { journal_select(mut db) }
 }
 
@@ -752,12 +757,39 @@ priv fn journal_select(mut db: Db) {
 @inline(always)
 pub fn Db.journal_end(db: Db) -> u64 { db.journal_base + db.journal.len() }
 
-/// The bytes of the journal from absolute position `from` to the end, or [] if `from` is past it.
+/// The end up to which consumers may read: an open group is invisible until it closes.
+@inline(always)
+pub fn Db.journal_visible_end(db: Db) -> u64 {
+    if db.journal_group != 0 { db.journal_group_start } else { db.journal_end() }
+}
+
+/// Opens a group at the current end. Consumers stop at this boundary until it closes.
+pub fn Db.journal_open_group(mut db: Db, live: bool) -> bool {
+    if db.journal_group != 0 { return false }
+    db.journal_group_start = db.journal_end()
+    db.journal_group = 1
+    db.journal_group_live = live
+    true
+}
+
+/// Closes the open group; its bytes become visible to every consumer together.
+pub fn Db.journal_close_group(mut db: Db) {
+    db.journal_group = 0
+    db.journal_group_live = false
+}
+
+/// Whether a snapshot or log rewrite would see half of an open group's writes.
+pub fn Db.journal_safe_snapshot(db: Db) -> bool {
+    db.journal_group == 0 || !db.journal_group_live
+}
+
+/// The bytes of the journal from absolute position `from` to the visible end, or [] if past it.
 pub fn Db.journal_since(db: Db, from: u64) -> [u8] {
-    let end = db.journal_base + db.journal.len()
-    if from >= end { return [] }
-    let start = if from < db.journal_base { 0 } else { from - db.journal_base }
-    db.journal.view_of()[start..db.journal.len()]
+    let end = db.journal_visible_end()
+    if from >= end || from < db.journal_base { return [] }
+    let start = from - db.journal_base
+    let last = end - db.journal_base
+    db.journal.view_of()[start..last]
 }
 
 /// Takes back unread bytes after a script/transaction group is rewritten. No active consumer may
@@ -765,6 +797,7 @@ pub fn Db.journal_since(db: Db, from: u64) -> [u8] {
 pub fn Db.journal_retract(mut db: Db, to: u64) -> bool {
     let end = db.journal_base + db.journal.len()
     if to < db.journal_base || to > end { return false }
+    if db.journal_group != 0 && to < db.journal_group_start { return false }
     if db.journal_aof_on && db.journal_aof_at > to { return false }
     if db.journal_repl_on && db.journal_repl_at > to { return false }
     if db.journal_backup_on && db.journal_backup_at > to { return false }
@@ -773,9 +806,9 @@ pub fn Db.journal_retract(mut db: Db, to: u64) -> bool {
 }
 
 /// Drops the prefix of the journal that every active consumer has passed. Bytes stay while any
-/// consumer still has to read them.
+/// consumer still has to read them, and an open group is never dropped.
 pub fn Db.journal_trim(mut db: Db) {
-    let end = db.journal_base + db.journal.len()
+    let end = db.journal_visible_end()
     let cut = end
     if db.journal_aof_on && db.journal_aof_at < cut { cut = db.journal_aof_at }
     if db.journal_repl_on && db.journal_repl_at < cut { cut = db.journal_repl_at }
@@ -788,6 +821,56 @@ pub fn Db.journal_trim(mut db: Db) {
     }
     if db.journal.len() == 0 && db.journal.cap() > 1_048_576 {
         db.journal = std.bytes.Bytes.new()
+    }
+}
+
+/// Checks that the journal is whole RESP commands with balanced groups, and that every active
+/// consumer starts at a group boundary and does not pass the visible end.
+pub fn Db.journal_check(db: Db) -> bool {
+    let view = db.journal.view_of()
+    if !journal_slice_ok(db, view, 0, db.journal.len()) { return false }
+    if db.journal_group != 0 {
+        if db.journal_group_start < db.journal_base || db.journal_group_start > db.journal_end() { return false }
+        if !journal_slice_ok(db, view, 0, db.journal_group_start - db.journal_base) { return false }
+    }
+    let visible = db.journal_visible_end()
+    if db.journal_aof_on {
+        if db.journal_aof_at < db.journal_base || db.journal_aof_at > visible { return false }
+        if !journal_slice_ok(db, view, db.journal_aof_at - db.journal_base, visible - db.journal_base) { return false }
+    }
+    if db.journal_repl_on {
+        if db.journal_repl_at < db.journal_base || db.journal_repl_at > visible { return false }
+        if !journal_slice_ok(db, view, db.journal_repl_at - db.journal_base, visible - db.journal_base) { return false }
+    }
+    if db.journal_backup_on {
+        if db.journal_backup_at < db.journal_base || db.journal_backup_at > visible { return false }
+        if !journal_slice_ok(db, view, db.journal_backup_at - db.journal_base, visible - db.journal_base) { return false }
+    }
+    true
+}
+
+priv fn journal_slice_ok(db: Db, view: [u8], from: u64, to: u64) -> bool {
+    let _ = db
+    if from > to || to > view.len() { return false }
+    let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
+    let bytes = view[from..to]
+    let depth = false
+    loop {
+        match parser.next(bytes) {
+            .Ready => {
+                let name = parser.arg(bytes, 0)
+                if pulse.cmd.name_is(name, "MULTI") {
+                    if depth { return false }
+                    depth = true
+                } else if pulse.cmd.name_is(name, "EXEC") {
+                    if !depth { return false }
+                    depth = false
+                }
+                parser.finish()
+            }
+            .Need => return parser.start == bytes.len() && !depth,
+            .Bad(_) | .Quoted => return false,
+        }
     }
 }
 

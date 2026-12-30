@@ -61,6 +61,53 @@ test "output buffer limits count for replicas" {
     assert peer_over_limit(mut ctx, 0, 16384, 1000) == false
     assert peer_over_limit(mut ctx, 0, 16385, 1000) == true
 }
+test "journal groups hide bytes from consumers until they close" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+    db.journaling = true
+    db.journal_aof_on = true
+    db.journal_repl_on = true
+    db.journal_backup_on = true
+    assert db.journal_check()
+    assert db.journal_open_group(true)
+    let start = db.journal_visible_end()
+    db.journal.push_bytes(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n")
+    db.journal.push_bytes(b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    assert db.journal_visible_end() == start
+    assert db.journal_since(0).len() == 0
+    db.journal_aof_at = start
+    db.journal_repl_at = start
+    db.journal_backup_at = start
+    db.journal_trim()
+    assert db.journal_since(0).len() == 0
+    assert db.journal_check()
+    db.journal_close_group()
+    assert db.journal_visible_end() > start
+    assert db.journal_since(0).len() == 2 * 27u64
+    assert db.journal_check()
+    db.journal_aof_at = db.journal_visible_end()
+    db.journal_repl_at = db.journal_visible_end()
+    db.journal_backup_at = db.journal_visible_end()
+    db.journal_trim()
+    assert db.journal.len() == 0 && db.journal_check()
+}
+
+test "journal check rejects partial groups and consumers inside a group" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+    db.journaling = true
+    db.journal.push_bytes(b"*1\r\n$5\r\nMULTI\r\n")
+    db.journal.push_bytes(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n")
+    assert !db.journal_check()
+    db.journal.push_bytes(b"*1\r\n$4\r\nEXEC\r\n")
+    assert db.journal_check()
+    db.journal_aof_on = true
+    db.journal_aof_at = 14
+    assert !db.journal_check()
+    db.journal_aof_at = 0
+    assert db.journal_check()
+    db.journal.push_bytes(b"*3\r\n$3\r\nSET")
+    assert !db.journal_check()
+}
+
 test "journal keeps bytes until every consumer has read them" {
     let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
     db.journaling = true
@@ -127,13 +174,13 @@ test "a hostile master cannot block or redirect a replica" {
     let p = pulse.resp.Parser.new()
     assert p.next(req) is .Ready
     let sink = std.bytes.Bytes.new()
-    pulse.cmd.apply_master(mut ctx, mut ses, p, req, now, mut sink)
+    assert !pulse.cmd.apply_master(mut ctx, mut ses, p, req, now, mut sink)
     p.finish()
     assert !ses.blocked && ctx.blocked_count() == 0
     let req2 = b"*3\r\n$9\r\nREPLICAOF\r\n$9\r\n127.0.0.1\r\n$5\r\n59999\r\n"
     let p2 = pulse.resp.Parser.new()
     assert p2.next(req2) is .Ready
-    pulse.cmd.apply_master(mut ctx, mut ses, p2, req2, now, mut sink)
+    assert !pulse.cmd.apply_master(mut ctx, mut ses, p2, req2, now, mut sink)
     p2.finish()
     assert !ctx.repl.link.configured
     let multi = b"*1\r\n$5\r\nMULTI\r\n"
@@ -141,16 +188,16 @@ test "a hostile master cannot block or redirect a replica" {
     let exec = b"*1\r\n$4\r\nEXEC\r\n"
     let pm = pulse.resp.Parser.new()
     assert pm.next(multi) is .Ready
-    pulse.cmd.apply_master(mut ctx, mut ses, pm, multi, now, mut sink)
+    assert pulse.cmd.apply_master(mut ctx, mut ses, pm, multi, now, mut sink)
     pm.finish()
     let ps = pulse.resp.Parser.new()
     assert ps.next(set) is .Ready
-    pulse.cmd.apply_master(mut ctx, mut ses, ps, set, now, mut sink)
+    assert pulse.cmd.apply_master(mut ctx, mut ses, ps, set, now, mut sink)
     ps.finish()
     assert ctx.db.find(b"k", now) is .None
     let pe = pulse.resp.Parser.new()
     assert pe.next(exec) is .Ready
-    pulse.cmd.apply_master(mut ctx, mut ses, pe, exec, now, mut sink)
+    assert pulse.cmd.apply_master(mut ctx, mut ses, pe, exec, now, mut sink)
     pe.finish()
     assert ctx.db.find(b"k", now) is .Some(_)
 }

@@ -209,9 +209,11 @@ pub fn emit_override(mut ctx: pulse.ctx.Ctx) {
 /// Starts grouping the log's writes from now on. Returns where they begin, to hand to `journal_end`,
 /// or nothing when nothing is logged. Nothing is written yet: a group with fewer than two writes
 /// stays exactly as it was, and two or more get `MULTI` and `EXEC` around them.
-pub fn journal_begin(ctx: pulse.ctx.Ctx) -> Option<u64> {
-    if !ctx.db.journaling || ctx.replay { return .None }
-    .Some(ctx.db.journal_end())
+pub fn journal_begin(mut ctx: pulse.ctx.Ctx) -> Option<u64> {
+    if !ctx.db.journaling || ctx.replay || ctx.db.journal_group != 0 { return .None }
+    let mark = ctx.db.journal_end()
+    let _ = ctx.db.journal_open_group(true)
+    .Some(mark)
 }
 
 /// Wraps the writes from `mark` on as one transaction when there are at least two, so a crash that
@@ -219,32 +221,36 @@ pub fn journal_begin(ctx: pulse.ctx.Ctx) -> Option<u64> {
 pub fn journal_end(mut ctx: pulse.ctx.Ctx, mark: Option<u64>) {
     let .Some(at) = mark else { return }
     let end = ctx.db.journal_end()
-    if !ctx.db.journaling || ctx.replay || at < ctx.db.journal_base || at >= end { return }
-    let all = ctx.db.journal.view_of()
-    let tail = all[(at - ctx.db.journal_base)..all.len()]
-    let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
-    let wrap_at: u64 = 0
-    let count: u64 = 0
-    loop {
-        match parser.next(tail) {
-            .Ready => {
-                if pulse.cmd.name_is(parser.arg(tail, 0), "SELECT") {
-                    if count == 0 { wrap_at = parser.pos }
-                } else {
-                    count += 1
+    if ctx.db.journaling && !ctx.replay && at >= ctx.db.journal_base && at < end {
+        let all = ctx.db.journal.view_of()
+        let tail = all[(at - ctx.db.journal_base)..all.len()]
+        let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
+        let wrap_at: u64 = 0
+        let count: u64 = 0
+        loop {
+            match parser.next(tail) {
+                .Ready => {
+                    if pulse.cmd.name_is(parser.arg(tail, 0), "SELECT") {
+                        if count == 0 { wrap_at = parser.pos }
+                    } else {
+                        count += 1
+                    }
+                    parser.finish()
                 }
-                parser.finish()
+                _ => break,
             }
-            _ => break,
+        }
+        if count >= 2 {
+            let cut = at + wrap_at
+            let rest = ctx.db.journal.view_of()[(cut - ctx.db.journal_base)..ctx.db.journal.len()].to_vec()
+            if ctx.db.journal_retract(cut) {
+                ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
+                ctx.db.journal.push_bytes(rest.view_of())
+                ctx.db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
+            }
         }
     }
-    if count < 2 { return }
-    let cut = at + wrap_at
-    let rest = ctx.db.journal.view_of()[(cut - ctx.db.journal_base)..ctx.db.journal.len()].to_vec()
-    if !ctx.db.journal_retract(cut) { return }
-    ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
-    ctx.db.journal.push_bytes(rest.view_of())
-    ctx.db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
+    ctx.db.journal_close_group()
 }
 
 fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
@@ -747,70 +753,122 @@ fn master_allowed(id: u64) -> bool {
     }
 }
 
-fn master_run_one(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u8], now: i64) {
+const MASTER_TX_MAX: u64 = 536_870_912;
+
+fn close_master_tx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session) {
+    ses.master_tx = false
+    ses.master_tx_cmds.clear()
+    ses.master_tx_raw.clear()
+    if ctx.repl.tx_group {
+        ctx.db.journal_close_group()
+        ctx.repl.tx_group = false
+    }
+}
+
+fn master_run_one(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u8], now: i64) -> bool {
     let p = pulse.resp.Parser.new()
+    let ok = false
     if p.next(raw) is .Ready {
         if resolve(p, raw) is .Some(id) {
             if arity_ok(id, p.argc()) && master_allowed(id) {
                 let sink = std.bytes.Bytes.new()
                 let _ = run_apart(mut ctx, mut ses, p, raw, now, mut sink, id)
+                ok = sink.len() > 0 && sink.view_of()[0] != '-'
             }
         }
         p.finish()
     }
+    ok
 }
 
 /// Runs one command applied from the master's stream, with no client gates and no re-logging.
-pub fn apply_master(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) {
-    let .Some(id) = resolve(p, buf) else { return }
-    if !arity_ok(id, p.argc()) { return }
+/// False means the bytes could not be applied; the caller drops the link and full syncs instead of
+/// advancing the offset past skipped bytes.
+pub fn apply_master(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(id) = resolve(p, buf) else { return false }
+    if !arity_ok(id, p.argc()) { return false }
     let raw = buf[p.start..p.pos].to_vec()
     if id == pulse.table.C_MULTI {
-        if !ses.master_tx {
-            ses.master_tx = true
-            ses.master_tx_cmds.clear()
-            ses.master_tx_raw.clear()
-            if ctx.db.journaling && !ctx.replay { ses.master_tx_raw.push_bytes(raw.view_of()) }
-        }
-        return
-    }
-    if id == pulse.table.C_DISCARD {
-        ses.master_tx = false
+        if ses.master_tx { return false }
+        if !ctx.db.journal_open_group(false) { return false }
+        ctx.repl.tx_group = true
+        ses.master_tx = true
         ses.master_tx_cmds.clear()
         ses.master_tx_raw.clear()
-        return
+        ses.master_tx_raw.push_bytes(raw.view_of())
+        return true
+    }
+    if id == pulse.table.C_DISCARD {
+        if !ses.master_tx { return false }
+        close_master_tx(mut ctx, mut ses)
+        return true
     }
     if ses.master_tx && id != pulse.table.C_EXEC {
-        if master_allowed(id) && ses.master_tx_cmds.len() < 4096 && ses.master_tx_raw.len() < 16_777_216 {
-            ses.master_tx_cmds.push(raw.clone())
-            if ctx.db.journaling && !ctx.replay { ses.master_tx_raw.push_bytes(raw.view_of()) }
+        if !master_allowed(id) {
+            close_master_tx(mut ctx, mut ses)
+            return false
         }
-        return
+        if ses.master_tx_raw.len().saturating_add(raw.len()) > MASTER_TX_MAX {
+            close_master_tx(mut ctx, mut ses)
+            return false
+        }
+        ses.master_tx_cmds.push(raw.clone())
+        ses.master_tx_raw.push_bytes(raw.view_of())
+        return true
     }
     if id == pulse.table.C_EXEC {
-        if !ses.master_tx { return }
+        if !ses.master_tx { return false }
+        if ses.master_tx_raw.len().saturating_add(raw.len()) > MASTER_TX_MAX {
+            close_master_tx(mut ctx, mut ses)
+            return false
+        }
         let cmds = std.mem.take(mut ses.master_tx_cmds)
         let txraw = std.mem.take(mut ses.master_tx_raw)
         ses.master_tx = false
-        let logging = std.mem.replace(mut ctx.db.journaling, false)
+        let logging = ctx.db.journaling
+        let old_bulk = ctx.max_bulk_len
+        ctx.db.journaling = false
+        ctx.max_bulk_len = REPLAY_BULK
         ses.from_master = true
-        for c in cmds { master_run_one(mut ctx, mut ses, c.view_of(), now) }
-        ses.from_master = false
-        ctx.db.journaling = logging
-        if logging && !ctx.replay && txraw.len() > 0 {
-            txraw.push_bytes(raw.view_of())
-            ctx.db.journal.push_bytes(txraw.view_of())
+        let ok = true
+        for c in cmds {
+            if !master_run_one(mut ctx, mut ses, c.view_of(), now) { ok = false }
         }
-        return
+        ses.from_master = false
+        ctx.max_bulk_len = old_bulk
+        ctx.db.journaling = logging
+        if !ok {
+            if ctx.repl.tx_group {
+                ctx.db.journal_close_group()
+                ctx.repl.tx_group = false
+            }
+            return false
+        }
+        if ctx.repl.tx_group {
+            if logging && !ctx.replay {
+                txraw.push_bytes(raw.view_of())
+                ctx.db.journal.push_bytes(txraw.view_of())
+            }
+            ctx.db.journal_close_group()
+            ctx.repl.tx_group = false
+        }
+        return true
     }
-    if !master_allowed(id) { return }
+    if !master_allowed(id) { return false }
+    if ctx.db.journal_group != 0 { return false }
     let logging = ctx.db.journaling
     let keep = std.mem.replace(mut ctx.db.journaling, false)
+    let old_bulk = std.mem.replace(mut ctx.max_bulk_len, REPLAY_BULK)
     ses.from_master = true
+    let before = out.len()
     let _ = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+    let ok = out.len() > before && out.view_of()[before] != '-'
     ses.from_master = false
+    ctx.max_bulk_len = old_bulk
     ctx.db.journaling = keep
+    if !ok { return false }
     if logging && !ctx.replay { ctx.db.journal.push_bytes(raw.view_of()) }
+    true
 }
 
 /// Runs one queued command inside EXEC.

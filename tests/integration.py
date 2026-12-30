@@ -7928,6 +7928,525 @@ def psync_storm(ctx):
         mc.close()
 
 
+@test("stream_large_tx", checks=("large", "redis_master", "bigtx", "restart", "proto"), pulse_only=True, timeout=90)
+def stream_large_tx(ctx):
+    """Large streamed transactions apply whole, survive AOF restart and ignore replica bulk limits."""
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    try:
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not (info_of(r).get("master_link_status") == "up"):
+            time.sleep(0.03)
+        big = enc("MULTI") + b"".join(enc("SET", f"t{i}", str(i)) for i in range(5000)) + enc("EXEC")
+        m.send(big)
+        for _ in range(5002):
+            m.read_reply_raw()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if info_of(r).get("slave_repl_offset") == info_of(m).get("master_repl_offset") and r.command("GET", "t4999")[0] == b"$4\r\n4999\r\n":
+                break
+            time.sleep(0.05)
+        ctx.check("large", m.command("DBSIZE")[0] == b":5000\r\n" and r.command("DBSIZE")[0] == b":5000\r\n" and
+                  r.command("GET", "t4096")[0] == b"$4\r\n4096\r\n" and r.command("GET", "t4999")[0] == b"$4\r\n4999\r\n",
+                  "large transaction was cut off on the replica")
+    finally:
+        m.close()
+        r.close()
+    # Redis master, Pulse replica.
+    rmaster = ctx.start_redis()
+    pr = ctx.start_target()
+    rm = ctx.conn(rmaster)
+    pc = ctx.conn(pr)
+    try:
+        expect_raw(pc, ("REPLICAOF", "127.0.0.1", rmaster.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and info_of(pc).get("master_link_status") != "up":
+            time.sleep(0.03)
+        rm.send(enc("MULTI") + b"".join(enc("SET", f"u{i}", str(i)) for i in range(5000)) + enc("EXEC"))
+        for _ in range(5002):
+            rm.read_reply_raw()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if info_of(pc).get("slave_repl_offset") == info_of(rm).get("master_repl_offset") and pc.command("GET", "u4999")[0] == b"$4\r\n4999\r\n":
+                break
+            time.sleep(0.05)
+        ctx.check("redis_master", rm.command("DBSIZE")[0] == b":5000\r\n" and pc.command("DBSIZE")[0] == b":5000\r\n" and
+                  pc.command("GET", "u4096")[0] == b"$4\r\n4096\r\n", "Redis master large transaction was cut off")
+    finally:
+        rm.close()
+        pc.close()
+    # 17 MB transaction with AOF on the replica, then restart from that AOF.
+    aof = os.path.join(ctx.tmpdir, "bigtx.aof")
+    m2s = ctx.start_target()
+    r2s = ctx.start_pulse(aof=aof)
+    m2 = ctx.conn(m2s)
+    r2 = ctx.conn(r2s)
+    try:
+        expect_raw(r2, ("REPLICAOF", "127.0.0.1", m2s.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and info_of(r2).get("master_link_status") != "up":
+            time.sleep(0.03)
+        bigval = "x" * 17_000_000
+        m2.send(enc("MULTI") + enc("SET", "bigk", bigval) + enc("SET", "afterbig", "yes") + enc("EXEC"))
+        for _ in range(4):
+            m2.read_reply_raw()
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if info_of(r2).get("slave_repl_offset") == info_of(m2).get("master_repl_offset") and r2.command("GET", "afterbig")[0] == b"$3\r\nyes\r\n":
+                break
+            time.sleep(0.05)
+        ctx.check("bigtx", r2.command("STRLEN", "bigk")[0] == b":17000000\r\n" and r2.command("GET", "afterbig")[0] == b"$3\r\nyes\r\n",
+                  "large value transaction missing on replica")
+        try:
+            r2s.proc.send_signal(signal.SIGTERM)
+            r2s.proc.wait(timeout=5)
+        except Exception:
+            r2s.kill_now()
+    finally:
+        m2.close()
+        r2.close()
+    again = ctx.start_pulse(aof=aof)
+    ac = ctx.conn(again)
+    try:
+        ctx.check("restart", ac.command("STRLEN", "bigk")[0] == b":17000000\r\n" and ac.command("GET", "afterbig")[0] == b"$3\r\nyes\r\n",
+                  "AOF restart cut the large transaction")
+    finally:
+        ac.close()
+    # A replica's proto-max-bulk-len must not make it drop streamed writes.
+    ms = ctx.start_target()
+    rs = ctx.start_pulse(extra_args=["--proto-max-bulk-len", "1048576"])
+    mc = ctx.conn(ms)
+    rc = ctx.conn(rs)
+    try:
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", ms.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and info_of(rc).get("master_link_status") != "up":
+            time.sleep(0.03)
+        expect_raw(mc, ("APPEND", "k", "y" * 2_000_000), b":2000000\r\n")
+        expect_raw(mc, ("SET", "c", "3"), b"+OK\r\n")
+        expect_raw(mc, ("WAIT", "1", "5000"), b":1\r\n")
+        ctx.check("proto", rc.command("STRLEN", "k")[0] == b":2000000\r\n" and rc.command("GET", "c")[0] == b"$1\r\n3\r\n",
+                  "stream was rejected by the replica's proto-max-bulk-len")
+    finally:
+        mc.close()
+        rc.close()
+
+
+def info_of(conn):
+    raw = conn.command("INFO", "replication")[0]
+    out = {}
+    for line in raw.decode().splitlines():
+        if ":" in line and not line.startswith("#"):
+            k, v = line.split(":", 1)
+            out[k] = v
+    return out
+
+
+def _save_test_rdb(ctx):
+    srv = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    c = ctx.conn(srv)
+    expect_raw(c, ("SET", "old", "keep"), b"+OK\r\n")
+    c.command("SAVE")
+    path = os.path.join(srv.tmpdir, "dump.rdb")
+    with open(path, "rb") as f:
+        rdb = f.read()
+    c.close()
+    srv.stop()
+    return rdb
+
+
+def _staged_master(rdb, port, stage_events, stream=None):
+    ready = threading.Event()
+    error = []
+    def run():
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            ls.bind(("127.0.0.1", port))
+            ls.listen(2)
+            ls.settimeout(5)
+            ready.set()
+            c, _ = ls.accept()
+            c.settimeout(5)
+            def next_cmd():
+                hdr = b""
+                while not hdr.endswith(b"\r\n"):
+                    hdr += c.recv(1)
+                if not hdr.startswith(b"*"):
+                    return [hdr.strip()]
+                args = []
+                for _ in range(int(hdr[1:-2])):
+                    h = b""
+                    while not h.endswith(b"\r\n"):
+                        h += c.recv(1)
+                    n = int(h[1:-2])
+                    data = b""
+                    while len(data) < n + 2:
+                        data += c.recv(n + 2 - len(data))
+                    args.append(data[:-2])
+                return args
+            while True:
+                args = next_cmd()
+                name = args[0].upper() if args else b""
+                if name == b"PSYNC":
+                    break
+                c.sendall(b"+PONG\r\n" if name == b"PING" else b"+OK\r\n")
+            c.sendall(b"+FULLRESYNC " + b"a" * 40 + b" 0\r\n$EOF:" + b"m" * 40 + b"\r\n" + rdb + b"m" * 40)
+            if stream is not None:
+                time.sleep(0.2)
+                c.sendall(stream)
+                time.sleep(0.8)
+                return
+            c.sendall(enc("MULTI"))
+            stage_events["saw_multi"].set()
+            if not stage_events["send_tx"].wait(5):
+                return
+            c.sendall(enc("SET", "txa", "1") + enc("SET", "txb", "2") + enc("EXEC"))
+            if stage_events.get("saw_data"):
+                pass
+            time.sleep(1.0)
+            c.close()
+        except Exception as e:
+            error.append(e)
+        finally:
+            try:
+                ls.close()
+            except Exception:
+                pass
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    ready.wait(3)
+    return t, error
+
+
+@test("stream_group_boundaries", checks=("aof_mid_tx", "backup_mid_tx", "aof_script", "backup_script", "skipped"), pulse_only=True, timeout=90)
+def stream_group_boundaries(ctx):
+    """Consumers start at whole-group boundaries and suspended scripts journal each byte once."""
+    rdb = _save_test_rdb(ctx)
+    # AOF starts between a streamed MULTI and EXEC.
+    port = free_port()
+    ev = {"saw_multi": threading.Event(), "send_tx": threading.Event()}
+    t, errs = _staged_master(rdb, port, ev)
+    rd = os.path.join(ctx.tmpdir, "midtx-aof")
+    os.makedirs(rd, exist_ok=True)
+    aof_path = os.path.join(rd, "appendonlydir", "appendonly.aof")
+    rsrv = ctx.start_pulse(extra_args=in_dir(rd))
+    rc = ctx.conn(rsrv)
+    try:
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", port), b"+OK\r\n")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and rc.command("GET", "old")[0] != b"$4\r\nkeep\r\n":
+            time.sleep(0.03)
+        ctx.check("aof_mid_tx", ev["saw_multi"].wait(3), "streamed MULTI did not start")
+        expect_raw(rc, ("CONFIG", "SET", "appendonly", "yes"), b"+OK\r\n")
+        ev["send_tx"].set()
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and rc.command("GET", "txb")[0] != b"$1\r\n2\r\n":
+            time.sleep(0.03)
+        expect_raw(rc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        ctx.check("aof_mid_tx", rc.command("GET", "txa")[0] == b"$1\r\n1\r\n" and rc.command("GET", "txb")[0] == b"$1\r\n2\r\n",
+                  "transaction not applied")
+        try:
+            rc.command("SHUTDOWN", "NOSAVE")
+        except Exception:
+            pass
+        rsrv.proc.wait(timeout=5)
+    finally:
+        rc.close()
+    again = ctx.start_pulse(aof=aof_path)
+    ac = ctx.conn(again)
+    try:
+        ctx.check("aof_mid_tx", ac.command("GET", "old")[0] == b"$4\r\nkeep\r\n" and
+                  ac.command("GET", "txa")[0] == b"$1\r\n1\r\n" and ac.command("GET", "txb")[0] == b"$1\r\n2\r\n",
+                  "AOF started mid transaction is corrupt or missing keys")
+    finally:
+        ac.close()
+    # BACKUP starts between a streamed MULTI and EXEC.
+    port = free_port()
+    ev = {"saw_multi": threading.Event(), "send_tx": threading.Event()}
+    t, errs = _staged_master(rdb, port, ev)
+    bd = os.path.join(ctx.tmpdir, "midtx-backup")
+    os.makedirs(bd, exist_ok=True)
+    bsrv = ctx.start_pulse(extra_args=in_dir(bd))
+    bc = ctx.conn(bsrv)
+    try:
+        expect_raw(bc, ("REPLICAOF", "127.0.0.1", port), b"+OK\r\n")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and bc.command("GET", "old")[0] != b"$4\r\nkeep\r\n":
+            time.sleep(0.03)
+        ctx.check("backup_mid_tx", ev["saw_multi"].wait(3), "streamed MULTI did not start")
+        expect_raw(bc, ("BACKUP", "START"), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and b"incrementing" not in bc.command("BACKUP", "STATUS")[0]:
+            time.sleep(0.03)
+        ev["send_tx"].set()
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and bc.command("GET", "txb")[0] != b"$1\r\n2\r\n":
+            time.sleep(0.03)
+        expect_raw(bc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        expect_raw(bc, ("BACKUP", "SEAL"), b"+OK\r\n")
+        bdir = os.path.join(bd, "backupdir")
+        names = os.listdir(bdir)
+        base = [n for n in names if n.endswith(".rdb")][0]
+        incr = [n for n in names if n.endswith(".incr.aof")][0]
+        combined = os.path.join(bd, "combined.aof")
+        with open(combined, "wb") as f:
+            f.write(open(os.path.join(bdir, base), "rb").read())
+            f.write(open(os.path.join(bdir, incr), "rb").read())
+        try:
+            bc.command("SHUTDOWN", "NOSAVE")
+        except Exception:
+            pass
+        bsrv.proc.wait(timeout=5)
+    finally:
+        bc.close()
+    brestore = ctx.start_pulse(aof=combined)
+    brc = ctx.conn(brestore)
+    try:
+        ctx.check("backup_mid_tx", brc.command("GET", "old")[0] == b"$4\r\nkeep\r\n" and
+                  brc.command("GET", "txa")[0] == b"$1\r\n1\r\n" and brc.command("GET", "txb")[0] == b"$1\r\n2\r\n",
+                  "backup started mid transaction is corrupt or missing keys")
+    finally:
+        brc.close()
+    # Suspended script with WAIT writes its bytes once for AOF and for BACKUP.
+    script = "redis.call('INCR',KEYS[1]); redis.call('WAIT','0','0'); local x=0; for i=1,3000000 do x=x+i end; redis.call('SET',KEYS[2],'end'); return x"
+    for mode in ("aof", "backup"):
+        sdir = os.path.join(ctx.tmpdir, "script-" + mode)
+        os.makedirs(sdir, exist_ok=True)
+        aof = os.path.join(sdir, "appendonly.aof") if mode == "aof" else None
+        args = ["--busy-reply-threshold", "10", "--enable-debug-command", "yes"]
+        if aof:
+            args += ["--appendfsync", "always"]
+        msrv = ctx.start_pulse(aof=aof, extra_args=in_dir(sdir, *args))
+        rsrv = ctx.start_pulse()
+        mc = ctx.conn(msrv)
+        rc = ctx.conn(rsrv)
+        try:
+            expect_raw(rc, ("REPLICAOF", "127.0.0.1", msrv.port), b"+OK\r\n")
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and info_of(rc).get("master_link_status") != "up":
+                time.sleep(0.03)
+            if mode == "backup":
+                expect_raw(mc, ("BACKUP", "START"), b"+OK\r\n")
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and b"incrementing" not in mc.command("BACKUP", "STATUS")[0]:
+                    time.sleep(0.03)
+            mc.command("EVAL", script, "2", "sc", "sk")
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and mc.command("GET", "sk")[0] != b"$3\r\nend\r\n":
+                time.sleep(0.05)
+            expect_raw(mc, ("WAIT", "1", "5000"), b":1\r\n")
+            expect_raw(mc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+            key = "aof_script" if mode == "aof" else "backup_script"
+            ctx.check(key, mc.command("GET", "sc")[0] == b"$1\r\n1\r\n" and
+                      rc.command("GET", "sc")[0] == b"$1\r\n1\r\n" and
+                      rc.command("GET", "sk")[0] == b"$3\r\nend\r\n",
+                      "suspended script duplicated or lost writes")
+            if mode == "backup":
+                expect_raw(mc, ("BACKUP", "SEAL"), b"+OK\r\n")
+                bdir = os.path.join(sdir, "backupdir")
+                names = os.listdir(bdir)
+                base = [n for n in names if n.endswith(".rdb")][0]
+                incr = [n for n in names if n.endswith(".incr.aof")][0]
+                combined = os.path.join(sdir, "combined.aof")
+                with open(combined, "wb") as f:
+                    f.write(open(os.path.join(bdir, base), "rb").read())
+                    f.write(open(os.path.join(bdir, incr), "rb").read())
+                restore_aof = combined
+            else:
+                restore_aof = aof
+            try:
+                mc.command("SHUTDOWN", "NOSAVE")
+            except Exception:
+                pass
+            msrv.proc.wait(timeout=5)
+        finally:
+            mc.close()
+            rc.close()
+        rest = ctx.start_pulse(aof=restore_aof)
+        rcc = ctx.conn(rest)
+        try:
+            ctx.check(key, rcc.command("GET", "sc")[0] == b"$1\r\n1\r\n" and
+                      rcc.command("GET", "sk")[0] == b"$3\r\nend\r\n",
+                      "restored log duplicated suspended script writes")
+        finally:
+            rcc.close()
+    # A skipped stream command drops the link instead of moving the offset past it.
+    bad_port = free_port()
+    t2, errs2 = _staged_master(rdb, bad_port, {}, stream=enc("FOO", "bar") + enc("SET", "a", "1"))
+    srv = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    c = ctx.conn(srv)
+    try:
+        expect_raw(c, ("REPLICAOF", "127.0.0.1", str(bad_port)), b"+OK\r\n")
+        time.sleep(0.5)
+        expect_raw(c, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        oldv = c.command("GET", "old")[0]
+        av = c.command("GET", "a")[0]
+        st = info_of(c)
+        ctx.check("skipped", oldv == b"$4\r\nkeep\r\n" and av in (b"$-1\r\n", b"_\r\n") and
+                  st.get("slave_repl_offset") == "0",
+                  f"bytes were skipped while advancing the offset old={oldv!r} a={av!r} off={st.get('slave_repl_offset')} link={st.get('master_link_status')}")
+    finally:
+        c.close()
+        t2.join(2)
+
+
+@test("connect_edges", checks=("closed", "unresolved", "unreachable", "vanish", "migrate", "tls"), pulse_only=True, timeout=90)
+def connect_edges(ctx):
+    """Unavailable masters, MIGRATE targets and TLS dials fail cleanly and retry without spinning."""
+    def ticks(proc):
+        with open(f"/proc/{proc.pid}/stat") as f:
+            parts = f.read().split()
+        return int(parts[13]) + int(parts[14])
+    # Closed port, then the master starts later.
+    port = free_port()
+    r = ctx.start_pulse()
+    c = ctx.conn(r)
+    try:
+        expect_raw(c, ("REPLICAOF", "127.0.0.1", str(port)), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(r.proc)
+        time.sleep(0.4)
+        used = ticks(r.proc) - t0
+        ctx.check("closed", used < 15 and c.command("PING")[0] == b"+PONG\r\n", f"closed port used {used} ticks")
+        m = ctx.start_pulse(port=port)
+        mc = ctx.conn(m)
+        mc.command("SET", "late", "yes")
+        deadline = time.monotonic() + 8.0
+        up = False
+        while time.monotonic() < deadline:
+            if info_of(c).get("master_link_status") == "up" and c.command("GET", "late")[0] == b"$3\r\nyes\r\n":
+                up = True
+                break
+            time.sleep(0.05)
+        ctx.check("closed", up, "replica did not connect after the master started")
+        mc.close()
+    finally:
+        c.close()
+    # A name that does not resolve.
+    r2 = ctx.start_pulse()
+    c2 = ctx.conn(r2)
+    try:
+        expect_raw(c2, ("REPLICAOF", "no-such-master.invalid", "6379"), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(r2.proc)
+        time.sleep(0.4)
+        used = ticks(r2.proc) - t0
+        ctx.check("unresolved", used < 15 and c2.command("PING")[0] == b"+PONG\r\n" and
+                  info_of(c2).get("master_link_status") != "up", f"unresolved name used {used} ticks")
+    finally:
+        c2.close()
+    # Unreachable address with a short timeout.
+    r3 = ctx.start_pulse(extra_args=["--repl-timeout", "1"])
+    c3 = ctx.conn(r3)
+    try:
+        expect_raw(c3, ("REPLICAOF", "203.0.113.1", "6379"), b"+OK\r\n")
+        time.sleep(0.2)
+        t0 = ticks(r3.proc)
+        time.sleep(0.4)
+        used = ticks(r3.proc) - t0
+        ctx.check("unreachable", used < 15 and c3.command("PING")[0] == b"+PONG\r\n", f"unreachable address used {used} ticks")
+    finally:
+        c3.close()
+    # A listener that accepts and closes during the dial.
+    ls = socket.socket()
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(8)
+    ls.settimeout(0.1)
+    bad_port = ls.getsockname()[1]
+    stop = threading.Event()
+    def vanish():
+        while not stop.is_set():
+            try:
+                cs, _ = ls.accept()
+                cs.close()
+            except Exception:
+                pass
+    vt = threading.Thread(target=vanish, daemon=True)
+    vt.start()
+    r4 = ctx.start_pulse()
+    c4 = ctx.conn(r4)
+    try:
+        expect_raw(c4, ("REPLICAOF", "127.0.0.1", str(bad_port)), b"+OK\r\n")
+        time.sleep(0.2)
+        t0 = ticks(r4.proc)
+        time.sleep(0.4)
+        used = ticks(r4.proc) - t0
+        ctx.check("vanish", used < 15 and c4.command("PING")[0] == b"+PONG\r\n" and
+                  info_of(c4).get("master_link_status") != "up", f"vanishing master used {used} ticks")
+    finally:
+        c4.close()
+        stop.set()
+        vt.join(1)
+        ls.close()
+    # MIGRATE to closed, unresolved and unreachable targets returns promptly and leaves the key.
+    srv = ctx.start_pulse()
+    sc = ctx.conn(srv)
+    try:
+        expect_raw(sc, ("SET", "mk", "v"), b"+OK\r\n")
+        dead = free_port()
+        start = time.monotonic()
+        raw = sc.command("MIGRATE", "127.0.0.1", str(dead), "mk", "0", "1000")[0]
+        ctx.check("migrate", raw.startswith(b"-IOERR") and time.monotonic() - start < 3.0 and
+                  sc.command("GET", "mk")[0] == b"$1\r\nv\r\n" and sc.command("PING")[0] == b"+PONG\r\n", raw)
+        raw = sc.command("MIGRATE", "no-such-target.invalid", "6379", "mk", "0", "1000")[0]
+        ctx.check("migrate", raw.startswith(b"-IOERR") and sc.command("GET", "mk")[0] == b"$1\r\nv\r\n", raw)
+        raw = sc.command("MIGRATE", "203.0.113.1", "6379", "mk", "0", "100")[0]
+        ctx.check("migrate", raw.startswith(b"-IOERR") and sc.command("GET", "mk")[0] == b"$1\r\nv\r\n" and
+                  sc.command("PING")[0] == b"+PONG\r\n", raw)
+    finally:
+        sc.close()
+    # TLS replication to a closed port, then to a master that starts later.
+    files = tls_files(ctx)
+    tick = 0
+    ports = [0, 0, 0]
+    while 0 in ports:
+        p = free_port()
+        if p not in ports:
+            ports[ports.index(0)] = p
+    rport, rtls, mtls = ports
+    tr = ctx.start_pulse(port=rport, extra_args=tls_server_args(ctx, rtls, auth="no") + ["--tls-replication", "yes", "--repl-timeout", "1"])
+    tc = ctx.conn(tr)
+    try:
+        expect_raw(tc, ("REPLICAOF", "127.0.0.1", str(mtls)), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(tr.proc)
+        time.sleep(0.4)
+        used = ticks(tr.proc) - t0
+        ctx.check("tls", used < 15 and tc.command("PING")[0] == b"+PONG\r\n", f"TLS closed port used {used} ticks")
+        expect_raw(tc, ("REPLICAOF", "no-such-tls-master.invalid", str(mtls)), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(tr.proc)
+        time.sleep(0.4)
+        used = ticks(tr.proc) - t0
+        ctx.check("tls", used < 15 and tc.command("PING")[0] == b"+PONG\r\n", f"TLS unresolved name used {used} ticks")
+        expect_raw(tc, ("REPLICAOF", "203.0.113.1", str(mtls)), b"+OK\r\n")
+        time.sleep(0.2)
+        t0 = ticks(tr.proc)
+        time.sleep(0.4)
+        used = ticks(tr.proc) - t0
+        ctx.check("tls", used < 15 and tc.command("PING")[0] == b"+PONG\r\n", f"TLS unreachable address used {used} ticks")
+        expect_raw(tc, ("REPLICAOF", "127.0.0.1", str(mtls)), b"+OK\r\n")
+        tm = ctx.start_pulse(extra_args=tls_server_args(ctx, mtls, auth="no") + ["--tls-replication", "yes"])
+        tmc = ctx.conn(tm)
+        tmc.command("SET", "tlsdone", "1")
+        deadline = time.monotonic() + 10.0
+        ok = False
+        while time.monotonic() < deadline:
+            if info_of(tc).get("master_link_status") == "up" and tc.command("GET", "tlsdone")[0] == b"$1\r\n1\r\n":
+                ok = True
+                break
+            time.sleep(0.05)
+        ctx.check("tls", ok, "TLS replica did not connect after the master started")
+        tmc.close()
+    finally:
+        tc.close()
+
+
 @test("streamed_rdb_waits_ack", checks=("marker", "paused", "stream"), pulse_only=True, timeout=40, alone=True)
 def streamed_rdb_waits_ack(ctx):
     """A streamed RDB is followed by no command bytes until the replica's first ACK, as Redis expects."""

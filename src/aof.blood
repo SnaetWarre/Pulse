@@ -275,7 +275,7 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db, settings: Vec<(str, str)> = []) 
     }
     let about = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail named(e, path) }
     db.journal_aof_on = true
-    db.journal_aof_at = db.journal_end()
+    db.journal_aof_at = db.journal_visible_end()
     db.journal_aof_synced = db.journal_aof_at
     // A rewrite puts a new file in the place of this one, not of a link to it.
     (Aof { fd: std.os.into_raw(move fd), dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, whole: about.kind is .File }, dropped)
@@ -304,7 +304,7 @@ pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { 
         db.journal_aof_at = db.journal_base
         db.journal_aof_synced = db.journal_aof_at
     }
-    let end = db.journal_end()
+    let end = db.journal_visible_end()
     if end <= db.journal_aof_at { db.journal_trim(); return }
     if db.journal_aof_at < db.journal_base { db.journal_aof_at = db.journal_base }
     let data = db.journal_since(db.journal_aof_at)
@@ -387,7 +387,7 @@ pub fn Aof.rewrite(mut a: Aof, mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.o
     let _ = a.catch_up(a.end, 0)?
     ctx.db.journal_db = std.u64.MAX
     ctx.db.journal_aof_on = true
-    ctx.db.journal_aof_at = ctx.db.journal_end()
+    ctx.db.journal_aof_at = ctx.db.journal_visible_end()
     ctx.db.journal_aof_synced = ctx.db.journal_aof_at
     ctx.db.journal_trim()
 }

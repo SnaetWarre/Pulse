@@ -83,7 +83,9 @@ pub layer Live: Channels needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.
     }
 
     fn finish(fd: i32) -> u8 {
-        if wait_fd(fd, true, 0) != 1 { return 1 }
+        let ready = wait_fd(fd, true, 0)
+        if ready == 0 { return 1 }
+        if ready == 2 { return 0 }
         let f = std.os.from_raw(fd)
         let outcome: u8 = try {
             std.sys.Net.connect_finish(f)?
