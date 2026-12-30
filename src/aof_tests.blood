@@ -234,7 +234,7 @@ test "AOF.open creates an empty file and append writes nothing for an empty jour
             assert std.sys.Fs.exists(path)?
             assert std.sys.Fs.read(path)?.len() == 0
             Aof.append(mut aof, mut db)?
-            Aof.sync(mut aof)?
+            Aof.sync(mut aof, mut db)?
             assert std.sys.Fs.read(path)?.len() == 0
         }
         let db2 = new_db()
@@ -276,7 +276,7 @@ test "AOF replays strings, expiry, lists, hashes, deletes and binary data on reo
             let size_after: u64 = std.sys.Fs.read(path)?.len()
             Aof.append(mut aof, mut db)?
             assert std.sys.Fs.read(path)?.len() == size_after
-            Aof.sync(mut aof)?
+            Aof.sync(mut aof, mut db)?
         }
         let db2 = new_db()
         {
@@ -332,7 +332,7 @@ test "AOF replays FLUSHDB and the writes after it" {
             let _ = exec_all(mut db, req3(b"RPUSH", b"newlist", b"y"), now)
             let _ = exec_all(mut db, req4(b"HSET", b"newhash", b"f", b"v"), now)
             Aof.append(mut aof, mut db)?
-            Aof.sync(mut aof)?
+            Aof.sync(mut aof, mut db)?
         }
         let db2 = new_db()
         {
@@ -397,7 +397,7 @@ test "AOF cuts a crash tail at every byte offset and stays usable" {
                 db.journaling = true
                 let _ = exec_all(mut db, extra, 0)
                 Aof.append(mut aof, mut db)?
-                Aof.sync(mut aof)?
+                Aof.sync(mut aof, mut db)?
                 assert std.sys.Fs.read(path)?.len() == prev + extra_len
             }
             let db2 = new_db()
@@ -468,7 +468,7 @@ test "AOF replays a multi-chunk file with requests across chunk borders" {
             db1.journaling = true
             let _ = exec_all(mut db1, req3(b"SET", b"later", b"ok"), 0)
             Aof.append(mut aof, mut db1)?
-            Aof.sync(mut aof)?
+            Aof.sync(mut aof, mut db1)?
         }
         let db2 = new_db()
         {
@@ -509,7 +509,7 @@ test "AOF.append writes a large journal and releases its buffer past 1 MiB" {
             Aof.append(mut aof, mut db)?
             assert db.journal.len() == 0
             assert db.journal.cap() <= CHUNK
-            Aof.sync(mut aof)?
+            Aof.sync(mut aof, mut db)?
         }
         let db2 = new_db()
         {
@@ -567,7 +567,7 @@ test "AOF replay of SET with a past PXAT keeps the later INCR value" {
             let reply = exec_all(mut db, req2(b"INCR", b"k"), now)
             assert reply.view_of().eq(b":1\r\n")
             Aof.append(mut aof, mut db)?
-            Aof.sync(mut aof)?
+            Aof.sync(mut aof, mut db)?
         }
         let db2 = new_db()
         {

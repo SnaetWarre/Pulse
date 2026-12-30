@@ -121,7 +121,12 @@ fn stay(style: Style) needs { pulse.process.Sys } fails { std.sys.IoError } {
 pub fn write(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, style: Style) -> u64 needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
     stay(style)?
     let home = ctx.db.active
-    defer { let _ = ctx.db.use_db(home) }
+    let old_hide = ctx.db.hide_now
+    if ctx.db.replica && ctx.now_ms > 0 { ctx.db.hide_now = ctx.now_ms }
+    defer {
+        ctx.db.hide_now = old_hide
+        let _ = ctx.db.use_db(home)
+    }
     let s = Sink { out: Vec.with_capacity(CHUNK * 2), told: std.perf.now_ns() }
     s.out.push_bytes(b"REDIS0017")
     aux(mut s.out, b"redis-ver", b"8.12.2")

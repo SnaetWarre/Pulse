@@ -86,12 +86,11 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let n = queue.len()
     // CLIENT REPLY can be one of the commands, so each reply is for the mode at that moment.
     let skipped = ses.skip_replies > 0
-    let journal = pulse.cmd.journal_begin(ctx)
+    let journal = pulse.cmd.journal_begin(mut ctx)
     let rest = Rest { queue: move queue, skipped, silent: skipped || ses.reply_mode == 1, out: std.bytes.Bytes.new(), journal }
     let before = out.len()
     pulse.resp.array(mut out, n)
     ses.exec_len = n
-    ctx.scripts.mark = ctx.db.journal.len()
     run_rest(mut ctx, mut ses, move rest, now, mut out, before)
 }
 
@@ -180,7 +179,6 @@ pub fn go_on(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, now: i64, mut o
     let from = std.perf.now_ns()
     ses.in_exec = true
     let done = pulse.script.go_on(mut ctx, ses, mut part)
-    if rest.journal is .Some(_) { rest.journal = .Some(ctx.scripts.mark) }
     rest.spent += std.perf.now_ns().saturating_sub(from)
     if !done {
         ses.in_exec = false

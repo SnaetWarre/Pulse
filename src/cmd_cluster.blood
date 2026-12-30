@@ -1416,7 +1416,7 @@ fn flush_aof_now(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
     let ok = try {
         a.append(mut ctx.db)?
         ctx.save.log_size = a.end
-        a.sync()?
+        a.sync(mut ctx.db)?
         true
     } catch { _ => false }
     ctx.aof = .Some(a)

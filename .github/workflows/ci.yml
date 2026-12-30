@@ -82,6 +82,7 @@ jobs:
           --family strings,bitmaps,lists,blocking,hashes,sets,zsets,streams,array,vector,geo,hyperloglog,scripting
           --family keys,transactions,pubsub,client,server,cluster,command,config,acl,persistence,replication
 
+
   codecs:
     needs: [build, redis]
     runs-on: ubuntu-24.04

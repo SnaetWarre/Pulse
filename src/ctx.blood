@@ -118,6 +118,9 @@ pub struct Client {
     pub replica_link: bool = false
     /// This server's connection to its master (flags M).
     pub master_link: bool = false
+    /// Absolute journal position of this client's last write, and the replication offset it maps to.
+    pub woff_journal: u64 = 0
+    pub woff_repl: i64 = 0
 }
 
 pub const NO_COMMAND: u64 = 0xffff_ffff
@@ -253,6 +256,10 @@ pub struct Session {
     /// MULTI state.
     pub multi: bool = false
     pub multi_error: bool = false
+    /// A transaction received from the master stream, queued until EXEC.
+    pub master_tx: bool = false
+    pub master_tx_cmds: Vec<Vec<u8>> = []
+    pub master_tx_raw: std.bytes.Bytes = std.bytes.Bytes.new()
     /// CLIENT REPLY mode: 0 on, 1 off, 2 skip (with skip_left counting down).
     pub reply_mode: u8 = 0
     pub skip_replies: u64 = 0
@@ -1375,6 +1382,8 @@ pub fn Ctx.prop_i64(mut ctx: Ctx, x: i64) {
 /// Blocks `ses` until one of `keys` holds a value of type `kind` (see `Wait`), or `deadline_ms` passes
 /// (0 for never).
 pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, kind: Option<pulse.db.Kind>, deadline_ms: i64) {
+    // A hostile master must never be able to park the replica's link session in a blocking command.
+    if ses.from_master { return }
     ctx.db.news = true
     ses.blocked = true
     // It still has its place in the queue.

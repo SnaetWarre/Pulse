@@ -204,12 +204,20 @@ fn cmd_smismember(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: 
 /// Writes every member of set `id`. An intset is sorted.
 priv fn reply_all(ctx: pulse.ctx.Ctx, id: u32, mut out: std.bytes.Bytes) {
     let d = ctx.db.hashes.at[id].map
+    let hide = ctx.db.hide_now != 0 && d.has_expiries()
     if !ctx.db.hashes.at[id].ints {
-        for i in 0..d.len() { pulse.resp.bulk(mut out, d.at(i).0) }
+        for i in 0..d.len() {
+            let m = d.at(i).0
+            if !hide || !ctx.db.hash_field_expired(id, m) { pulse.resp.bulk(mut out, m) }
+        }
         return
     }
     let order: Vec<(i64, u64)> = Vec.with_capacity(d.len())
-    for i in 0..d.len() { order.push((pulse.cmd.parse_int(d.at(i).0) ?? 0i64, i)) }
+    for i in 0..d.len() {
+        let m = d.at(i).0
+        if hide && ctx.db.hash_field_expired(id, m) { continue }
+        order.push((pulse.cmd.parse_int(m) ?? 0i64, i))
+    }
     order.sort_unstable()
     for (_, i) in order { pulse.resp.bulk(mut out, d.at(i).0) }
 }
@@ -361,7 +369,7 @@ priv fn sources(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], from: u
     if once.len() == ids.len() { ids } else { once }
 }
 
-priv fn size(ctx: pulse.ctx.Ctx, id: u32) -> u64 { if id == MISSING { 0 } else { ctx.db.hashes.at[id].map.len() } }
+priv fn size(ctx: pulse.ctx.Ctx, id: u32) -> u64 { if id == MISSING { 0 } else { ctx.db.hash_live_len_id(id) } }
 
 /// Which members of set `id` are in one of the sets in `others`.
 priv fn marked(ctx: pulse.ctx.Ctx, id: u32, others: Vec<u32>) -> Vec<bool> {
@@ -370,9 +378,19 @@ priv fn marked(ctx: pulse.ctx.Ctx, id: u32, others: Vec<u32>) -> Vec<bool> {
     for _ in 0..d.len() { found.push(false) }
     for other in others {
         let o = ctx.db.hashes.at[other].map
-        for i in 0..o.len() { if d.index_hashed(o.at(i).0, o.hash_at(i)) is .Some(at) { found[at] = true } }
+        for i in 0..o.len() {
+            let m = o.at(i).0
+            let h = o.hash_at(i)
+            if ctx.db.hash_field_expired_hashed(other, m, h) { continue }
+            if d.index_hashed(m, h) is .Some(at) { found[at] = true }
+        }
     }
     found
+}
+
+fn member_in(ctx: pulse.ctx.Ctx, id: u32, m: [u8], h: u64) -> bool {
+    if ctx.db.hash_field_expired_hashed(id, m, h) { return false }
+    ctx.db.hashes.at[id].map.contains_hashed(m, h)
 }
 
 /// The members of the result, at most `limit` of them.
@@ -416,15 +434,16 @@ priv fn find(ctx: pulse.ctx.Ctx, ids: Vec<u32>, op: Op, limit: u64) -> Vec<Pick>
             if taken.len() > 0u64 && taken[i] { continue }
             let m = d.at(i).0
             let h = d.hash_at(i)
+            if ctx.db.hash_field_expired_hashed(id, m, h) { continue }
             let keep = true
             if gather {
                 keep = seen.set_hashed(m, b"", h)
             } else if taken.len() > 0u64 {
                 // Nothing left to ask.
             } else if op == .Union {
-                for x in 0..w { if ctx.db.hashes.at[walk[x]].map.contains_hashed(m, h) { keep = false; break } }
+                for x in 0..w { if member_in(ctx, walk[x], m, h) { keep = false; break } }
             } else {
-                for x in 0..probe.len() { steps += 1; if ctx.db.hashes.at[probe[x]].map.contains_hashed(m, h) != (op == .Inter) { keep = false; break } }
+                for x in 0..probe.len() { steps += 1; if member_in(ctx, probe[x], m, h) != (op == .Inter) { keep = false; break } }
             }
             if !keep { continue }
             picks.push(Pick { id, at: i.to_u32() })

@@ -158,6 +158,13 @@ fn debug(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     let sub = p.arg(buf, 1)
     let argc = p.argc()
     if argc == 2 && pulse.cmd.name_is(sub, "HELP") { return .Some(pulse.cmd.reply_lines(mut out, DEBUG_HELP[..])) }
+    if argc == 2 && (pulse.cmd.name_is(sub, "JOURNAL") || pulse.cmd.name_is(sub, "JOURNAL-VERIFY")) {
+        if ctx.db.journal_check() {
+            pulse.resp.simple(mut out, "OK")
+            return .Some(.Continue)
+        }
+        return .Some(pulse.cmd.fail_with(mut out, "ERR JOURNAL-INVARIANT-BROKEN"))
+    }
     if argc == 3 && pulse.cmd.name_is(sub, "SLEEP") {
         let seconds = pulse.num.parse_double(p.arg(buf, 2)) ?? 0.0
         if seconds > 0.0 { pulse.process.pause(if seconds > 1e9 { 1_000_000_000_000_000 } else { (seconds * 1e6).to_u64() }) }

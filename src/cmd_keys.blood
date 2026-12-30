@@ -312,7 +312,9 @@ priv fn sort_lookup(mut ctx: pulse.ctx.Ctx, pat: Pattern, elem: [u8], now: i64, 
     }
     let found = try { pulse.cmd_hash.look_hash(mut ctx, key, now)? } catch { pulse.db.WrongType { .. } => .None }
     let .Some(f) = found else { return .None }
-    ctx.db.hashes.at[f.id].map.get(pat.text[pat.arrow + 2..n])
+    let field = pat.text[pat.arrow + 2..n]
+    if ctx.db.hash_field_expired(f.id, field) { return .None }
+    ctx.db.hashes.at[f.id].map.get(field)
 }
 
 /// An element to sort. Its bytes are in one buffer, and what it sorts by with ALPHA in another.
