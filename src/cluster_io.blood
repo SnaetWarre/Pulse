@@ -1448,7 +1448,7 @@ fn start_voting(mut ctx: pulse.ctx.Ctx, manual_mode: u8, now: i64) -> bool needs
     ctx.cluster_io.election_due_ms = 0
     ctx.cluster.dirty = true
     // The epoch is on disk before the vote request leaves the process.
-    if !pulse.cluster.save(mut ctx) { clear_election(mut ctx); return false }
+    if !pulse.cluster.save_firm(mut ctx) { clear_election(mut ctx); return false }
     let base = make_frame(ctx, 5u16, false, false, [])
     let bits = if manual_mode > 0 { 0x0104u16 | FAILOVER_MANUAL_BIT } else { 0x0104u16 }
     let f = pulse.cluster_bus.Frame { flags2: bits, ..base }
@@ -1516,7 +1516,7 @@ fn handle_vote_request(mut ctx: pulse.ctx.Ctx, li: u64, sender_idx: u64, frame: 
     ctx.cluster.last_vote_epoch = frame.current_epoch
     ctx.cluster.dirty = true
     // The vote is stored and synced before the acknowledgement is sent.
-    if !pulse.cluster.save(mut ctx) { return }
+    if !pulse.cluster.save_firm(mut ctx) { return }
     ctx.cluster_io.vote_locks.push((master_id, now))
     let base = make_frame(ctx, 6u16, false, false, [])
     let f = pulse.cluster_bus.Frame { current_epoch: frame.current_epoch, flags2: 0x0104u16, ..base }

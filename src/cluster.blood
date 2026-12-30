@@ -451,8 +451,9 @@ pub fn State.config_text(st: State) -> str {
     b.to_str() ?? ""
 }
 
-/// Writes `text` to `path` through a temporary file, with fsync and rename.
-pub fn store(path: str, text: str, pid: i32) -> bool needs { std.sys.Fs } {
+/// Writes `text` to `path` through a temporary file, with fsync and rename. A power cut can bring the previous
+/// file back, unless `firm`.
+pub fn store(path: str, text: str, pid: i32, firm: bool) -> bool needs { std.sys.Fs } {
     if path.len == 0 { return false }
     let draft = "$path.tmp-$pid"
     let ok = try {
@@ -468,8 +469,8 @@ pub fn store(path: str, text: str, pid: i32) -> bool needs { std.sys.Fs } {
         true
     } catch { std.sys.IoError { .. } => false }
     if !renamed { std.sys.Fs.remove(draft) ?? (); return false }
-    let _ = try { pulse.snapshot.sync_dir(path)?; true } catch { std.sys.IoError { .. } => false }
-    true
+    if !firm { return true }
+    try { pulse.snapshot.sync_dir(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 // ---------------------------------------------------------------------------
@@ -845,14 +846,19 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } fails { pulse
         }
     }
     ctx.db.enable_slot_index()
-    let saved = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id)
+    let saved = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id, true)
     if !saved { ctx.log.push(b"CLUSTER failed to save nodes.conf") }
 }
 
 /// Saves nodes.conf if cluster mode is on.
-pub fn save(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
+pub fn save(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } { save_as(mut ctx, false) }
+
+/// Saves nodes.conf so that not even a power cut takes it back: for votes and their epochs.
+pub fn save_firm(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } { save_as(mut ctx, true) }
+
+fn save_as(mut ctx: pulse.ctx.Ctx, firm: bool) -> bool needs { std.sys.Fs } {
     if !ctx.cluster.on { return true }
-    let ok = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id)
+    let ok = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id, firm)
     if ok { ctx.cluster.dirty = false }
     ok
 }

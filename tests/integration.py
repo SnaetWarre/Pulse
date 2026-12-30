@@ -11794,6 +11794,102 @@ def cluster_bus_reconnect(ctx):
         p1.close()
 
 
+@test("cluster_slot_moves", checks=(
+    "exec", "keys", "asking", "nokey", "sort", "restart", "local", "down",
+), pulse_only=True, timeout=45, alone=True)
+def cluster_slot_moves(ctx):
+    """What a client and an operator see while slots move, checked against Redis 8.12.2."""
+    import binascii
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 2, "cmv")
+    a, b = conns
+    extra = []
+    tags = {}
+    for j in range(200000):
+        tags.setdefault(binascii.crc_hqx(b"%d" % j, 0) & 16383, "{%d}" % j)
+        if len(tags) == 16384:
+            break
+    def ok(c, *cmd):
+        got = c.command(*cmd)[0]
+        assert got == b"+OK\r\n", (cmd, got)
+    def asking(*cmd):
+        ok(b, "ASKING")
+        return b.command(*cmd)[0]
+    moved = lambda slot, i: f"-MOVED {slot} 127.0.0.1:{cports[i]}\r\n".encode()
+    tryagain = b"-TRYAGAIN Multiple keys request during rehashing of slot\r\n"
+    try:
+        ok(a, "CLUSTER", "MEET", "127.0.0.1", str(cports[1]), str(bports[1]))
+        _cluster2_wait_known(conns, ids)
+        ok(a, "CLUSTER", "ADDSLOTSRANGE", "0", "8191")
+        ok(b, "CLUSTER", "ADDSLOTSRANGE", "8192", "16383")
+        _cluster2_wait_state(conns, "ok")
+
+        # A transaction that was queued before its slot moved must not write here.
+        tx = ctx.conn(srvs[0], timeout=3.0)
+        extra.append(tx)
+        ok(tx, "MULTI")
+        tx.command("SET", tags[10] + "k", "1")
+        ok(a, "CLUSTER", "SETSLOT", "10", "NODE", ids[1])
+        got = tx.command("EXEC")[0], tx.command("EXEC")[0], a.command("DBSIZE")[0]
+        ctx.check("exec", got == (moved(10, 1), b"-ERR EXEC without MULTI\r\n", b":0\r\n"), got)
+
+        ok(a, "SET", tags[20] + "k", "1")
+        got = a.command("CLUSTER", "SETSLOT", "20", "NODE", ids[1])[0]
+        ctx.check("keys", got.startswith(b"-ERR Can't assign hashslot 20 to a different node") and
+                  a.command("GET", tags[20] + "k")[0] == reply_bulk(b"1"), got)
+
+        k = tags[30]
+        ok(a, "SET", k + "old", "v")
+        ok(b, "CLUSTER", "SETSLOT", "30", "IMPORTING", ids[0])
+        ok(a, "CLUSTER", "SETSLOT", "30", "MIGRATING", ids[1])
+        first = asking("MGET", k + "a", k + "b"), asking("MGET", k + "a", k + "a")
+        ok(b, "ASKING")
+        ok(b, "MULTI")
+        queued = [b.command("SET", k + x, x)[0] for x in "aa"]
+        done = b.command("EXEC")[0]
+        after = asking("MGET", k + "a", k + "a"), b.command("GET", k + "a")[0]
+        ctx.check("asking", first == (tryagain, b"*2\r\n$-1\r\n$-1\r\n") and queued == [b"+QUEUED\r\n"] * 2
+                  and done == b"*2\r\n+OK\r\n+OK\r\n" and after == (b"*2\r\n$1\r\na\r\n$1\r\na\r\n", moved(30, 0)),
+                  (first, queued, done, after))
+        # A key that expired since it was listed is not an error.
+        got = [a.command("MIGRATE", "127.0.0.1", str(cports[1]), k + x, "0", "2000")[0] for x in ("gone", "old")]
+        ctx.check("nokey", got == [b"+NOKEY\r\n", b"+OK\r\n"], got)
+        b.command("RPUSH", tags[9000] + "l", "x")
+        got = b.command("SORT", tags[9000] + "l", "BY", "*" + tags[9000])[0]
+        ctx.check("sort", got.startswith(b"-ERR BY option of SORT denied in Cluster mode"), got)
+
+        # DELSLOTS and FLUSHSLOTS change the view of one node only.
+        ok(a, "CLUSTER", "DELSLOTS", "40")
+        time.sleep(0.8)
+        there = _cluster2_info(b)
+        ctx.check("local", there["cluster_slots_assigned"] == 16384 and there["cluster_state"] == "ok", there)
+        ok(a, "CLUSTER", "ADDSLOTS", "40")
+        _cluster2_wait_state(conns, "ok")
+
+        # Without its peer this node can't serve keys, and a client that waits for one hears it.
+        bl = ctx.conn(srvs[0], timeout=8.0)
+        extra.append(bl)
+        bl.send(resp("BLPOP", tags[50] + "q", "0"))
+        time.sleep(0.2)
+        srvs[1].proc.kill()
+        srvs[1].proc.wait()
+        got = bl.read_reply_raw()[0]
+        ctx.check("down", got == b"-CLUSTERDOWN The cluster is down\r\n", got)
+        # The import goes on after a restart, with the keys that already came over.
+        again = ServerProc("pulse", cports[1], srvs[1].tmpdir, extra_args=srvs[1].extra_args)
+        ctx.servers.append(again)
+        again.start()
+        c = ctx.conn(again, timeout=3.0)
+        extra.append(c)
+        view = c.command("CLUSTER", "NODES")[0]
+        ctx.check("restart", f"[30-<-{ids[0]}]".encode() in view, view)
+    finally:
+        for c in conns + extra:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
 @test("cluster_demote_last_slot", checks=("demoted",), pulse_only=True, timeout=25, alone=True)
 def cluster_demote_last_slot(ctx):
     cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 3, "cdl", timeout_ms=1000)
@@ -11889,6 +11985,12 @@ def cluster_bus_security(ctx):
                 unknown_ok = False
         ctx.check("unknown", unknown_ok, (info, nodes_raw[:400]))
         meet_ok = senders[2].encode() in nodes_raw and b"handshake" in nodes_raw
+        # What it sends next changes nothing either, because it never answered at its own address.
+        send_bus(b"".join(_cluster_bus_frame(k, senders[2], cp + 500, bp, cepoch=maxe, epoch=maxe) for k in (2, 0, 1)))
+        time.sleep(0.1)
+        info = _cluster2_info(c)
+        meet_ok = (meet_ok and info.get("cluster_slots_assigned") == 16384 and info.get("cluster_current_epoch") == 1
+                   and c.command("GET", "key:000000000001")[0] == reply_bulk(b"value"))
         ctx.check("meet", meet_ok, nodes_raw[:400])
     finally:
         c.close()
@@ -12444,6 +12546,8 @@ def cluster_replica_migration(ctx):
         for i in range(3, 6):
             assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[i]), str(bports[i]))[0] == b"+OK\r\n"
         _cluster2_wait_known(conns, ids)
+        for i in (3, 4, 5):
+            assert conns[i].command("CONFIG", "SET", "cluster-allow-replica-migration", "no")[0] == b"+OK\r\n"
         for i, m in ((3, 0), (4, 0), (5, 2)):
             assert conns[i].command("CLUSTER", "REPLICATE", ids[m])[0] == b"+OK\r\n"
         def links_up():
@@ -12453,8 +12557,6 @@ def cluster_replica_migration(ctx):
             return True
         _cluster2_wait(links_up, 8, "replication links")
         _cluster2_wait_state(conns, "ok")
-        for i in (3, 4, 5):
-            assert conns[i].command("CONFIG", "SET", "cluster-allow-replica-migration", "no")[0] == b"+OK\r\n"
         time.sleep(1.5)
         def moved_ids():
             v = _cluster2_view(conns[2])
