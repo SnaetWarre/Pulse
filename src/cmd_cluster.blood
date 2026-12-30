@@ -1137,6 +1137,8 @@ fn syncslots(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parse
             ctx.cluster_io.write_fence = Vec.filled(pulse.cluster.SLOTS, 0u8)
         }
         ctx.cluster_io.write_fence_until_ms = now + ctx.config_u64(b"cluster-node-timeout").to_i64() * 4
+        ctx.cluster.fast_ok = false
+        ctx.cluster.fast_dirty = true
         for r in ranges {
             let s = r.0
             while s <= r.1 {
@@ -1188,6 +1190,8 @@ fn syncslots(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parse
             }
         }
         ctx.cluster_io.write_fence_until_ms = 0
+        ctx.cluster.fast_ok = false
+        ctx.cluster.fast_dirty = true
         let task_id = pulse.ctx.bytes_to_str(p.arg(buf, 3))
         let dest_id = pulse.ctx.bytes_to_str(p.arg(buf, 4))
         let dest_epoch = (pulse.cmd.parse_int(p.arg(buf, 5)) ?? 0).to_u64()

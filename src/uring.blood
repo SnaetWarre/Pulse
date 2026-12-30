@@ -84,6 +84,7 @@ priv fn serve_uring(
         ctx.now_ms = now_ms
         ctx.db.set_clock(now_ms)
         ctx.now_us = wall_ns / 1000
+        if ctx.cluster.on { pulse.cluster_io.refresh_fast(mut ctx) }
 
         if !ctx.scripts.busy && (ctx.evicting || now_ns >= next_sweep) { ctx.tend_memory() }
         let tick = now_ns >= next_sweep

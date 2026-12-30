@@ -64,6 +64,27 @@ fn allow(mut ctx: pulse.ctx.Ctx, slot: u16) -> bool {
     true
 }
 
+/// Fast gate for a plain command whose key is in a quiet slot owned by this master.
+/// Any other case returns false and takes the ordinary checked path.
+@inline(always)
+pub fn fast_route(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, now: i64) -> bool {
+    ctx.db.prep_valid = false
+    if !ctx.cluster.fast_ok || ses.asking { return false }
+    if id != pulse.table.C_GET && id != pulse.table.C_SET && id != pulse.table.C_INCR { return false }
+    let key = p.arg(buf, 1)
+    let slot = if ctx.db.prepare_fast(key, now) is .Some(stored) { stored } else { pulse.crc.key_slot(key) }
+    let w = slot.to_u64()
+    if (ctx.cluster.fast_bits[w >> 6u64] & (1u64 << (w & 63u64))) == 0u64 {
+        ctx.db.prep_valid = false
+        return false
+    }
+    if ctx.cluster.stats_mode != 0u8 {
+        ctx.cluster.routed_slot = slot
+        ctx.cluster.routed_has = true
+    }
+    true
+}
+
 /// Checks the cluster state and slot of a command with keys. Writes the reply into `out`.
 /// Returns true when the command may run.
 pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, mut out: std.bytes.Bytes) -> bool {

@@ -232,7 +232,7 @@ pub const ROLE_REPLICA: u8 = 1
 
 fn refresh_plain_ok(mut ctx: pulse.ctx.Ctx) {
     ctx.repl.plain_ok = ctx.repl.role == ROLE_MASTER && !ctx.repl.readonly && ctx.repl.min_replicas == 0
-        && !ctx.db.journaling && !ctx.db.replica && !ctx.cluster.on
+        && !ctx.db.journaling && !ctx.db.replica
 }
 
 pub fn refresh_gates(mut ctx: pulse.ctx.Ctx) {

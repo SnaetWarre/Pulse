@@ -464,6 +464,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
         ctx.now_ms = now_ms
         ctx.db.set_clock(now_ms)
         ctx.now_us = wall_ns / 1000
+        if ctx.cluster.on { pulse.cluster_io.refresh_fast(mut ctx) }
         send_list.clear()
         closed_batch.clear()
 

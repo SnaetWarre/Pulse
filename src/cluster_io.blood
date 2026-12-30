@@ -1340,6 +1340,29 @@ pub fn majority_healthy(ctx: pulse.ctx.Ctx) -> bool {
     mut_ok >= (mut_total + 1) / 2 + 1
 }
 
+/// Refreshes the cached fast local-slot bitset and global fast gate for the next requests.
+pub fn refresh_fast(mut ctx: pulse.ctx.Ctx) {
+    if !ctx.cluster.on { return }
+    let master = ctx.cluster.nodes.len() > 0 && ctx.cluster.nodes[0].is_master()
+    ctx.cluster.fast_ok = master && ctx.cluster.state_ok && majority_healthy(ctx)
+    if !ctx.cluster.fast_dirty { return }
+    let words = (pulse.cluster.SLOTS + 63u64) / 64u64
+    if ctx.cluster.fast_bits.len() != words { ctx.cluster.fast_bits = Vec.filled(words, 0u64) }
+    let w: u64 = 0u64
+    while w < words { ctx.cluster.fast_bits[w] = 0u64; w += 1u64 }
+    let fenced = ctx.cluster_io.write_fence.len() == pulse.cluster.SLOTS
+    let s: u64 = 0u64
+    while s < pulse.cluster.SLOTS {
+        if ctx.cluster.owners[s] == 0u16 && ctx.cluster.migrating[s] == pulse.cluster.NONE
+            && ctx.cluster.importing[s] == pulse.cluster.NONE
+            && (!fenced || ctx.cluster_io.write_fence[s] == 0) {
+            ctx.cluster.fast_bits[s >> 6u64] = ctx.cluster.fast_bits[s >> 6u64] | (1u64 << (s & 63u64))
+        }
+        s += 1u64
+    }
+    ctx.cluster.fast_dirty = false
+}
+
 fn process_gossip(mut ctx: pulse.ctx.Ctx, sender_idx: u64, frame: pulse.cluster_bus.Frame, now: i64) -> bool {
     let changed = false
     let sender_master = sender_idx < ctx.cluster.nodes.len() && ctx.cluster.nodes[sender_idx].is_master()
@@ -1989,6 +2012,7 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
         && now >= ctx.cluster_io.write_fence_until_ms {
         ctx.cluster_io.write_fence = Vec.filled(pulse.cluster.SLOTS, 0u8)
         ctx.cluster_io.write_fence_until_ms = 0
+        ctx.cluster.fast_dirty = true
     }
     let timeout = timeout_ms(ctx)
     let mut_kept_reports: Vec<(str, bool, i64)> = []

@@ -639,6 +639,7 @@ fn put_early(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, before: u64) {
 
 /// The path for everything but a plain command from a client in no special state.
 fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, top: Option<u64>) -> Action {
+    ctx.db.prep_valid = false
     let before = out.len()
     let skipped = ses.skip_replies > 0
     let silent = ses.reply_mode == 1 || skipped
@@ -727,12 +728,18 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
     let top = p.command(buf)
     if top is .Some(id) {
         let span = pulse.table.SPAN[id].to_u64()
-        if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 && !ctx.db.over() {
+        if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 && !ctx.db.over()
+            && (!ctx.cluster.on || pulse.cluster_route.fast_route(mut ctx, ses, p, buf, id, now)) {
             ses.last_cmd = id
             // A large command doesn't hide behind small ones of the same kind.
             if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
             let from = out.len()
+            let fast_mark = ctx.cluster.routed_has
+            let started = if fast_mark { std.perf.now_ns() } else { 0 }
             let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+            if fast_mark {
+                pulse.cluster_route.record_stats(mut ctx, p, p.pos.wrapping_sub(p.start), out.len().wrapping_sub(from), std.perf.now_ns().saturating_sub(started))
+            }
             pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
             return act
         }

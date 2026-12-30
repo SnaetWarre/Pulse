@@ -105,6 +105,11 @@ pub struct State {
     pub stats_mode: u8 = 0
     pub routed_has: bool = false
     pub routed_slot: u16 = 0
+    /// Slots owned by self with no migration annotation or write fence.
+    pub fast_bits: Vec<u64> = []
+    pub fast_dirty: bool = true
+    /// All checks a normal local command needs: master, healthy state and majority.
+    pub fast_ok: bool = false
     pub secret: str = ""
 }
 
@@ -125,6 +130,8 @@ pub fn State.init_slots(mut st: State) {
     st.slot_net_out = Vec.filled(SLOTS, 0u64)
     st.stats_sent = Vec.filled(STAT_KINDS, 0u64)
     st.stats_recv = Vec.filled(STAT_KINDS, 0u64)
+    let words = (SLOTS + 63u64) / 64u64
+    if st.fast_bits.len() != words { st.fast_bits = Vec.filled(words, 0u64) }
 }
 
 /// Rebuilds the per-node slot counts from `owners`.
@@ -152,6 +159,8 @@ pub fn State.set_owner(mut st: State, slot: u64, owner: u16) {
         if ni < st.owner_counts.len() { st.owner_counts[ni] += 1 }
     }
     st.owners[slot] = owner
+    st.fast_dirty = true
+    st.fast_ok = false
 }
 
 pub fn State.node_index(st: State, id: [u8]) -> Option<u64> {
@@ -274,6 +283,8 @@ pub fn State.refresh_state(mut st: State, now_ms: i64) {
     st.cluster_size = masters
     st.state_ok = assigned == SLOTS && ok == SLOTS
     st.state_at_ms = now_ms
+    st.fast_dirty = true
+    st.fast_ok = false
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +826,8 @@ pub fn save(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
 /// Refreshes the cached fields after a cluster setting changed.
 pub fn config_changed(mut ctx: pulse.ctx.Ctx, name: [u8], value: str) {
     if !ctx.cluster.on { return }
+    ctx.cluster.fast_ok = false
+    ctx.cluster.fast_dirty = true
     if pulse.ctx.eq_ci(name, "cluster-node-timeout") {
         let n = pulse.cmd.parse_int(std.bytes.of_str(value)) ?? 0
         ctx.cluster.node_timeout_ms = if n > 0 { n } else { 15000 }
