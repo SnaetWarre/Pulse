@@ -9909,6 +9909,73 @@ def streamed_rdb_waits_ack(ctx):
         mc.close()
 
 
+@test("full_sync_child_dies", checks=("early", "marker", "cut", "alive", "freed", "again"), pulse_only=True, timeout=50, alone=True)
+def full_sync_child_dies(ctx):
+    """The snapshot goes out while it is being written. When that stops halfway, the replica never sees the end."""
+    master = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    mc = ctx.conn(master)
+    s = None
+    try:
+        for i in range(40):
+            mc.command("SET", f"big{i}", os.urandom(3_000_000))
+        s = socket.create_connection((master.host, master.port), timeout=5)
+        s.sendall(enc("REPLCONF", "capa", "eof", "capa", "psync2") + enc("PSYNC", "?", "-1"))
+        pid = master.proc.pid
+        kids = []
+
+        def child():
+            with open(f"/proc/{pid}/task/{pid}/children") as f:
+                kids[:] = f.read().split()
+            return kids
+
+        wait_until(child)
+        time.sleep(0.05)
+        os.kill(int(kids[0]), signal.SIGSTOP)
+        got = b""
+        s.settimeout(1.0)
+        try:
+            while True:
+                chunk = s.recv(1 << 20)
+                if not chunk:
+                    break
+                got += chunk
+        except socket.timeout:
+            pass
+        ctx.check("early", b"$EOF:" in got and b"REDIS00" in got, "nothing was sent before the snapshot was complete")
+        marker = got[got.index(b"$EOF:") + 5:][:40]
+        ctx.check("marker", got.count(marker) == 1, "the marker came before the end")
+        expect_raw(mc, ("SET", "during", "1"), b"+OK\r\n")
+        os.kill(int(kids[0]), signal.SIGKILL)
+        s.settimeout(5.0)
+        tail = b""
+        try:
+            while chunk := s.recv(1 << 20):
+                tail += chunk
+        except ConnectionResetError:
+            pass
+        ctx.check("cut", marker not in tail, "the marker was sent for a broken snapshot")
+        ctx.check("alive", mc.command("PING")[0] == b"+PONG\r\n" and mc.command("DEBUG", "JOURNAL")[0] == b"+OK\r\n")
+        replica = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+        with ctx.conn(replica) as rc:
+            rc.command("REPLICAOF", master.host, str(master.port))
+            _wait_get(rc, "during", "1", 20.0)
+            expect_raw(mc, ("SET", "after", "1"), b"+OK\r\n")
+            _wait_get(rc, "after", "1")
+            ctx.check("again", rc.command("DEBUG", "DIGEST")[0] == mc.command("DEBUG", "DIGEST")[0])
+
+            def held(srv):
+                links = [os.path.join(f"/proc/{srv.proc.pid}/fd", n) for n in os.listdir(f"/proc/{srv.proc.pid}/fd")]
+                return [t for t in (os.readlink(x) for x in links if os.path.islink(x)) if "temp-" in t]
+
+            wait_until(lambda: not held(master) and not held(replica))
+            left = [n for x in (master, replica) for n in os.listdir(x.tmpdir) if n.startswith("temp-")]
+            ctx.check("freed", not left, left)
+    finally:
+        if s is not None:
+            s.close()
+        mc.close()
+
+
 @test(
     "vector_sets",
     checks=("vadd", "card", "dim", "mem", "scores", "attrs", "filter", "range", "dump", "expire", "copy"),

@@ -260,7 +260,7 @@ priv fn repl_drain_outputs(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut lis
         }
         if fd < 0 || fd.to_u64() >= conns.len() || conns[fd.to_u64()].fd != fd { i += 1; continue }
         let idx = fd.to_u64()
-        let left = ctx.repl.peers[i].pending.len() - ctx.repl.peers[i].pending_at
+        let left = ctx.repl.peers[i].pending.len()
         let buffered = unsent(ctx, conns[idx]) + left
         if pulse.repl.peer_over_limit(mut ctx, i, buffered, now) {
             ctx.bounds.cut_output += 1

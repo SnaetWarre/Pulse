@@ -202,3 +202,33 @@ test "a hostile master cannot block or redirect a replica" {
     assert ctx.db.find(b"k", now) is .Some(_)
 }
 
+
+test "the stream that waits for a replica comes out as it went in" (seed: u64) {
+    let q = Queue {}
+    let rng = seed | 1
+    let (put, got): (u64, u64) = (0, 0)
+    let out = std.bytes.Bytes.new()
+    for turn in 0..400u64 {
+        rng ^= rng << 13
+        rng ^= rng >> 7
+        rng ^= rng << 17
+        // Now and then more than a block at once.
+        let n = if turn % 97 == 5 { BLOCK + rng % 5000 } else { rng % 40_000 }
+        let data: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { data.push(((put + i) % 251).to_u8()) }
+        q.push(data)
+        put += n
+        out.clear()
+        // It falls behind, and then catches up.
+        let room = if turn < 200 { rng % 20_000 } else { rng % 200_000 }
+        let moved = q.take(room, mut out)
+        assert moved == out.len() && moved <= room
+        for i in 0..moved { assert out.view_of()[i] == ((got + i) % 251).to_u8() }
+        got += moved
+        assert q.len() == put - got
+        assert q.size() >= q.len()
+    }
+    out.clear()
+    got += q.take(std.u64.MAX, mut out)
+    assert got == put && q.len() == 0 && q.size() <= BLOCK * 2
+}
