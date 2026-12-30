@@ -1,0 +1,91 @@
+namespace pulse.regex
+
+/// What matches in Redis, and what doesn't, for each pattern.
+priv struct Case {
+    pattern: str
+    yes: Vec<str> = []
+    no: Vec<str> = []
+}
+
+test "patterns match what they match in Redis" {
+    let cases: Vec<Case> = [
+        Case { pattern: "a(b|c)d", yes: ["abd", "xacdx"], no: ["ad", "abcd"] },
+        Case { pattern: "^a.c$$", yes: ["abc", "a\nc"], no: ["abcd", "xabc"] },
+        Case { pattern: "a{2,3}b", yes: ["aab", "aaaab"], no: ["ab"] },
+        Case { pattern: "^a{,2}$$", yes: ["", "a", "aa"], no: ["aaa"] },
+        Case { pattern: "[^a-c]", yes: ["d", "ad"], no: ["", "abc"] },
+        Case { pattern: "[]a]+x", yes: ["]ax"], no: ["x"] },
+        Case { pattern: "\\d+\\s\\w", yes: ["12 a"], no: ["12a"] },
+        Case { pattern: "\\bfoo\\b", yes: ["a foo b", "foo"], no: ["food"] },
+        Case { pattern: "\\<oo", yes: ["oops"], no: ["foo"] },
+        Case { pattern: "\\Qa.b\\E", yes: ["xa.b"], no: ["aab"] },
+        Case { pattern: "(?i)ab|c", yes: ["AB", "C"], no: ["d"] },
+        Case { pattern: "a(?i)b|c", yes: ["aB", "aC"], no: ["Ab", "c"] },
+        Case { pattern: "(?i:a)b", yes: ["Ab"], no: ["AB"] },
+        Case { pattern: "(?n)^b", yes: ["b"], no: ["a\nb"] },
+        Case { pattern: "^b", yes: ["b"], no: ["a\nb"] },
+        // With this flag only `.` leaves out a newline.
+        Case { pattern: "(?n)^a.b", yes: ["a-b"], no: ["a\nb"] },
+        Case { pattern: "(?n)^a[^x]b", yes: ["a\nb"], no: ["axb"] },
+        Case { pattern: "(?n)^a\\Wb", yes: ["a\nb"], no: ["axb"] },
+        // Matching nothing keeps the condition that comes with it.
+        Case { pattern: "(^)?b", yes: ["b"], no: ["ab"] },
+        Case { pattern: "(^x|)b", yes: ["b", "ab"] },
+        Case { pattern: "*a", yes: ["a"], no: ["b"] },
+        Case { pattern: "a)", yes: ["a)"], no: ["a"] },
+        Case { pattern: "a|", yes: ["", "b"] },
+        Case { pattern: "(a|b)*c(d+e?){2}f", yes: ["ababcdedf", "cddf"], no: ["cdf"] },
+        Case { pattern: "a*?b??c", yes: ["c", "aabc"], no: ["ab"] },
+        Case { pattern: "\\x41\\x{42}", yes: ["AB"], no: ["ab"] },
+        Case { pattern: "\\x{100}", no: ["a", ""] },
+        Case { pattern: "[[:upper:][:digit:]]x", yes: ["Ax", "1x"], no: ["ax"] },
+        Case { pattern: "x(?#any)y", yes: ["xy"], no: ["x"] },
+    ]
+    for c in cases {
+        let x = compile(std.bytes.of_str(c.pattern), false)?
+        let room: u64 = 10_000
+        for t in c.yes { assert x.find(std.bytes.of_str(t), mut room) == .Some(true) }
+        for t in c.no { assert x.find(std.bytes.of_str(t), mut room) == .Some(false) }
+    }
+}
+
+priv fn refusal(pattern: str) -> str {
+    try { let _ = compile(std.bytes.of_str(pattern), false)?; "" } catch { Bad { why } => pulse.ctx.bytes_to_str(why.text()) }
+}
+
+test "bad patterns get the error of Redis" {
+    for (pattern, want) in [
+        ("(a", "Missing ')'"), ("[a", "Missing ']'"), ("a{1", "Missing '}'"), ("a{x}", "Invalid contents of {}"), ("a{2,1}", "Invalid contents of {}"),
+        ("a**", "Invalid use of repetition operators"), ("a\\", "Trailing backslash"), ("[[:foo:]]", "Unknown character class name"), ("[[.a.]]", "Unknown collating element"),
+        ("[b-a]", "Invalid character range"), ("a{256}", "Maximum repetition in {} larger than 255"), ("a\\2", "Invalid back reference"), ("(?=a)", "Invalid regexp"),
+        // These would take more memory than a pattern may. The second kills Redis.
+        ("((a{255}){255}){9}", "Out of memory"), ("((a{0,255}){0,255}){0,255}", "Out of memory"),
+        // How many mistakes a match may have is not supported.
+        ("a{~1}", "Invalid contents of {}"),
+    ] { assert refusal(pattern) == want }
+    let deep: str = ""
+    for _ in 0u64..2000 { deep.push("(") }
+    assert refusal(deep) == "Out of memory"
+    assert compile(b"(a)\\1", false)?.refers
+}
+
+test "case is ignored in letters, sets and classes" {
+    let room: u64 = 10_000
+    for (pattern, text, want) in [("aB", "Ab", true), ("[a-c]x", "BX", true), ("[^a]", "A", false), ("[[:upper:]]", "a", true)] {
+        let x = compile(std.bytes.of_str(pattern), true)?
+        assert x.find(std.bytes.of_str(text), mut room) == .Some(want)
+    }
+}
+
+test "a text for which a pattern needs ever new states ends in time" {
+    // Which of the last 20 bytes was an `a` takes a million states.
+    let x = compile(b"a.{20}c", false)?
+    let text: Vec<u8> = []
+    let r: u64 = 12345
+    for _ in 0u64..100_000 { r = r.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1); text.push_byte(if r >> 40 & 1 == 1 { 'a' } else { 'b' }) }
+    let room: u64 = 100_000_000
+    assert x.find(text, mut room) == .Some(false)
+    room = 1000
+    let y = compile(b"a.{20}c", false)?
+    assert y.find(text, mut room) is .None
+}

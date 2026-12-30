@@ -1,0 +1,769 @@
+/// The array type: values by index, from 0 to 2^64 - 2, where gaps take no memory.
+///
+/// The indexes are cut in slices of a power of two (`array-slice-size`), and only slices with a value
+/// exist. They sit in chunks, so that adding one in the middle moves little. A slice holds its values
+/// one after the other from the time that a third of a stretch of it is in use until less than a quarter
+/// is, and otherwise as pairs of an offset and a value, in order. So a value costs 8 to 32 bytes besides
+/// a long text.
+///
+/// `ARINFO` tells how Redis arranges the same values. Its numbers depend on the order in which they
+/// came, so each slice also keeps what Redis would have: whether it is dense, and how wide.
+namespace pulse.array
+
+/// The last index there is.
+pub const LAST: u64 = 18_446_744_073_709_551_614
+/// No index.
+pub const NONE: u64 = 18_446_744_073_709_551_615
+
+/// The settings that decide how Redis arranges a slice, and the size of slices in a new array.
+@derive(Copy)
+pub struct Shape {
+    pub slice: u64 = 4096
+    /// A dense slice with this many values turns sparse.
+    pub kmin: u64 = 5
+    /// A sparse slice has at most this many values.
+    pub kmax: u64 = 10
+}
+
+/// A chunk is split when it has more slices.
+priv const CHUNK: u64 = 256
+/// Redis keeps so many slices in one table. Beyond them it has a table of tables.
+priv const FLAT_DIR: u64 = 2048
+
+/// A value is one word. The low byte says what the rest is: 0 for no value, 1 to 8 for a text of up to
+/// seven bytes, `INT` for an integer, `SHORT` for the place of a text in `Texts.packed`, or `LONG` for
+/// its place in `Texts.long`.
+priv const INT: u64 = 9
+priv const SHORT: u64 = 10
+priv const LONG: u64 = 11
+/// The longest text in `Texts.packed`.
+priv const PACKED: u64 = 255
+/// Integers from `-INT_MAX - 1` to `INT_MAX` fit a word.
+priv const INT_MAX: i64 = 36_028_797_018_963_967
+
+/// The texts of a slice that don't fit a word.
+priv struct Texts {
+    /// Each one after a byte with its length.
+    packed: Vec<u8> = []
+    /// Bytes of `packed` that belong to no value any more.
+    waste: u64 = 0
+    long: Vec<Vec<u8>> = []
+    free: Vec<u32> = []
+    /// What the buffers of `long` take.
+    held: u64 = 0
+}
+
+struct Slice {
+    id: u64
+    /// Where the stretch begins and how wide it is, if Redis has this slice as a dense one. `wide` is 0
+    /// for a sparse one, and `start` its room for values.
+    start: u32 = 0
+    wide: u32 = 0
+    n: u32 = 0
+    /// `words` has a word for each place in the stretch. Otherwise it has pairs.
+    flat: bool = false
+    words: Vec<u64> = []
+    /// Empty until a value needs it.
+    texts: Vec<Texts> = []
+}
+
+struct Chunk {
+    slices: Vec<Slice> = []
+}
+
+pub struct Array {
+    /// None of them is empty.
+    chunks: Vec<Chunk> = []
+    count: u64 = 0
+    /// The index that ARINSERT or ARRING used last, or `NONE`.
+    pub last: u64 = NONE
+    slice: u64
+    /// How many places Redis's table of slices has, and whether it is one of tables.
+    dir: u64 = 1
+    nested: bool = false
+    /// How many of the inner tables have a slice.
+    tables: u64 = 0
+    /// What the slices take, without the vector of chunks.
+    held: u64 = 0
+    /// How much of `Db.held` is this value's.
+    pub counted: u64 = 0
+}
+
+/// The place of a value. Good until the array changes.
+@derive(Copy)
+pub struct At {
+    pub index: u64
+    chunk: u64
+    slice: u64
+    /// Which word of the slice.
+    word: u64
+}
+
+pub fn Array.new(shape: Shape) -> Array { Array { slice: shape.slice } }
+
+/// How many values there are.
+@inline(always)
+pub fn Array.count(a: Array) -> u64 { a.count }
+
+@inline(always)
+pub fn Array.slice_size(a: Array) -> u64 { a.slice }
+
+/// The memory that the array takes without the struct itself.
+pub fn Array.size(a: Array) -> u64 { a.held + pulse.dict.block_size(a.chunks.cap() * std.mem.size_of<Chunk>()) }
+
+/// The smallest power of two that is at least `n`, and at least `low`, which must be one.
+priv fn power(n: u64, low: u64) -> u64 {
+    let p = low
+    while p < n { p *= 2 }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+pub fn Slice.size(s: Slice) -> u64 {
+    let sum = std.mem.size_of<Slice>() + pulse.dict.block_size(s.words.cap() * 8)
+    if s.texts.len() == 0 { return sum }
+    let t = s.texts[0]
+    sum + pulse.dict.block_size(std.mem.size_of<Texts>()) + pulse.dict.block_size(t.packed.cap()) + pulse.dict.block_size(t.long.cap() * std.mem.size_of<Vec<u8>>())
+        + pulse.dict.block_size(t.free.cap() * 4) + t.held
+}
+
+/// The word for `v`, whose text goes to `s.texts` if it is long.
+priv fn Slice.pack(mut s: Slice, v: [u8]) -> u64 {
+    let n = v.len()
+    if n <= 7 {
+        let w = n + 1
+        for i in 0..n { w |= v[i].to_u64() << (8 * (i + 1)) }
+        return w
+    }
+    if n <= 18 && pulse.cmd.parse_int(v) is .Some(x) {
+        if x <= INT_MAX && x >= -INT_MAX - 1 { return x.to_u64() << 8 | INT }
+    }
+    if s.texts.len() == 0 { s.texts = [Texts {}] }
+    if n <= PACKED {
+        let at = s.texts[0].packed.len()
+        s.texts[0].packed.push_byte(n.to_u8())
+        s.texts[0].packed.push_bytes(v)
+        return at << 8 | SHORT
+    }
+    let text: Vec<u8> = Vec.with_capacity(n)
+    text.push_bytes(v)
+    s.texts[0].held += pulse.dict.block_size(text.cap())
+    if s.texts[0].free.try_pop() is .Some(i) {
+        s.texts[0].long[i] = move text
+        return i.to_u64() << 8 | LONG
+    }
+    s.texts[0].long.push(move text)
+    (s.texts[0].long.len() - 1) << 8 | LONG
+}
+
+/// Frees what word `w` stands for, which must be gone from `words`.
+priv fn Slice.unpack(mut s: Slice, w: u64) {
+    let kind = w & 255
+    if kind == SHORT {
+        s.texts[0].waste += 1 + s.texts[0].packed[w >> 8].to_u64()
+        if s.texts[0].waste > 64 && s.texts[0].waste > s.texts[0].packed.len() / 2 { s.tidy() }
+    } else if kind == LONG {
+        let i = w >> 8
+        s.texts[0].held -= pulse.dict.block_size(s.texts[0].long[i].cap())
+        s.texts[0].long[i] = []
+        s.texts[0].free.push(i.to_u32())
+        if s.texts[0].free.len() == s.texts[0].long.len() { s.texts[0].long = []; s.texts[0].free = [] }
+    }
+}
+
+/// Writes the packed texts again without gaps.
+priv fn Slice.tidy(mut s: Slice) {
+    let packed: Vec<u8> = Vec.with_capacity(s.texts[0].packed.len() - s.texts[0].waste)
+    let i: u64 = if s.flat { 0 } else { 1 }
+    while i < s.words.len() {
+        let w = s.words[i]
+        if w & 255 == SHORT {
+            let from = w >> 8
+            let n = s.texts[0].packed[from].to_u64()
+            s.words[i] = packed.len() << 8 | SHORT
+            packed.push_bytes(s.texts[0].packed.view_of()[from..from + 1 + n])
+        }
+        i += if s.flat { 1 } else { 2 }
+    }
+    s.texts[0].packed = move packed
+    s.texts[0].waste = 0
+}
+
+/// The value at `at`. One that is not kept as text is written to `scratch`.
+@inline(always)
+pub fn Array.value(a: Array, at: At, mut scratch: Vec<u8>) -> [u8] from { a, scratch } {
+    let slices = a.chunks[at.chunk].slices.view_of()
+    let w = slices[at.slice].words[at.word]
+    let kind = w & 255
+    if kind == SHORT {
+        let packed = slices[at.slice].texts[0].packed.view_of()
+        let from = w >> 8
+        return packed[from + 1..from + 1 + packed[from].to_u64()]
+    }
+    if kind == LONG { return slices[at.slice].texts[0].long[w >> 8].view_of() }
+    scratch.clear()
+    if kind == INT { scratch.push_i64(w.to_i64() >> 8); return scratch.view_of() }
+    for i in 1..kind { scratch.push_byte((w >> (8 * i) & 255).to_u8()) }
+    scratch.view_of()
+}
+
+/// The integer at `at`, if it is one that fits a word. Short ones are kept as text.
+@inline(always)
+pub fn Array.int(a: Array, at: At) -> Option<i64> {
+    let w = a.chunks[at.chunk].slices[at.slice].words[at.word]
+    let kind = w & 255
+    if kind == INT { return .Some(w.to_i64() >> 8) }
+    if kind < 2 || kind > INT { return .None }
+    let left = w >> 8
+    let neg = left & 255 == 45
+    if neg { left >>= 8 }
+    // `0` alone is one. `-`, `-0` and `05` are texts.
+    if left & 255 == 48 { return if kind == 2 { .Some(0) } else { .None } }
+    if left == 0 { return .None }
+    let x: i64 = 0
+    for _ in (if neg { 2u64 } else { 1 })..kind {
+        let d = left & 255
+        if d < 48 || d > 57 { return .None }
+        x = x * 10 + (d - 48).to_i64()
+        left >>= 8
+    }
+    .Some(if neg { -x } else { x })
+}
+
+// ---------------------------------------------------------------------------
+// Slices
+
+/// The first pair whose offset is at least `off`, or how many there are.
+priv fn Slice.pair(s: Slice, off: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.words.len() / 2
+    if hi > 0 && s.words[hi * 2 - 2] < off { return hi }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.words[mid * 2] < off { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Which word has the value at `off`.
+@inline(always)
+priv fn Slice.find(s: Slice, off: u64) -> Option<u64> {
+    if s.flat {
+        let from = s.start.to_u64()
+        if off < from || off - from >= s.words.len() || s.words[off - from] == 0 { return .None }
+        return .Some(off - from)
+    }
+    let j = s.pair(off)
+    if j * 2 < s.words.len() && s.words[j * 2] == off { .Some(j * 2 + 1) } else { .None }
+}
+
+/// The offset of the value in word `w`.
+@inline(always)
+priv fn Slice.offset(s: Slice, w: u64) -> u64 { if s.flat { s.start.to_u64() + w } else { s.words[w - 1] } }
+
+/// The word with the first value at `off` or after it.
+priv fn Slice.from(s: Slice, off: u64) -> Option<u64> {
+    if !s.flat {
+        let j = s.pair(off)
+        return if j * 2 < s.words.len() { .Some(j * 2 + 1) } else { .None }
+    }
+    let w = off.saturating_sub(s.start.to_u64())
+    while w < s.words.len() { if s.words[w] != 0 { return .Some(w) }; w += 1 }
+    .None
+}
+
+/// The word with the last value at `off` or before it.
+priv fn Slice.back(s: Slice, off: u64) -> Option<u64> {
+    if !s.flat {
+        let j = s.pair(off)
+        if j * 2 < s.words.len() && s.words[j * 2] == off { return .Some(j * 2 + 1) }
+        return if j == 0 { .None } else { .Some(j * 2 - 1) }
+    }
+    if off < s.start.to_u64() { return .None }
+    let w = pulse.cmd.least(off - s.start.to_u64() + 1, s.words.len())
+    while w > 0 { w -= 1; if s.words[w] != 0 { return .Some(w) } }
+    .None
+}
+
+/// Gives a dense slice the stretch of `wide` places from `start` on.
+priv fn Slice.stretch(mut s: Slice, start: u64, wide: u64) {
+    if s.flat {
+        if s.n.to_u64() * 4 < wide { s.pairs() } else {
+            let words: Vec<u64> = Vec.filled(wide, 0)
+            let from = s.start.to_u64()
+            for w in 0..s.words.len() { if s.words[w] != 0 { words[from + w - start] = s.words[w] } }
+            s.words = move words
+        }
+    }
+    s.start = start.to_u32()
+    s.wide = wide.to_u32()
+}
+
+/// Keeps the values as pairs from now on.
+priv fn Slice.pairs(mut s: Slice) {
+    let words: Vec<u64> = Vec.with_capacity(s.n.to_u64() * 2 + 2)
+    for w in 0..s.words.len() { if s.words[w] != 0 { words.push(s.start.to_u64() + w); words.push(s.words[w]) } }
+    s.words = move words
+    s.flat = false
+}
+
+/// Keeps them one after the other, if a third of the stretch is in use.
+priv fn Slice.flatten(mut s: Slice) {
+    let wide = s.wide.to_u64()
+    if s.flat || s.n.to_u64() * 3 < wide || wide == 0 { return }
+    let words: Vec<u64> = Vec.filled(wide, 0)
+    let j: u64 = 0
+    while j < s.words.len() { words[s.words[j] - s.start.to_u64()] = s.words[j + 1]; j += 2 }
+    s.words = move words
+    s.flat = true
+}
+
+/// Makes a sparse slice dense, around the values it has or `off`.
+priv fn Slice.widen(mut s: Slice, off: u64, slice: u64) {
+    let n = s.words.len()
+    let (lo, hi) = if n == 0 { (off, off) } else { (s.words[0], s.words[n - 2]) }
+    let wide = pulse.cmd.least(power(hi - lo + 1, 8), slice)
+    s.stretch(pulse.cmd.least(lo, slice - wide), wide)
+}
+
+/// Stores `v` at `off`. Returns whether there was no value.
+priv fn Slice.set(mut s: Slice, off: u64, v: [u8], slice: u64, kmax: u64) -> bool {
+    if s.find(off) is .Some(w) {
+        let old = s.words[w]
+        // A word that stands for no text, so that `tidy` leaves it alone.
+        s.words[w] = 1
+        if s.texts.len() != 0 { s.unpack(old) }
+        let word = s.pack(v)
+        s.words[w] = word
+        return false
+    }
+    if s.wide == 0 {
+        if s.n.to_u64() >= kmax { s.widen(off, slice) } else if s.n >= s.start {
+            s.start = pulse.cmd.least(pulse.cmd.most(s.start.to_u64() * 2, 1), kmax).to_u32()
+        }
+    }
+    if s.wide != 0 {
+        let (from, wide) = (s.start.to_u64(), s.wide.to_u64())
+        if off < from {
+            let end = from + wide
+            let next = power(end - off, wide)
+            s.stretch(end.saturating_sub(next), pulse.cmd.least(next, slice))
+        } else if off >= from + wide {
+            let next = pulse.cmd.least(power(off - from + 1, wide), slice)
+            s.stretch(pulse.cmd.least(from, slice - next), next)
+        }
+    }
+    let word = s.pack(v)
+    if s.flat { s.words[off - s.start.to_u64()] = word } else {
+        let j = s.pair(off)
+        if j * 2 == s.words.len() { s.words.push(off); s.words.push(word) } else {
+            let behind = s.words.len() - j * 2
+            s.words.push(0)
+            s.words.push(0)
+            s.words.copy_within(j * 2 + 2, j * 2, behind)
+            s.words[j * 2] = off
+            s.words[j * 2 + 1] = word
+        }
+    }
+    s.n += 1
+    s.flatten()
+    true
+}
+
+/// Makes a dense slice with few values sparse.
+priv fn Slice.narrow(mut s: Slice, shape: Shape) {
+    if s.wide == 0 || shape.kmax == 0 || s.n.to_u64() > shape.kmin || s.wide.to_u64() < power(shape.kmin, 4) * 4 { return }
+    if s.flat { s.pairs() }
+    s.wide = 0
+    s.start = shape.kmin.to_u32()
+}
+
+/// Removes the value in word `w`, of a slice that has more.
+priv fn Slice.remove(mut s: Slice, w: u64, shape: Shape) {
+    let old = s.words[w]
+    if s.flat { s.words[w] = 0 } else {
+        let _ = s.words.try_remove(w)
+        let _ = s.words.try_remove(w - 1)
+    }
+    s.n -= 1
+    if s.texts.len() != 0 { s.unpack(old) }
+    s.narrow(shape)
+    let n = s.n.to_u64()
+    if s.flat && n * 4 < s.words.len() { s.pairs() }
+    if !s.flat && s.words.cap() > 16 && s.words.len() < s.words.cap() / 4 {
+        let words: Vec<u64> = Vec.with_capacity(s.words.len() * 2)
+        words.append_copy(s.words)
+        s.words = move words
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The array
+
+/// The chunk that has slice `id` or would get it, and the place in it of the first slice from `id` on.
+@inline(always)
+priv fn Array.locate(a: Array, id: u64) -> (u64, u64) {
+    let c = a.chunks.len() - 1
+    // The last chunk, for arrays that grow at the end.
+    if a.chunks[c].slices[0].id > id {
+        let lo: u64 = 0
+        let hi = c
+        // The last one that begins at or before `id`.
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2
+            if a.chunks[mid].slices[0].id <= id { lo = mid } else { hi = mid }
+        }
+        c = lo
+    }
+    let slices = a.chunks[c].slices.view_of()
+    let first = slices[0].id
+    if id <= first { return (c, 0) }
+    // Slices without gaps between them.
+    if id - first < slices.len() && slices[id - first].id == id { return (c, id - first) }
+    let lo: u64 = 0
+    let hi = slices.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if slices[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    (c, lo)
+}
+
+/// The place of the value at `index`.
+@inline(always)
+pub fn Array.find(a: Array, index: u64) -> Option<At> {
+    if a.count == 0 { return .None }
+    let id = index / a.slice
+    let (chunk, slice) = a.locate(id)
+    let slices = a.chunks[chunk].slices.view_of()
+    if slice == slices.len() || slices[slice].id != id { return .None }
+    .Some(At { index, chunk, slice, word: slices[slice].find(index % a.slice) ?? return .None })
+}
+
+/// The place of slice `id`, which comes to be if it isn't there.
+priv fn Array.open(mut a: Array, id: u64, kmax: u64) -> (u64, u64) {
+    if a.chunks.len() == 0 { a.chunks = [Chunk {}] }
+    let place = if a.count == 0 { (0u64, 0u64) } else { a.locate(id) }
+    let c = place.0
+    let i = place.1
+    if i < a.chunks[c].slices.len() && a.chunks[c].slices[i].id == id { return (c, i) }
+    if a.chunks[c].slices.len() >= CHUNK {
+        // One that is full at the end stays so. Otherwise it is cut in two.
+        let at = if c + 1 == a.chunks.len() && i == a.chunks[c].slices.len() { i } else { CHUNK / 2 }
+        a.held -= a.chunks[c].room()
+        let rest: Vec<Slice> = []
+        while a.chunks[c].slices.len() > at { if a.chunks[c].slices.try_pop() is .Some(s) { rest.push(move s) } }
+        rest.reverse()
+        a.chunks.insert(c + 1, Chunk { slices: move rest }) ?? ()
+        a.held += a.chunks[c].room() + a.chunks[c + 1].room()
+        if i >= at { c += 1; i -= at }
+    }
+    a.held -= a.chunks[c].room()
+    let s = Slice { id, start: pulse.cmd.least(kmax, 4).to_u32() }
+    a.chunks[c].slices.insert(i, move s) ?? ()
+    a.held += a.chunks[c].room() + std.mem.size_of<Slice>()
+    if !a.shares(c, i) { a.tables += 1 }
+    a.grow_table(id)
+    (c, i)
+}
+
+/// What the vector of slices takes besides those in it.
+pub fn Chunk.room(k: Chunk) -> u64 {
+    pulse.dict.block_size(k.slices.cap() * std.mem.size_of<Slice>()) - k.slices.len() * std.mem.size_of<Slice>()
+}
+
+/// Follows what Redis's table of slices does when slice `id` is added.
+priv fn Array.grow_table(mut a: Array, id: u64) {
+    if !a.nested {
+        if id < FLAT_DIR { a.dir = power(id + 1, a.dir); return }
+        a.nested = true
+        a.dir = 4
+    }
+    a.dir = power(a.tables, a.dir)
+}
+
+/// Whether the slice before or after this one would be in the same table of Redis's.
+priv fn Array.shares(a: Array, c: u64, i: u64) -> bool {
+    let table = a.chunks[c].slices[i].id / FLAT_DIR
+    if i > 0 { if a.chunks[c].slices[i - 1].id / FLAT_DIR == table { return true } } else if c > 0 {
+        let slices = a.chunks[c - 1].slices.view_of()
+        if slices[slices.len() - 1].id / FLAT_DIR == table { return true }
+    }
+    if i + 1 < a.chunks[c].slices.len() { return a.chunks[c].slices[i + 1].id / FLAT_DIR == table }
+    c + 1 < a.chunks.len() && a.chunks[c + 1].slices[0].id / FLAT_DIR == table
+}
+
+/// Stores `v` at `index`. Returns whether there was no value.
+pub fn Array.set(mut a: Array, index: u64, v: [u8], shape: Shape) -> bool {
+    let (c, i) = a.open(index / a.slice, shape.kmax)
+    let before = a.chunks[c].slices[i].size()
+    let added = a.chunks[c].slices[i].set(index % a.slice, v, a.slice, shape.kmax)
+    a.held = a.held + a.chunks[c].slices[i].size() - before
+    if added { a.count += 1 }
+    added
+}
+
+/// Call before storing `n` values from `index` on, all in one slice, and store them with the shape that
+/// this returns: Redis looks at once whether they all fit a sparse slice. With a `kmax` of 0 it means the
+/// room that a slice has from before.
+pub fn Array.expect(mut a: Array, index: u64, n: u64, shape: Shape) -> Shape {
+    let (c, i) = a.open(index / a.slice, shape.kmax)
+    if a.chunks[c].slices[i].wide != 0 { return shape }
+    let off = index % a.slice
+    let had = a.chunks[c].slices[i].n.to_u64()
+    let added = n
+    if had > 0 {
+        let s = a.chunks[c].slices[i]
+        added -= s.pair(off + n) - s.pair(off)
+    }
+    let room = a.chunks[c].slices[i].start.to_u64()
+    if shape.kmax == 0 && had + added <= room && had > 0 { return Shape { slice: shape.slice, kmin: shape.kmin, kmax: room } }
+    if had + added > shape.kmax { a.chunks[c].slices[i].widen(off, a.slice) }
+    shape
+}
+
+/// How many of the values from `index` on are in the same slice, of `n`.
+@inline(always)
+pub fn Array.together(a: Array, index: u64, n: u64) -> u64 { pulse.cmd.least(n, a.slice - index % a.slice) }
+
+/// Removes the value at `at`.
+pub fn Array.remove(mut a: Array, at: At, shape: Shape) {
+    let (c, i) = (at.chunk, at.slice)
+    if a.chunks[c].slices[i].n == 1 { a.drop_slice(at); return }
+    let before = a.chunks[c].slices[i].size()
+    a.chunks[c].slices[i].remove(at.word, shape)
+    a.held = a.held + a.chunks[c].slices[i].size() - before
+    a.count -= 1
+}
+
+/// Removes all values from `lo` to `hi` and returns how many there were. The work goes by that number.
+pub fn Array.remove_range(mut a: Array, lo: u64, hi: u64, shape: Shape) -> u64 {
+    let before = a.count
+    // From the end, so that little moves.
+    let from = hi
+    while a.at_or_before(from) is .Some(at) {
+        if at.index < lo { break }
+        let s = a.chunks[at.chunk].slices[at.slice]
+        let whole = s.id * a.slice >= lo && (s.back(a.slice - 1) ?? 0) == at.word
+        if whole { a.drop_slice(at) } else { a.remove(at, shape) }
+        if at.index == 0 { break }
+        from = at.index - 1
+    }
+    // Redis looks at a slice even when it removed nothing from it.
+    for index in [lo, hi] {
+        if a.count == 0 { break }
+        let (c, i) = a.locate(index / a.slice)
+        if i < a.chunks[c].slices.len() && a.chunks[c].slices[i].id == index / a.slice {
+            let had = a.chunks[c].slices[i].size()
+            a.chunks[c].slices[i].narrow(shape)
+            a.held = a.held + a.chunks[c].slices[i].size() - had
+        }
+    }
+    before - a.count
+}
+
+/// Removes the slice that `at` is in.
+priv fn Array.drop_slice(mut a: Array, at: At) {
+    let (c, i) = (at.chunk, at.slice)
+    if !a.shares(c, i) { a.tables -= 1 }
+    a.count -= a.chunks[c].slices[i].n.to_u64()
+    a.held -= a.chunks[c].slices[i].size() + a.chunks[c].room()
+    let _ = a.chunks[c].slices.try_remove(i)
+    a.held += a.chunks[c].room()
+    if a.chunks[c].slices.len() == 0 {
+        a.held -= a.chunks[c].room()
+        let _ = a.chunks.try_remove(c)
+    }
+    if !a.nested && a.chunks.len() > 0 { a.dir = pulse.cmd.least(a.dir, power(a.top() + 1, 1)) }
+}
+
+/// The number of the last slice.
+priv fn Array.top(a: Array) -> u64 {
+    let slices = a.chunks[a.chunks.len() - 1].slices.view_of()
+    slices[slices.len() - 1].id
+}
+
+/// One more than the last index that has a value.
+pub fn Array.len(a: Array) -> u64 {
+    if a.count == 0 { return 0 }
+    let slices = a.chunks[a.chunks.len() - 1].slices.view_of()
+    let i = slices.len() - 1
+    slices[i].id * a.slice + slices[i].offset(slices[i].back(a.slice - 1) ?? 0) + 1
+}
+
+/// The first value at `index` or after it.
+pub fn Array.at_or_after(a: Array, index: u64) -> Option<At> {
+    if a.count == 0 { return .None }
+    let id = index / a.slice
+    let (chunk, slice) = a.locate(id)
+    if slice < a.chunks[chunk].slices.len() && a.chunks[chunk].slices[slice].id == id {
+        if a.chunks[chunk].slices[slice].from(index % a.slice) is .Some(word) { return .Some(a.at(chunk, slice, word)) }
+        slice += 1
+    }
+    a.first_from(chunk, slice)
+}
+
+@inline(always)
+priv fn Array.at(a: Array, chunk: u64, slice: u64, word: u64) -> At {
+    let slices = a.chunks[chunk].slices.view_of()
+    At { index: slices[slice].id * a.slice + slices[slice].offset(word), chunk, slice, word }
+}
+
+/// The first value in this slice of the chunk or a later one.
+priv fn Array.first_from(a: Array, chunk: u64, slice: u64) -> Option<At> {
+    let (c, i) = if slice < a.chunks[chunk].slices.len() { (chunk, slice) } else { (chunk + 1, 0u64) }
+    if c == a.chunks.len() { return .None }
+    .Some(a.at(c, i, a.chunks[c].slices[i].from(0) ?? return .None))
+}
+
+/// The last value at `index` or before it.
+pub fn Array.at_or_before(a: Array, index: u64) -> Option<At> {
+    if a.count == 0 { return .None }
+    let id = index / a.slice
+    let (chunk, slice) = a.locate(id)
+    if slice < a.chunks[chunk].slices.len() && a.chunks[chunk].slices[slice].id == id {
+        if a.chunks[chunk].slices[slice].back(index % a.slice) is .Some(word) { return .Some(a.at(chunk, slice, word)) }
+    }
+    a.last_before(chunk, slice)
+}
+
+/// The last value in a slice before this one of the chunk.
+priv fn Array.last_before(a: Array, chunk: u64, slice: u64) -> Option<At> {
+    if slice == 0 && chunk == 0 { return .None }
+    let (c, i) = if slice > 0 { (chunk, slice - 1) } else { (chunk - 1, a.chunks[chunk - 1].slices.len() - 1) }
+    .Some(a.at(c, i, a.chunks[c].slices[i].back(a.slice - 1) ?? return .None))
+}
+
+/// The value after `at`, or before it with `back`.
+@inline(always)
+pub fn Array.next(a: Array, at: At, back: bool) -> Option<At> {
+    let slices = a.chunks[at.chunk].slices.view_of()
+    let flat = slices[at.slice].flat
+    let step: u64 = if flat { 1 } else { 2 }
+    let w = at.word
+    let n = slices[at.slice].words.len()
+    loop {
+        if back {
+            if w < step { return a.last_before(at.chunk, at.slice) }
+            w -= step
+        } else {
+            w += step
+            if w >= n { return a.first_from(at.chunk, at.slice + 1) }
+        }
+        if slices[at.slice].words[w] != 0 { return .Some(a.at(at.chunk, at.slice, w)) }
+    }
+}
+
+/// How many values there are from `lo` to `hi`. It looks at two slices only and adds up the others.
+pub fn Array.count_range(a: Array, lo: u64, hi: u64) -> u64 {
+    if a.count == 0 { return 0 }
+    let (first, last) = (lo / a.slice, hi / a.slice)
+    let (c, i) = a.locate(first)
+    let sum: u64 = 0
+    while c < a.chunks.len() {
+        let slices = a.chunks[c].slices.view_of()
+        while i < slices.len() {
+            let id = slices[i].id
+            if id > last { return sum }
+            sum += if id > first && id < last { slices[i].n.to_u64() } else {
+                slices[i].between(if id == first { lo % a.slice } else { 0 }, if id == last { hi % a.slice } else { a.slice - 1 })
+            }
+            i += 1
+        }
+        c += 1
+        i = 0
+    }
+    sum
+}
+
+/// How many values have an offset from `lo` to `hi`.
+priv fn Slice.between(s: Slice, lo: u64, hi: u64) -> u64 {
+    if !s.flat { return s.pair(hi + 1).saturating_sub(s.pair(lo)) }
+    let from = s.start.to_u64()
+    let n: u64 = 0
+    for w in lo.saturating_sub(from)..pulse.cmd.least((hi + 1).saturating_sub(from), s.words.len()) { if s.words[w] != 0 { n += 1 } }
+    n
+}
+
+/// Where the values that were added last are, the newest first: from the one the cursor stands on back
+/// to index 0, and on from the end.
+pub fn Array.newest(a: Array) -> u64 {
+    let len = a.len()
+    if a.last == NONE || a.last >= len { len - 1 } else { a.last }
+}
+
+/// Makes the array a ring of `size` places. The values that were added last stay, as far as there is no
+/// gap between them, and move to the front.
+pub fn Array.resize(mut a: Array, size: u64, shape: Shape) -> Array {
+    let next = Array.new(shape)
+    let len = a.len()
+    let i = if a.last == NONE { len - 1 } else { a.last % len }
+    let most = pulse.cmd.least(size, len)
+    let kept: Vec<At> = []
+    while kept.len() < most {
+        kept.push(a.find(i) ?? break)
+        i = if i == 0 { len - 1 } else { i - 1 }
+    }
+    let scratch: Vec<u8> = []
+    let n = kept.len()
+    for j in 0..n { let _ = next.set(j, a.value(kept[n - 1 - j], mut scratch), shape) }
+    if n > 0 { next.last = n - 1 }
+    next.counted = a.counted
+    std.mem.replace(mut a, move next)
+}
+
+/// Whether ARRING with `size` places has to move values first.
+pub fn Array.must_resize(a: Array, size: u64) -> bool {
+    let len = a.len()
+    len > size || len < size && a.last != NONE && a.last + 1 < len
+}
+
+/// What `ARINFO` says of Redis's arrangement.
+@derive(Copy)
+pub struct Arranged {
+    pub slices: u64 = 0
+    pub dir: u64 = 0
+    pub tables: u64 = 0
+    pub dense: u64 = 0
+    /// The places in all dense slices together, and the values in them.
+    pub wide: u64 = 0
+    pub filled: u64 = 0
+    /// The room in all sparse ones.
+    pub room: u64 = 0
+}
+
+pub fn Array.arranged(a: Array, full: bool) -> Arranged {
+    let r = Arranged { dir: a.dir, tables: if a.nested { a.tables } else { 0 } }
+    for c in a.chunks {
+        r.slices += c.slices.len()
+        if !full { continue }
+        for s in c.slices {
+            if s.wide != 0 { r.dense += 1; r.wide += s.wide.to_u64(); r.filled += s.n.to_u64() } else { r.room += s.start.to_u64() }
+        }
+    }
+    r
+}
+
+/// Frees about `most` values of an array that nobody uses any more, and returns how many.
+pub fn Array.free_some(mut a: Array, most: u64) -> u64 {
+    let gone: u64 = 0
+    while gone < most && a.chunks.len() > 0 {
+        let c = a.chunks.len() - 1
+        if a.chunks[c].slices.try_pop() is .Some(s) { gone += s.n.to_u64() } else { let _ = a.chunks.try_pop() }
+    }
+    a.count = a.count.saturating_sub(gone)
+    gone
+}
+
+/// A copy, which can take less memory because its buffers have the size they need.
+pub fn Array.duplicate(a: Array) -> Array {
+    let b = a.clone()
+    b.held = 0
+    for c in b.chunks {
+        b.held += c.room()
+        for s in c.slices { b.held += s.size() }
+    }
+    b
+}

@@ -948,3 +948,30 @@ EVAL "local t={3,2,1} local d=0 local function c(a,b) d=d+1 if d<198 then table.
 EVAL "local t={3,2,1} local d=0 local function c(a,b) d=d+1 if d<250 then table.sort(t,c) end return a<b end local ok,e=pcall(table.sort,t,c) return {ok,tostring(e)}" 0
 EVAL "local t={} for i=1,2000 do t[i]=(i*7919)%2000 end table.sort(t) return {t[1],t[1000],t[2000]}" 0
 EVAL "local t={} for i=1,2000 do t[i]=(i*7919)%2000 end table.sort(t,function(a,b) return a>b end) return {t[1],t[1000],t[2000]}" 0
+
+# Array commands from scripts, their flags and read-only / OOM handling.
+EVAL "return redis.call('arinsert','a','x','y')" 0
+EVAL "return redis.call('argetrange','a','0','2')" 0
+EVAL "return redis.call('arlen','a')" 0
+EVAL "return redis.call('arinfo','a')" 0
+EVAL_RO "return redis.call('arinsert','a','z')" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('arinsert','a','z')" 0
+EVAL_RO "return redis.call('argetrange','a','0','2')" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('argetrange','a','0','2')" 0
+EVAL "return redis.call('ardel','a','0')" 0
+EVAL "return redis.call('arinsert','a','z')" 0
+EVAL "return redis.call('arget','a','2')" 0
+EVAL "return redis.call('arinfo','a')" 0
+FUNCTION LOAD REPLACE "#!lua name=arr\nredis.register_function('w',function() return redis.call('arinsert','fa','v') end)\nredis.register_function('r',function() return redis.call('argetrange','fa','0','2') end)\nredis.register_function{function_name='ro',callback=function() return redis.call('arinsert','fa','x') end,flags={'no-writes'}}"
+FCALL w 0
+FCALL r 0
+FCALL ro 0
+
+CONFIG SET maxmemory 1
+EVAL "return redis.call('arinsert','a','v')" 0
+EVAL "#!lua flags=allow-oom\nreturn redis.call('arinsert','a','v')" 0
+CONFIG SET maxmemory 0
+
+CONFIG SET maxmemory 1
+EVAL_RO "return redis.call('argetrange','a','0','1')" 0
+CONFIG SET maxmemory 0
