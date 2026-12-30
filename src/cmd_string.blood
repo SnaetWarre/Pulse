@@ -463,13 +463,12 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 
 @inline(always)
 fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let k = p.arg(buf, 1)
-    if ctx.db.get(k, now)? is .Some(v) {
+    if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
         let len = v.len()
         if len >= pulse.ctx.STREAM_MIN && !ses.in_exec && !ctx.replay && ses.reply_mode == 0
             && ses.skip_replies == 0 && !ses.tracking && !ctx.clients[ses.slot].tracking.on
             && !ses.monitor && !ctx.is_subscriber(ses.slot) {
-            let watch = ctx.db.open_stream(k)
+            let watch = ctx.db.open_stream(p.arg(buf, 1))
             pulse.resp.bulk_length(mut out, len)
             ctx.stream = .Some(pulse.ctx.StreamStart { watch, len })
             return .Stream

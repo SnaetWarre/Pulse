@@ -481,6 +481,7 @@ priv fn handle_client(
     handle_client_impl(mut poll, mut c, mut ctx, now, readable, writable, hangup, failed, mut send_list, lim)
 }
 
+@inline(always)
 priv fn handle_client_impl(
     mut poll: std.sys.Poller,
     mut c: Conn,
@@ -1059,18 +1060,16 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
     let run = pulse.stats.begin()
-    let bulk_limit = ctx.max_bulk_len
-    if c.parser.max_bulk != bulk_limit { c.parser.limit_bulk(bulk_limit) }
     let tls_out = if c.tls == 0 { 0u64 } else { pulse.tls.Ops.tx_pending(ctx, c.tls) }
     while !c.closing {
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         ctx.db.after = warmed
         if warmed > 0 { warmed -= 1 }
         let step = if plain {
-            c.parser.next(c.inbox.view_of())
+            c.parser.next_limit(c.inbox.view_of(), ctx.max_bulk_len)
         } else {
             c.guest = ctx.must_log_in(c.session)
-            c.parser.next_for(c.inbox.view_of(), c.guest)
+            c.parser.next_for_limit(c.inbox.view_of(), c.guest, ctx.max_bulk_len)
         }
         if step is .Quoted { step = c.parser.unquote(mut c.inbox.slice_mut(0, c.inbox.len())) }
         match step {
@@ -1105,25 +1104,24 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
                     }
                 }
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
-                if ctx.max_bulk_len != bulk_limit {
-                    bulk_limit = ctx.max_bulk_len
-                    c.parser.limit_bulk(bulk_limit)
-                }
                 c.parser.finish()
                 run.total += 1
                 if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, c.session.id, mut c.outbox) { action = .Close }
-                if action is .Close {
-                    c.closing = true
-                    break
-                }
-                if action is .Stream {
-                    let .Some(st) = ctx.stream else { break }
-                    ctx.stream = .None
-                    c.stream_watch = st.watch.to_i64()
-                    c.stream_len = st.len
-                    c.stream_off = 0
-                    ctx.start_stream(c.session.slot, st.watch)
-                    break
+                match action {
+                    .Continue => {},
+                    .Close => {
+                        c.closing = true
+                        break
+                    },
+                    .Stream => {
+                        let .Some(st) = ctx.stream else { break }
+                        ctx.stream = .None
+                        c.stream_watch = st.watch.to_i64()
+                        c.stream_len = st.len
+                        c.stream_off = 0
+                        ctx.start_stream(c.session.slot, st.watch)
+                        break
+                    },
                 }
                 // The second test lets other clients in between the parts of a long pipeline. A pause ends
                 // when the replies are sent, so it needs some.
