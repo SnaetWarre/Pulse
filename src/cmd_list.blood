@@ -131,7 +131,7 @@ fn parse_dir(a: [u8]) -> u8 {
 @inline(always)
 fn push(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let f = ctx.db.make(k, .List, now)?
+    let f = ctx.db.make_list(k, now)?
     let cfg = ctx.list_lp_size
     for i in 2..p.argc() {
         let item = p.arg(buf, i)

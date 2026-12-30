@@ -80,7 +80,7 @@ fn Openings.swap(mut q: Openings, a: u32, b: u32) {
 
 /// Remembers that the value at `id` of the active database is open.
 fn note_open(mut db: Db, kind: Kind, id: u32, hash: u64) {
-    if kind == .Hash || kind == .Set || kind == .ZSet { db.opened.fresh.at.push(Opened { hash, id, db: db.active.to_u32(), kind, since: db.clock }) }
+    db.opened.fresh.at.push(Opened { hash, id, db: db.active.to_u32(), kind, since: db.clock })
 }
 
 /// Whether the value that was opened first after being folded has been open for long enough.

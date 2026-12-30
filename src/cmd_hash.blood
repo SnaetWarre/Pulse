@@ -222,10 +222,12 @@ pub fn glance_live(mut ctx: pulse.ctx.Ctx, k: [u8], kind: pulse.db.Kind, now: i6
     let .Some(f) = ctx.db.glance(k, kind, now)? else { return .None }
     // A folded value has no fields that expire.
     if f.id == pulse.db.FOLDED { return .Some(f) }
+    ctx.db.watch_size(kind, f.id)
     settle(mut ctx, f, k, kind, now)?
 }
 
 /// Removes the fields that expired from the value `f` of `k`.
+@inline(always)
 priv fn settle(mut ctx: pulse.ctx.Ctx, f: pulse.db.Found, k: [u8], kind: pulse.db.Kind, now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
     let earliest = ctx.db.hash_next_expiry(f.id)
     if earliest == 0i64 || now == 0i64 || earliest > now { return .Some(f) }
