@@ -152,7 +152,7 @@ pub fn listen(mut ctx: pulse.ctx.Ctx, move words: Vec<str>, port: u16, tls_port:
             if kept[j] == 0 { continue }
             if find(ctx, kept[j]) is .Some(e) { ctx.ears[e].word = wanted[j].0.clone() }
         }
-        if port > 0 || any { ctx.port = actual }
+        ctx.port = actual
         ctx.tls_port = tls_port
         ctx.hosts = words
         return .Ok(())
