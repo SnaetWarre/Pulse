@@ -23,7 +23,7 @@ priv fn op_data(op: u64, fd: i32) -> u64 {
 priv fn serve_uring(
     sig: std.sys.SignalWatcher,
     mut ctx: pulse.ctx.Ctx,
-) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys, pulse.save.Disk } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys, pulse.save.Disk, pulse.net.Channels } fails { std.sys.IoError } {
     let .Some(sig_fd) = std.sys.Signals.poll_fd(sig) else { return false }
     let sig_raw = std.os.BorrowedFd.raw_fd(sig_fd)
     let first = std.os.from_raw(ctx.ears[0].fd)
@@ -88,6 +88,7 @@ priv fn serve_uring(
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             retry_ears(mut ctx)
             pulse.bounds.tend(mut ctx)
+            pulse.cmd_migrate.tend(mut ctx)
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
@@ -185,6 +186,7 @@ priv fn serve_uring(
         }
     }
 
+    pulse.cmd_migrate.close_all(mut ctx)
     if ctx.aof.is_some() {
         sync_aof(mut ctx)?
     }
@@ -211,7 +213,7 @@ priv fn hear(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx) needs { std.sys.Ne
     }
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     if !more {
         r.receiving = false
         r.cancelling = false
@@ -236,7 +238,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     let buf = ring.take_send_buf()
     r.sending = false
     r.in_flight = 0
@@ -267,7 +269,7 @@ priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.c
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     // Unsent replies from a short send must go first, or they could grow without limit.
     if r.sending || r.paused || r.closing || r.out_at > 0 {
         return

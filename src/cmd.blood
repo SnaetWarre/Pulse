@@ -195,6 +195,17 @@ fn reply_unknown(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8]) {
     pulse.resp.error(mut out, b.view_of())
 }
 
+/// Appends an explicit propagation override to the log now, outside a normal command finish.
+pub fn emit_override(mut ctx: pulse.ctx.Ctx) {
+    if ctx.has_override && ctx.db.journaling && !ctx.replay {
+        ctx.db.journal_here()
+        ctx.db.journal.push_bytes(ctx.override.view_of())
+    }
+    ctx.has_override = false
+    ctx.prop_default = false
+    ctx.override.clear()
+}
+
 /// Marks the start of a transaction in the log. Commands between it and `journal_end` are replayed
 /// together, or not at all when a crash leaves the end off.
 pub fn journal_begin(mut ctx: pulse.ctx.Ctx) {

@@ -65,10 +65,10 @@ priv fn wait_fd(fd: i32, writable: bool, timeout_ms: i64) -> u8 needs { std.sys.
 
 pub layer Live: Channels needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc } {
     fn connect(host: str, port: u16) -> Opened {
-        let hosts: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { e => return Opened { status: .BadAddress } }
+        let hosts: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => return Opened { status: .BadAddress } }
         if hosts.len() == 0 { return Opened { status: .BadAddress } }
         for h in hosts {
-            let addr = try { std.sys.SocketAddr.parse_ip(h, port)? } catch { e => continue }
+            let addr = try { std.sys.SocketAddr.parse_ip(h, port)? } catch { std.Malformed { .. } => continue }
             let started: std.os.TcpConnectStart = try {
                 std.sys.Net.connect_start(addr)?
             } catch {
@@ -136,7 +136,7 @@ pub layer Live: Channels needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.
             let _ = std.os.Libc.getpeername(fd, mut sa, mut len)?
             std.os.sockaddr_decode(sa, len.len)?.text()
         } catch {
-            std.os.Errno { .. } => "?:0".clone()
+            std.os.Errno { .. } => "?:0"
         }
         text
     }

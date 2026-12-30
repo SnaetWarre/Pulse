@@ -8,6 +8,19 @@
 /// belongs to. Sizes are tiny: a proof here covers these sizes, not every size.
 namespace pulse.server
 
+/// Outgoing sockets are not part of the model.
+pub layer NoChannels: pulse.net.Channels {
+    fn connect(_host: str, _port: u16) -> pulse.net.Opened { pulse.net.Opened {} }
+    fn finish(_fd: i32) -> u8 { 0u8 }
+    fn send(_fd: i32, _data: std.bytes.Bytes, _from: u64) -> i64 { -2i64 }
+    fn recv(_fd: i32, mut _into: std.bytes.Bytes, _max: u64) -> i64 { -2i64 }
+    fn wait(_fd: i32, _writable: bool, _timeout_ms: i64) -> u8 { 2u8 }
+    fn close(_fd: i32) {}
+    fn shutdown(_fd: i32) {}
+    fn peer(_fd: i32) -> str { "?:0" }
+    fn local_port(_fd: i32) -> u16 { 0u16 }
+}
+
 /// How the client's stream ends, after its INCRs.
 @derive(Copy, Eq, Hash)
 priv enum Tail { Plain, Quit, Bad }
@@ -272,7 +285,7 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(boo
     let expect = replies(w, s.tail)
     let n = s
     provide { FakeKernel } {
-        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars } {
+        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars, NoChannels } {
             let made0 = s.made.to_u64()
             let c = conn_new(3)
             c.inbox.push_bytes(input[s.in_from.to_u64()..s.taken.to_u64()])

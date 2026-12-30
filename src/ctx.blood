@@ -410,6 +410,7 @@ pub struct Ctx {
     pub aof: Option<pulse.aof.Aof> = .None
     /// The state of `BACKUP`.
     pub backup: pulse.backup.State = pulse.backup.State {}
+    pub migrate: pulse.cmd_migrate.State = pulse.cmd_migrate.State {}
     pub loading: bool = false
     pub shutdown: bool = false
     pub save: pulse.save.State = pulse.save.State {}

@@ -51,7 +51,7 @@ priv fn print_out(s: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let args = std.os.args()
     match parse_args(args) {
         .Help => print_out(HELP),
@@ -63,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll
         .Run(given, lines) => {
             try {
                 let cfg = settle(given.clone(), lines)?
-                provide { pulse.process.Sys, pulse.ears.Host } { pulse.server.run(cfg)? }
+                provide { pulse.process.Sys, pulse.ears.Host, pulse.net.Live } { pulse.server.run(cfg)? }
                 0
             } catch {
                 std.sys.IoError { path, kind } => {

@@ -107,12 +107,12 @@ priv enum SendStep {
 }
 
 /// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
-pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.snapshot.Broken, pulse.config.Fault } {
+pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys, pulse.net.Channels } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.snapshot.Broken, pulse.config.Fault } {
     provide { pulse.save.Files } { serve(cfg)? }
     std.sys.Stdio.eprintln("pulse: stopped")
 }
 
-priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys, pulse.save.Disk } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.snapshot.Broken, pulse.config.Fault } {
+priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys, pulse.save.Disk, pulse.net.Channels } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.snapshot.Broken, pulse.config.Fault } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
 
@@ -176,6 +176,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     ctx.aof = load(cfg, mut ctx)?
     defer close_ctx_aof(mut ctx)
     defer pulse.backup.close(mut ctx)
+    defer pulse.cmd_migrate.close_all(mut ctx)
     ctx.startup_bytes = unloaded
     ctx.db.other += ctx.startup_bytes
     ctx.start_ms = std.sys.Clock.wall().ns / 1_000_000
@@ -230,6 +231,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             retry_ears(mut ctx)
             pulse.bounds.tend(mut ctx)
+            pulse.cmd_migrate.tend(mut ctx)
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
@@ -397,7 +399,7 @@ priv fn handle_client(
     failed: bool,
     mut send_list: Vec<i32>,
     lim: Limits,
-) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     let old = std.mem.replace(mut db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
     let ctx = pulse.ctx.Ctx.new(move old, now)
     let keep = handle_client_impl(mut poll, mut c, mut ctx, now, readable, writable, hangup, failed, mut send_list, lim)
@@ -417,7 +419,7 @@ priv fn handle_client_impl(
     failed: bool,
     mut send_list: Vec<i32>,
     lim: Limits,
-) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net, pulse.save.Disk, pulse.ears.Sockets } {
+) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     if failed {
         return false
     }
@@ -525,7 +527,7 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
 priv const SMALL: u64 = 4096
 
 /// Runs the commands in `inbox`, up to the end of the client's turn.
-priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     if !c.yielded { c.turn_from = c.parser.start }
     c.yielded = false
     c.session.traffic.input = c.inbox.len() - c.parser.start
@@ -564,7 +566,7 @@ priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
 }
 
 @inline(never)
-priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     if c.session.blocked { return }
     ctx.actor = c.session.id
     let from = c.turn_from
@@ -1012,7 +1014,7 @@ priv fn blocked_request(ses: pulse.ctx.Session) -> Vec<u8> {
 }
 
 /// Runs one request that isn't in the client's input.
-priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     ctx.actor = c.session.id
     let p = pulse.resp.Parser.new()
     if p.next(req) is .Ready && pulse.cmd.exec_ctx(mut ctx, mut c.session, p, req, now_ms, mut c.outbox) is .Close { c.closing = true }
@@ -1020,7 +1022,7 @@ priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64)
 }
 
 /// Runs the command of a blocked client again. Returns whether its wait is over.
-priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     let req = blocked_request(c.session)
     c.session.blocked = false
     c.session.retrying = true
@@ -1045,7 +1047,7 @@ priv fn end_wait(mut ctx: pulse.ctx.Ctx, mut c: Conn, from: u64) {
 }
 
 /// Runs the command that a pause held back.
-priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     let req = blocked_request(c.session)
     c.session.block_args.clear()
     ctx.unblock(mut c.session)
@@ -1078,7 +1080,7 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
 }
 
 /// Ends the waits whose time is up.
-priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     ctx.count_turn()
     // What expired between two commands is nobody's doing.
     ctx.actor = 0
@@ -1102,7 +1104,7 @@ priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
 }
 
 /// Runs what a client has sent, unless something holds it up. Then it gets its turn another way.
-priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     if !c.paused && !c.sending && !c.closing { process(mut c, mut ctx, now_ms, lim) } else { c.yielded = false }
     queue_send(mut list, mut c)
 }
@@ -1110,7 +1112,7 @@ priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms
 /// Sees to `Db.news`: sends out messages, serves the clients that waited for what just changed, and
 /// lets them and connection `first` carry on. As in Redis, all that comes before the next command
 /// of `first`, and the clients served carry on after it.
-priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
     let served: std.VecDeque<u64> = std.VecDeque.new()
     let resumed: Option<u64> = .None
     let at = first
