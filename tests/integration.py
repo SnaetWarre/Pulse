@@ -7434,6 +7434,7 @@ def vector_persistence(ctx):
         return out
 
     def data(c):
+        wait_until(lambda: not c.command("DBSIZE")[0].startswith(b"-LOADING"), 10.0)
         _, vr = c.command("VRANGE", "v", "-", "+")
         attrs = [c.command("VGETATTR", "v", name)[1][1] for name in (names[0], names[5], names[25])]
         emb = [c.command("VEMB", "v", name, "RAW")[0] for name in (names[0], names[21])]
