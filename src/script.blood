@@ -659,7 +659,7 @@ fn collect_args(mut e: Engine, c: pulse.lua.Args) -> Option<str> {
         }
         // One string can be there many times.
         if e.args.len() > MAX_REPLY { return .Some("ERR Lua redis lib command arguments are too large") }
-        e.p.args.push(std.bytes.Span { off: from.to_u32(), len: (e.args.len() - from).to_u32() })
+        e.p.args.push(pulse.resp.Span { off: from, len: e.args.len() - from })
     }
     e.p.start = 0
     e.p.pos = e.args.len()
