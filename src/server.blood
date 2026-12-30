@@ -70,6 +70,7 @@ priv struct Conn {
     sent_from: u64 = 0
     /// With `sending`, how many bytes that send holds.
     in_flight: u64 = 0
+    session: pulse.ctx.Session = pulse.ctx.Session.new()
     /// New bytes arrived since the last turn began, so the query buffer limit is checked before parsing.
     fresh: bool = false
     /// A large SET value is being received straight into its key+value blob.
@@ -84,7 +85,6 @@ priv struct Conn {
     stream_watch: i64 = -1
     stream_off: u64 = 0
     stream_len: u64 = 0
-    session: pulse.ctx.Session = pulse.ctx.Session.new()
 }
 
 priv fn conn_new(fd: i32) -> Conn {
@@ -795,6 +795,19 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
         }
     }
     ctx.actor = c.session.id
+    if c.capture_ready {
+        let plain0 = pulse.cmd.is_plain(ctx, c.session)
+        let run0 = pulse.stats.begin()
+        ctx.db.adopt_begin()
+        let act0 = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain0, mut run0)
+        let adopted = ctx.db.adopt_done()
+        finish_capture(mut c, mut ctx, adopted)
+        run0.total += 1
+        pulse.stats.end(mut ctx, mut run0)
+        count_commands(mut ctx, mut c.session, run0.total)
+        if act0 is .Close { c.closing = true; return }
+        if ctx.db.news { c.yielded = true; return }
+    }
     let from = c.turn_from
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
@@ -805,9 +818,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         ctx.db.after = warmed
         if warmed > 0 { warmed -= 1 }
-        let step = if c.capture_ready {
-            pulse.resp.Step.Ready
-        } else if plain {
+        let step = if plain {
             c.parser.next(c.inbox.view_of())
         } else {
             c.guest = ctx.must_log_in(c.session)
@@ -816,7 +827,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
         if step is .Quoted { step = c.parser.unquote(mut c.inbox.slice_mut(0, c.inbox.len())) }
         match step {
             .Need | .Quoted => {
-                if step is .Need && plain && !c.capture && !c.session.multi {
+                if step is .Need && plain && !c.session.multi {
                     let p = c.parser
                     if p.left == 1u64 && p.args.len() == 2u64 && p.bulk is .Some(vlen)
                         && vlen >= CAPTURE_MIN && !ctx.db.journaling && !ctx.db.over() {
@@ -829,26 +840,20 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
                 break
             },
             .Ready => {
-                let capturing = c.capture_ready
-                if capturing { ctx.db.adopt_begin() }
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
                 if ctx.max_bulk_len != bulk_limit {
                     bulk_limit = ctx.max_bulk_len
                     c.parser.limit_bulk(bulk_limit)
                 }
-                if capturing {
-                    let adopted = ctx.db.adopt_done()
-                    finish_capture(mut c, mut ctx, adopted)
-                } else {
-                    c.parser.finish()
-                }
+                c.parser.finish()
                 run.total += 1
                 if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, c.session.id, mut c.outbox) { action = .Close }
                 if action is .Close {
                     c.closing = true
                     break
                 }
-                if ctx.stream is .Some(st) {
+                if action is .Stream {
+                    let .Some(st) = ctx.stream else { break }
                     ctx.stream = .None
                     c.stream_watch = st.watch.to_i64()
                     c.stream_len = st.len

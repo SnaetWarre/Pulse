@@ -472,9 +472,9 @@ fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
             let watch = ctx.db.open_stream(k)
             pulse.resp.bulk_length(mut out, len)
             ctx.stream = .Some(pulse.ctx.StreamStart { watch, len })
-        } else {
-            pulse.resp.bulk(mut out, v)
+            return .Stream
         }
+        pulse.resp.bulk(mut out, v)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
     }

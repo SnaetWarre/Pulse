@@ -7,6 +7,8 @@ pub enum Action {
     Continue
     /// Send what is in `out`, then close the connection (QUIT, or an HTTP request).
     Close
+    /// The command wrote the header of a large GET reply, and the server sends its value in pieces.
+    Stream
 }
 
 pub fn name_is(name: [u8], lit: str) -> bool {

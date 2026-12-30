@@ -123,9 +123,9 @@ pub struct Client {
     pub traffic: Traffic = Traffic {}
     /// How long its command ran before it blocked, in nanoseconds.
     pub spent: u64 = 0
+    pub tracking: pulse.track.Tracking = pulse.track.Tracking {}
     /// The stream id while this client is sending a large GET reply, else -1.
     pub stream_watch: i64 = -1
-    pub tracking: pulse.track.Tracking = pulse.track.Tracking {}
 }
 
 pub const NO_COMMAND: u64 = 0xffff_ffff

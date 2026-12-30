@@ -17,6 +17,10 @@ pub fn buffer_fits(have: u64, add: u64) -> bool {
 /// go through the general parser so that its per-argument limit answer is checked there.
 pub const FAST_BULK: u64 = 99_999_999
 
+/// High bit of `Parser.max_args` while the general parser is chosen.
+const SLOW_PARSER: u64 = 0x8000_0000_0000_0000
+const ARGS_MASK: u64 = 0x7fff_ffff_ffff_ffff
+
 /// Most arguments one request may carry: Redis takes a multibulk count up to INT_MAX.
 pub const MAX_ARGS: u64 = 2_147_483_647
 
@@ -56,8 +60,6 @@ pub struct Parser {
     bulk: Option<u64> = .None
     /// Arguments so far, with offsets into the buffer view.
     args: Vec<std.bytes.Span> = []
-    /// Whether `next` may use the fast parser. Kept in step with `proto-max-bulk-len`.
-    fast: bool = true
 }
 
 pub fn Parser.new() -> Parser { Parser {} }
@@ -65,7 +67,7 @@ pub fn Parser.new() -> Parser { Parser {} }
 /// Chooses the parser's bulk limit, and with it whether the fast parser can run.
 pub fn Parser.limit_bulk(mut p: Parser, max_bulk: u64) {
     p.max_bulk = max_bulk
-    p.fast = max_bulk >= FAST_BULK
+    if max_bulk >= FAST_BULK { p.max_args = p.max_args & ARGS_MASK } else { p.max_args = p.max_args | SLOW_PARSER }
 }
 
 @derive(Copy)
@@ -224,7 +226,7 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
 
 /// Parses on from `pos`. Empty requests (`*0`, `*-1`, a blank line) are skipped, as Redis does.
 pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
-    if p.fast && p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
+    if p.max_args < SLOW_PARSER && p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
         let pos = p.pos
         if pos < buf.len() && buf[pos] == 42u8 {
             if fast_multibulk(mut p, buf) is .Done { return .Ready }
@@ -298,7 +300,7 @@ priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
                         let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
                             return .Bad("Protocol error: invalid multibulk length")
                         }
-                        if !num.neg && num.mag > p.max_args {
+                        if !num.neg && num.mag > (p.max_args & ARGS_MASK) {
                             return .Bad("Protocol error: invalid multibulk length")
                         }
                         if guest && !num.neg && num.mag > GUEST_ARGS {
