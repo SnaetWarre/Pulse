@@ -332,32 +332,44 @@ fn route(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     }
 }
 
+@inline(never)
+fn hook_begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, now: i64) {
+    if ctx.db.journaling && !ses.from_master && !ses.script && !ses.in_exec {
+        ctx.db.hook_journal = ctx.db.journal_end()
+    }
+    if ctx.db.replica && !ses.from_master {
+        ctx.db.hide_saved = ctx.db.hide_now
+        ctx.db.hide_now = if now != 0 { now } else { ctx.now_ms }
+    }
+}
+
+@inline(never)
+fn hook_end(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) {
+    if ctx.db.replica && !ses.from_master {
+        ctx.db.hide_now = ctx.db.hide_saved
+    }
+    if ctx.db.journaling && !ses.from_master && !ses.script && !ses.in_exec {
+        let journal_after = ctx.db.journal_end()
+        if journal_after != ctx.db.hook_journal {
+            pulse.repl.note_client_write(mut ctx, ses.slot, ses.id, journal_after)
+        }
+    }
+}
+
 /// Runs command `id`, whose name and argument count are checked, and records what it changed.
 @inline(always)
 fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
     if ctx.db.active != ses.db { let _ = ctx.db.use_db(ses.db) }
     let before = out.len()
-    let journal_before = ctx.db.journal_end()
-    let old_hide = ctx.db.hide_now
-    if ctx.db.replica && !ses.from_master {
-        ctx.db.hide_now = if now != 0 { now } else { ctx.now_ms }
-    } else {
-        ctx.db.hide_now = 0
-    }
     let done: Option<Action> = try { route(mut ctx, mut ses, p, buf, now, mut out, id)? } catch {
         pulse.db.WrongType { .. } => {
             out.truncate(before)
             .Some(reply_wrongtype(mut out))
         }
     }
-    ctx.db.hide_now = old_hide
     if done is .None { unsupported(mut out, id) }
     if ses.blocked && ses.block_args.len() == 0 { ses.block_args = copy_args(p, buf) }
     finish(mut ctx, p, buf)
-    if !ses.from_master && !ses.script && !ses.in_exec {
-        let journal_after = ctx.db.journal_end()
-        if journal_after != journal_before { pulse.repl.note_client_write(mut ctx, ses.slot, ses.id, journal_after) }
-    }
     done ?? .Continue
 }
 
@@ -368,7 +380,10 @@ fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let quiet = ses.no_touch && id != pulse.table.C_TOUCH && id != pulse.table.C_EXEC && !runner
     if quiet { ctx.db.set_quiet(true) }
     ctx.db.reads = reads(id)
+    let hooked = ctx.db.journaling || ctx.db.replica
+    if hooked { hook_begin(mut ctx, ses, now) }
     let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+    if hooked { hook_end(mut ctx, ses) }
     if quiet { ctx.db.set_quiet(false) }
     if ses.tracking && !runner { pulse.track.remember(mut ctx, ses, p, buf, id) }
     act
@@ -548,18 +563,8 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         return .None
     }
     if ctx.scripts.busy && !while_busy(p, buf, id) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(pulse.script.busy_text(ctx))) }
-    if !ses.from_master {
-        let script_cmd = id == pulse.table.C_EVAL || id == pulse.table.C_EVALSHA || id == pulse.table.C_FCALL
-        let changes = writes(id) && id != pulse.table.C_PUBLISH && id != pulse.table.C_SPUBLISH && !script_cmd || id == pulse.table.C_EXEC && ses.multi_writes
-        if changes && pulse.repl.is_replica_ro(ctx) {
-            return refuse(mut ctx, mut ses, mut out, id, "READONLY You can't write against a read only replica.")
-        }
-        if changes && pulse.repl.under_min_replicas(ctx) {
-            return refuse(mut ctx, mut ses, mut out, id, "NOREPLICAS Not enough good replicas to write.")
-        }
-        if pulse.repl.stale_denied(ctx, top) {
-            return refuse(mut ctx, mut ses, mut out, id, "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.")
-        }
+    if ctx.repl.gates && !ses.from_master {
+        if repl_gate(mut ctx, mut ses, id, top, mut out) is .Some(r) { return .Some(r) }
     }
     // Nothing seems to change during a pause.
     if ctx.pause_until_ms == 0 && !ctx.scripts.busy && ctx.db.over() && !ctx.make_room(ses.id) && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
@@ -665,8 +670,23 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 /// permission to check, subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
-        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing
-        && ctx.repl.plain_ok
+        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing && ctx.repl.plain_ok && !ctx.db.journaling && !ctx.db.replica
+}
+
+@inline(never)
+fn repl_gate(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, id: u64, top: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+    let script_cmd = id == pulse.table.C_EVAL || id == pulse.table.C_EVALSHA || id == pulse.table.C_FCALL
+    let changes = writes(id) && id != pulse.table.C_PUBLISH && id != pulse.table.C_SPUBLISH && !script_cmd || id == pulse.table.C_EXEC && ses.multi_writes
+    if changes && pulse.repl.is_replica_ro(ctx) {
+        return refuse(mut ctx, mut ses, mut out, id, "READONLY You can't write against a read only replica.")
+    }
+    if changes && pulse.repl.under_min_replicas(ctx) {
+        return refuse(mut ctx, mut ses, mut out, id, "NOREPLICAS Not enough good replicas to write.")
+    }
+    if pulse.repl.stale_denied(ctx, top) {
+        return refuse(mut ctx, mut ses, mut out, id, "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.")
+    }
+    .None
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:

@@ -669,6 +669,7 @@ priv fn handle_client(
     handle_client_impl(mut poll, mut c, mut ctx, now, readable, writable, hangup, failed, mut send_list, lim)
 }
 
+@inline(always)
 priv fn handle_client_impl(
     mut poll: std.sys.Poller,
     mut c: Conn,

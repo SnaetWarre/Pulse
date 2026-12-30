@@ -216,6 +216,7 @@ pub struct State {
     pub min_replicas: u64 = 0
     pub stale_off: bool = false
     pub plain_ok: bool = true
+    pub gates: bool = false
 }
 
 pub const ROLE_MASTER: u8 = 0
@@ -229,6 +230,7 @@ pub fn refresh_gates(mut ctx: pulse.ctx.Ctx) {
     ctx.repl.min_replicas = ctx.config_u64(b"min-replicas-to-write")
     ctx.repl.stale_off = ctx.config_get(b"replica-serve-stale-data") == .Some("no")
     ctx.repl.plain_ok = ctx.repl.role == ROLE_MASTER && !ctx.repl.readonly && ctx.repl.min_replicas == 0
+    ctx.repl.gates = ctx.repl.readonly || ctx.repl.min_replicas > 0 || ctx.repl.role == ROLE_REPLICA && ctx.repl.stale_off
 }
 
 pub fn gates_changed(mut ctx: pulse.ctx.Ctx, name: [u8]) {

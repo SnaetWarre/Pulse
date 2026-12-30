@@ -254,6 +254,8 @@ pub struct Db {
     pub journaling: bool = false
     /// During a read on a replica, field expiries at or before this time are hidden, never removed.
     pub hide_now: i64 = 0
+    pub hide_saved: i64 = 0
+    pub hook_journal: u64 = 0
     /// A replica hides expired keys without removing or logging them.
     pub replica: bool = false
     /// The absolute position of `journal[0]` in the shared stream. Consumers keep absolute positions.
