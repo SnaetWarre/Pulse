@@ -272,6 +272,8 @@ fn begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut e: Engine, flags: u
     e.ses.no_touch = ses.no_touch
     e.ses.tracking = ses.tracking
     e.ses.from_master = ses.from_master
+    e.ses.asking = ses.asking
+    e.ses.readonly = ses.readonly
     e.ses.in_exec = true
     e.ses.script = true
     e.vm.clock = (ctx.process.main.user + ctx.process.main.sys).to_f64() / 1_000_000.0
@@ -295,6 +297,11 @@ pub struct Job { pub handle: u32, pub flags: u32, pub function: bool }
 
 /// Runs a script or function for the client `ses`. The keys start at argument 3.
 pub fn run(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move e: Engine, job: Job, keys: u64, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.cluster.on && job.flags & NO_CLUSTER != 0 {
+        let eng = move e
+        put(mut ctx, move eng)
+        return pulse.cmd.fail_with(mut out, "ERR Can not run script on cluster, 'no-cluster' flag is set.")
+    }
     let eng = move e
     begin(mut ctx, ses, mut eng, job.flags, job.function, now)
     if eng.run.stuck() {
@@ -727,6 +734,7 @@ fn command(mut ctx: pulse.ctx.Ctx, mut e: Engine, c: pulse.lua.Args) -> (pulse.l
 fn refusal(mut ctx: pulse.ctx.Ctx, mut e: Engine, found: Option<u64>) -> Option<Vec<u8>> {
     let .Some(id) = found else { return .Some(b"ERR Unknown Redis command called from script".to_vec()) }
     if !pulse.cmd.arity_ok(id, e.p.argc()) { return .Some(b"ERR Wrong number of args calling Redis command from script".to_vec()) }
+    if pulse.cluster_route.script_check(mut ctx, e.p, e.args.view_of(), id) is .Some(text) { return .Some(text) }
     let flags = pulse.table.FLAGS[id]
     if flags & pulse.table.FLAG_NOSCRIPT != 0 { return .Some(b"ERR This Redis command is not allowed from script".to_vec()) }
     if e.run.flags & NO_WRITES != 0 && pulse.cmd.writes(id) {

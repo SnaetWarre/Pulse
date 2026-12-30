@@ -369,7 +369,9 @@ fn timed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     if runner && ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
     let from = std.perf.now_ns()
     let act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
-    pulse.stats.ran_alone(mut ctx, ses, p, buf, id, std.perf.now_ns().saturating_sub(from), out.view_of()[before..out.len()])
+    let spent = std.perf.now_ns().saturating_sub(from)
+    pulse.stats.ran_alone(mut ctx, ses, p, buf, id, spent, out.view_of()[before..out.len()])
+    if ctx.cluster.on { pulse.cluster_route.record_stats(mut ctx, p, p.pos.saturating_sub(p.start), out.len().saturating_sub(before), spent) }
     if !runner && ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
     act
 }
@@ -445,7 +447,7 @@ fn allowed_subscribed(id: u64) -> bool {
 }
 
 /// Commands that CLIENT PAUSE WRITE holds back.
-fn writes(id: u64) -> bool {
+pub fn writes(id: u64) -> bool {
     pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE != 0 || match id {
         pulse.table.C_PUBLISH | pulse.table.C_SPUBLISH | pulse.table.C_PFCOUNT | pulse.table.C_EVAL
             | pulse.table.C_EVALSHA | pulse.table.C_FCALL => true,
@@ -535,6 +537,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         return .None
     }
     if ctx.scripts.busy && !while_busy(p, buf, id) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(pulse.script.busy_text(ctx))) }
+    if !pulse.cluster_route.before_exec(mut ctx, mut ses, p, buf, id, mut out) { return .None }
     if !ses.from_master {
         let script_cmd = id == pulse.table.C_EVAL || id == pulse.table.C_EVALSHA || id == pulse.table.C_FCALL
         let changes = writes(id) && id != pulse.table.C_PUBLISH && id != pulse.table.C_SPUBLISH && !script_cmd || id == pulse.table.C_EXEC && ses.multi_writes
@@ -653,7 +656,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
         && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing
-        && ctx.repl.plain_ok
+        && ctx.repl.plain_ok && !ctx.cluster.on
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:

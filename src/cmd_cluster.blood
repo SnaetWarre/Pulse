@@ -1,7 +1,945 @@
-/// Cluster commands. Pulse has no cluster, so they all answer what Redis answers with `cluster-enabled no`.
+/// CLUSTER and the cluster connection commands.
 namespace pulse.cmd_cluster
+
+const HELP: [str; 63] = [
+    "CLUSTER <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "COUNTKEYSINSLOT <slot>",
+    "    Return the number of keys in <slot>.",
+    "GETKEYSINSLOT <slot> <count>",
+    "    Return key names stored by current node in a slot.",
+    "INFO",
+    "    Return information about the cluster.",
+    "KEYSLOT <key>",
+    "    Return the hash slot for <key>.",
+    "MYID",
+    "    Return the node id.",
+    "MYSHARDID",
+    "    Return the node's shard id.",
+    "NODES",
+    "    Return cluster configuration seen by node. Output format:",
+    "    <id> <ip:port@bus-port[,hostname]> <flags> <master> <pings> <pongs> <epoch> <link> <slot> ...",
+    "REPLICAS <node-id>",
+    "    Return <node-id> replicas.",
+    "SLOTS",
+    "    Return information about slots range mappings. Each range is made of:",
+    "    start, end, master and replicas IP addresses, ports and ids",
+    "SLOT-STATS",
+    "    Return an array of slot usage statistics for slots assigned to the current node.",
+    "SHARDS",
+    "    Return information about slot range mappings and the nodes associated with them.",
+    "ADDSLOTS <slot> [<slot> ...]",
+    "    Assign slots to current node.",
+    "ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+    "    Assign slots which are between <start-slot> and <end-slot> to current node.",
+    "BUMPEPOCH",
+    "    Advance the cluster config epoch.",
+    "COUNT-FAILURE-REPORTS <node-id>",
+    "    Return number of failure reports for <node-id>.",
+    "DELSLOTS <slot> [<slot> ...]",
+    "    Delete slots information from current node.",
+    "DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
+    "    Delete slots information which are between <start-slot> and <end-slot> from current node.",
+    "FAILOVER [FORCE|TAKEOVER]",
+    "    Promote current replica node to being a master.",
+    "FORGET <node-id>",
+    "    Remove a node from the cluster.",
+    "FLUSHSLOTS",
+    "    Delete current node own slots information.",
+    "MEET <ip> <port> [<bus-port>]",
+    "    Connect nodes into a working cluster.",
+    "REPLICATE <node-id>",
+    "    Configure current node as replica to <node-id>.",
+    "RESET [HARD|SOFT]",
+    "    Reset current node (default: soft).",
+    "SET-CONFIG-EPOCH <epoch>",
+    "    Set config epoch of current node.",
+    "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)",
+    "    Set slot state.",
+    "SAVECONFIG",
+    "    Force saving cluster configuration on disk.",
+    "LINKS",
+    "    Return information about all network links between this node and its peers.",
+    "    Output format is an array where each array element is a map containing attributes of a link",
+    "MIGRATION IMPORT <start-slot end-slot [start-slot end-slot ...]> |",
+    "          STATUS [ID <task-id> | ALL] | CANCEL [ID <task-id> | ALL]",
+    "    Start, monitor and cancel slot migration.",
+    "HELP",
+    "    Print this help.",
+]
+
+fn reply_ok(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn reply_err(mut out: std.bytes.Bytes, text: str) -> pulse.cmd.Action {
+    pulse.resp.error(mut out, std.bytes.of_str(text))
+    .Continue
+}
+
+fn reply_err_bytes(mut out: std.bytes.Bytes, text: [u8]) -> pulse.cmd.Action {
+    pulse.resp.error(mut out, text)
+    .Continue
+}
+
+fn saved(mut ctx: pulse.ctx.Ctx) {
+    ctx.cluster.dirty = true
+    ctx.cluster.refresh_state(ctx.now_ms)
+}
+
+fn parse_slot(s: [u8]) -> Option<u16> {
+    let n = pulse.cmd.parse_int(s) ?? return .None
+    if n < 0 || n >= pulse.cluster.SLOTS.to_i64() { return .None }
+    .Some(n.to_u16())
+}
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
     if id == pulse.table.C_MIGRATE { return .Some(pulse.cmd_migrate.cmd_migrate(mut ctx, p, buf, now, mut out)) }
-    .Some(pulse.cmd.fail_with(mut out, "ERR This instance has cluster support disabled"))
+    if !ctx.cluster.on {
+        return .Some(pulse.cmd.fail_with(mut out, "ERR This instance has cluster support disabled"))
+    }
+    .Some(match id {
+        pulse.table.C_ASKING => {
+            ses.asking = true
+            reply_ok(mut out)
+        },
+        pulse.table.C_READONLY => {
+            ses.readonly = true
+            reply_ok(mut out)
+        },
+        pulse.table.C_READWRITE => {
+            ses.readonly = false
+            reply_ok(mut out)
+        },
+        pulse.table.C_CLUSTER_HELP => pulse.cmd.reply_lines(mut out, HELP[..]),
+        pulse.table.C_CLUSTER_MYID => {
+            pulse.resp.bulk_str(mut out, ctx.cluster.nodes[0].id)
+            .Continue
+        },
+        pulse.table.C_CLUSTER_MYSHARDID => {
+            pulse.resp.bulk_str(mut out, ctx.cluster.nodes[0].shard_id)
+            .Continue
+        },
+        pulse.table.C_CLUSTER_KEYSLOT => {
+            let s = pulse.crc.key_slot(p.arg(buf, 2))
+            pulse.resp.integer(mut out, s.to_i64())
+            .Continue
+        },
+        pulse.table.C_CLUSTER_INFO => cluster_info(mut ctx, mut out, ses.resp),
+        pulse.table.C_CLUSTER_NODES => {
+            let text = ctx.cluster.nodes_text()
+            pulse.resp.verbatim(mut out, ses.resp, b"txt", std.bytes.of_str(text))
+            .Continue
+        },
+        pulse.table.C_CLUSTER_SLOTS => cluster_slots(mut ctx, mut out, ses.resp),
+        pulse.table.C_CLUSTER_SHARDS => cluster_shards(mut ctx, mut out, ses.resp),
+        pulse.table.C_CLUSTER_LINKS => pulse.cluster_io.reply_links(mut ctx, mut out, ses.resp),
+        pulse.table.C_CLUSTER_COUNTKEYSINSLOT => count_keys(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_GETKEYSINSLOT => get_keys(mut ctx, p, buf, now, mut out),
+        pulse.table.C_CLUSTER_ADDSLOTS => add_slots(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_ADDSLOTSRANGE => add_slots_range(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_DELSLOTS => del_slots(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_DELSLOTSRANGE => del_slots_range(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_FLUSHSLOTS => flush_slots(mut ctx, mut out),
+        pulse.table.C_CLUSTER_SETSLOT => set_slot(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_SET_CONFIG_EPOCH => set_config_epoch(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_BUMPEPOCH => bump_epoch(mut ctx, mut out),
+        pulse.table.C_CLUSTER_RESET => reset_cluster(mut ctx, p, buf, now, mut out),
+        pulse.table.C_CLUSTER_SAVECONFIG => {
+            ctx.cluster.dirty = true
+            reply_ok(mut out)
+        },
+        pulse.table.C_CLUSTER_MEET => meet(mut ctx, p, buf, now, mut out),
+        pulse.table.C_CLUSTER_FORGET => forget(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_REPLICATE => replicate(mut ctx, p, buf, now, mut out),
+        pulse.table.C_CLUSTER_REPLICAS | pulse.table.C_CLUSTER_SLAVES => replicas(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_COUNT_FAILURE_REPORTS => count_reports(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_FAILOVER => failover(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_SLOT_STATS => slot_stats(mut ctx, p, buf, mut out, ses.resp),
+        pulse.table.C_CLUSTER_MIGRATION => migration(mut ctx, p, buf, mut out),
+        pulse.table.C_CLUSTER_SYNCSLOTS => reply_err(mut out, "ERR CLUSTER SYNCSLOTS subcommands are only allowed for internal clients"),
+        _ => return .None,
+    })
+}
+
+fn cluster_info(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
+    let st = ctx.cluster
+    let b = std.bytes.Bytes.new()
+    b.push_str("cluster_state:${if st.state_ok { "ok" } else { "fail" }}\r\n")
+    b.push_str("cluster_slots_assigned:${st.slots_assigned}\r\n")
+    b.push_str("cluster_slots_ok:${st.slots_ok}\r\n")
+    b.push_str("cluster_slots_pfail:${st.slots_pfail}\r\n")
+    b.push_str("cluster_slots_fail:${st.slots_fail}\r\n")
+    b.push_str("cluster_known_nodes:${st.nodes.len()}\r\n")
+    b.push_str("cluster_size:${st.cluster_size}\r\n")
+    b.push_str("cluster_current_epoch:${st.current_epoch}\r\n")
+    b.push_str("cluster_my_epoch:${st.nodes[0].config_epoch}\r\n")
+    let mut_sent: u64 = 0
+    for i in 0..st.stats_sent.len() {
+        if st.stats_sent[i] > 0 { b.push_str("cluster_stats_messages_${pulse.cluster.MSG_NAMES[i]}_sent:${st.stats_sent[i]}\r\n") }
+        mut_sent += st.stats_sent[i]
+    }
+    b.push_str("cluster_stats_messages_sent:$mut_sent\r\n")
+    let mut_recv: u64 = 0
+    for i in 0..st.stats_recv.len() {
+        if st.stats_recv[i] > 0 { b.push_str("cluster_stats_messages_${pulse.cluster.MSG_NAMES[i]}_received:${st.stats_recv[i]}\r\n") }
+        mut_recv += st.stats_recv[i]
+    }
+    b.push_str("cluster_stats_messages_received:$mut_recv\r\n")
+    b.push_str("total_cluster_links_buffer_limit_exceeded:${st.links_exceeded}\r\n")
+    b.push_str("cluster_slot_migration_active_tasks:0\r\ncluster_slot_migration_active_trim_running:0\r\n")
+    b.push_str("cluster_slot_migration_active_trim_current_job_keys:0\r\ncluster_slot_migration_active_trim_current_job_trimmed:0\r\n")
+    b.push_str("cluster_slot_migration_stats_active_trim_started:0\r\ncluster_slot_migration_stats_active_trim_completed:0\r\n")
+    b.push_str("cluster_slot_migration_stats_active_trim_cancelled:0\r\n")
+    pulse.resp.verbatim(mut out, resp, b"txt", b.view_of())
+    .Continue
+}
+
+fn count_keys(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let parsed = pulse.cmd.parse_int(p.arg(buf, 2))
+    let slot_n = parsed ?? 0
+    if parsed is .None { return reply_err(mut out, "ERR value is not an integer or out of range") }
+    if slot_n < 0 || slot_n >= pulse.cluster.SLOTS.to_i64() { return reply_err(mut out, "ERR Invalid slot") }
+    let n = ctx.db.slot_count(slot_n.to_u16())
+    pulse.resp.integer(mut out, n.to_i64())
+    .Continue
+}
+
+fn get_keys(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let .Some(sn) = pulse.cmd.parse_int(p.arg(buf, 2)) else { return reply_err(mut out, "ERR value is not an integer or out of range") }
+    let .Some(cn) = pulse.cmd.parse_int(p.arg(buf, 3)) else { return reply_err(mut out, "ERR value is not an integer or out of range") }
+    if sn < 0 || sn >= pulse.cluster.SLOTS.to_i64() || cn < 0 { return reply_err(mut out, "ERR Invalid slot or number of keys") }
+    let slot = sn.to_u16()
+    let wanted = cn.to_u64()
+    let entries: Vec<u64> = []
+    ctx.db.slot_entries(slot, wanted, mut entries)
+    let shown: Vec<u64> = []
+    for idx in entries {
+        if ctx.db.entry_live(idx, now) { shown.push(idx) }
+    }
+    pulse.resp.array(mut out, shown.len())
+    for idx in shown { pulse.resp.bulk(mut out, ctx.db.entry_key(idx)) }
+    .Continue
+}
+
+fn add_slots(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let slots: Vec<u16> = []
+    for i in 2..p.argc() {
+        let .Some(s) = parse_slot(p.arg(buf, i)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        if ctx.cluster.owners[s.to_u64()] != pulse.cluster.NONE {
+            return reply_err(mut out, "ERR Slot $s is already busy")
+        }
+        for seen in slots { if seen == s { return reply_err(mut out, "ERR Slot $s specified multiple times") } }
+        slots.push(s)
+    }
+    for s in slots { ctx.cluster.owners[s.to_u64()] = 0u16 }
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn add_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() < 4 || (p.argc() - 2) % 2 != 0 {
+        return pulse.cmd.reply_arity(mut out, "cluster|addslotsrange")
+    }
+    let pairs: Vec<(u16, u16)> = []
+    let i: u64 = 2
+    while i < p.argc() {
+        let a = p.arg(buf, i)
+        let b = p.arg(buf, i + 1)
+        let .Some(start) = parse_slot(a) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        let .Some(end) = parse_slot(b) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        if start > end { return reply_err(mut out, "ERR start slot number $start is greater than end slot number $end") }
+        pairs.push((start, end))
+        i += 2
+    }
+    for (a, b) in pairs {
+        let s = a
+        while s <= b {
+            if ctx.cluster.owners[s.to_u64()] != pulse.cluster.NONE {
+                return reply_err(mut out, "ERR Slot $s is already busy")
+            }
+            s += 1
+        }
+    }
+    for (a, b) in pairs {
+        let s = a
+        while s <= b { ctx.cluster.owners[s.to_u64()] = 0u16; s += 1 }
+    }
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn del_slots(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let slots: Vec<u16> = []
+    for i in 2..p.argc() {
+        let .Some(s) = parse_slot(p.arg(buf, i)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        if ctx.cluster.owners[s.to_u64()] == pulse.cluster.NONE {
+            return reply_err(mut out, "ERR Slot $s is already unassigned")
+        }
+        for seen in slots { if seen == s { return reply_err(mut out, "ERR Slot $s specified multiple times") } }
+        slots.push(s)
+    }
+    for s in slots {
+        let j = s.to_u64()
+        ctx.cluster.owners[j] = pulse.cluster.NONE
+        ctx.cluster.migrating[j] = pulse.cluster.NONE
+        ctx.cluster.importing[j] = pulse.cluster.NONE
+    }
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn del_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() < 4 || (p.argc() - 2) % 2 != 0 {
+        return pulse.cmd.reply_arity(mut out, "cluster|delslotsrange")
+    }
+    let pairs: Vec<(u16, u16)> = []
+    let i: u64 = 2
+    while i < p.argc() {
+        let .Some(start) = parse_slot(p.arg(buf, i)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        let .Some(end) = parse_slot(p.arg(buf, i + 1)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        if start > end { return reply_err(mut out, "ERR start slot number $start is greater than end slot number $end") }
+        pairs.push((start, end))
+        i += 2
+    }
+    for (a, b) in pairs {
+        let s = a
+        while s <= b {
+            if ctx.cluster.owners[s.to_u64()] == pulse.cluster.NONE {
+                return reply_err(mut out, "ERR Slot $s is already unassigned")
+            }
+            s += 1
+        }
+    }
+    for (a, b) in pairs {
+        let s = a
+        while s <= b {
+            let j = s.to_u64()
+            ctx.cluster.owners[j] = pulse.cluster.NONE
+            ctx.cluster.migrating[j] = pulse.cluster.NONE
+            ctx.cluster.importing[j] = pulse.cluster.NONE
+            s += 1
+        }
+    }
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn flush_slots(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    for s in 0..pulse.cluster.SLOTS {
+        if ctx.cluster.owners[s] == 0u16 {
+            ctx.cluster.owners[s] = pulse.cluster.NONE
+            ctx.cluster.migrating[s] = pulse.cluster.NONE
+            ctx.cluster.importing[s] = pulse.cluster.NONE
+        }
+    }
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn set_slot(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let .Some(sn) = pulse.cmd.parse_int(p.arg(buf, 2)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+    if sn < 0 || sn >= pulse.cluster.SLOTS.to_i64() { return reply_err(mut out, "ERR Invalid or out of range slot") }
+    let slot = sn.to_u16()
+    let action = p.arg(buf, 3)
+    let bad = "ERR Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP"
+    if pulse.cmd.name_is(action, "STABLE") {
+        if p.argc() != 4 { return reply_err(mut out, bad) }
+        ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
+        ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
+        saved(mut ctx)
+        return reply_ok(mut out)
+    }
+    if pulse.cmd.name_is(action, "NODE") {
+        if p.argc() != 5 { return reply_err(mut out, bad) }
+        let id = p.arg(buf, 4)
+        let .Some(ni) = ctx.cluster.node_index(id) else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR Unknown node ")
+            b.push_bytes(id)
+            return reply_err_bytes(mut out, b.view_of())
+        }
+        ctx.cluster.owners[slot.to_u64()] = ni.to_u16()
+        ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
+        ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
+        saved(mut ctx)
+        return reply_ok(mut out)
+    }
+    if pulse.cmd.name_is(action, "MIGRATING") {
+        if p.argc() != 5 { return reply_err(mut out, bad) }
+        if ctx.cluster.owners[slot.to_u64()] != 0 {
+            return reply_err(mut out, "ERR I'm not the owner of hash slot $slot")
+        }
+        let id = p.arg(buf, 4)
+        let .Some(ni) = ctx.cluster.node_index(id) else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR I don't know about node ")
+            b.push_bytes(id)
+            return reply_err_bytes(mut out, b.view_of())
+        }
+        ctx.cluster.migrating[slot.to_u64()] = ni.to_u16()
+        saved(mut ctx)
+        return reply_ok(mut out)
+    }
+    if pulse.cmd.name_is(action, "IMPORTING") {
+        if p.argc() != 5 { return reply_err(mut out, bad) }
+        if ctx.cluster.owners[slot.to_u64()] == 0 {
+            return reply_err(mut out, "ERR I'm already the owner of hash slot $slot")
+        }
+        let id = p.arg(buf, 4)
+        let .Some(ni) = ctx.cluster.node_index(id) else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR I don't know about node ")
+            b.push_bytes(id)
+            return reply_err_bytes(mut out, b.view_of())
+        }
+        ctx.cluster.importing[slot.to_u64()] = ni.to_u16()
+        saved(mut ctx)
+        return reply_ok(mut out)
+    }
+    reply_err(mut out, bad)
+}
+
+fn set_config_epoch(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let arg = p.arg(buf, 2)
+    let .Some(n) = pulse.cmd.parse_int(arg) else { return reply_err(mut out, "ERR value is not an integer or out of range") }
+    if n < 0 { return reply_err(mut out, "ERR Invalid config epoch specified: $n") }
+    if ctx.cluster.nodes[0].config_epoch != 0 { return reply_err(mut out, "ERR Node config epoch is already non-zero") }
+    if ctx.cluster.nodes.len() > 1 { return reply_err(mut out, "ERR The user can assign a config epoch only when the node does not know any other node.") }
+    ctx.cluster.nodes[0].config_epoch = n.to_u64()
+    if n.to_u64() > ctx.cluster.current_epoch { ctx.cluster.current_epoch = n.to_u64() }
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn bump_epoch(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let my = ctx.cluster.nodes[0].config_epoch
+    let cur = ctx.cluster.current_epoch
+    if my == cur && cur != 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("STILL $cur")
+        pulse.resp.simple(mut out, b.view_of())
+        return .Continue
+    }
+    ctx.cluster.current_epoch = cur + 1
+    ctx.cluster.nodes[0].config_epoch = ctx.cluster.current_epoch
+    saved(mut ctx)
+    let b = std.bytes.Bytes.new()
+    b.push_str("BUMPED ${ctx.cluster.current_epoch}")
+    pulse.resp.simple(mut out, b.view_of())
+    .Continue
+}
+
+fn reset_cluster(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 3 {
+        return reply_err(mut out, "ERR unknown subcommand or wrong number of arguments for 'RESET'. Try CLUSTER HELP.")
+    }
+    let hard = false
+    if p.argc() == 3 {
+        let a = p.arg(buf, 2)
+        if pulse.cmd.name_is(a, "HARD") { hard = true }
+        else if pulse.cmd.name_is(a, "SOFT") { hard = false }
+        else { return reply_err(mut out, "ERR syntax error") }
+    }
+    if ctx.cluster.nodes[0].is_master() && ctx.db.len() > 0 {
+        return reply_err(mut out, "ERR CLUSTER RESET can't be called with master nodes containing keys")
+    }
+    let self_node = ctx.cluster.nodes[0].clone()
+    if hard {
+        self_node.id = ctx.new_run_id()
+        self_node.shard_id = ctx.new_run_id()
+        self_node.config_epoch = 0
+        self_node.flags = pulse.cluster.MASTER | pulse.cluster.MYSELF
+        self_node.master_id = ""
+        self_node.fail_reports = 0
+        ctx.cluster.current_epoch = 0
+        ctx.cluster.last_vote_epoch = 0
+    } else {
+        self_node.flags = (self_node.flags & ~(pulse.cluster.SLAVE | pulse.cluster.FAIL | pulse.cluster.PFAIL | pulse.cluster.HANDSHAKE)) | pulse.cluster.MASTER | pulse.cluster.MYSELF
+        self_node.master_id = ""
+        self_node.fail_reports = 0
+        if self_node.config_epoch == 0 && ctx.cluster.current_epoch > 0 { self_node.config_epoch = ctx.cluster.current_epoch }
+    }
+    ctx.cluster.nodes = [self_node]
+    ctx.cluster.clear_slots()
+    saved(mut ctx)
+    let _ = now
+    reply_ok(mut out)
+}
+
+fn meet(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 5 {
+        return reply_err(mut out, "ERR unknown subcommand or wrong number of arguments for 'MEET'. Try CLUSTER HELP.")
+    }
+    let host = p.arg(buf, 2)
+    let port_arg = p.arg(buf, 3)
+    let .Some(port_n) = pulse.cmd.parse_int(port_arg) else {
+        return reply_err_bytes(mut out, meet_bad_addr(host, port_arg).view_of())
+    }
+    if port_n <= 0 || port_n > 65535 {
+        return reply_err_bytes(mut out, meet_bad_addr(host, port_arg).view_of())
+    }
+    let addr_ok = host.len > 0 && (host.eq(b"localhost") || parse_ip_ok(host))
+    if !addr_ok { return reply_err_bytes(mut out, meet_bad_addr(host, port_arg).view_of()) }
+    let bus: u16 = 0
+    if p.argc() == 5 {
+        let bus_arg = p.arg(buf, 4)
+        let .Some(bn) = pulse.cmd.parse_int(bus_arg) else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR Invalid bus port specified: ")
+            b.push_bytes(bus_arg)
+            return reply_err_bytes(mut out, b.view_of())
+        }
+        if bn <= 0 || bn > 65535 {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR Invalid bus port specified: ")
+            b.push_bytes(bus_arg)
+            return reply_err_bytes(mut out, b.view_of())
+        }
+        bus = bn.to_u16()
+    } else { bus = (port_n.to_u64() + 10_000u64).to_u16() }
+    pulse.cluster_io.meet(mut ctx, host, port_n.to_u16(), bus, now)
+    reply_ok(mut out)
+}
+
+fn parse_ip_ok(host: [u8]) -> bool {
+    let text = pulse.ctx.bytes_to_str(host)
+    try { let _ = std.sys.IpAddr.parse(text)?; true } catch { std.Malformed { .. } => false }
+}
+
+fn meet_bad_addr(host: [u8], port: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR Invalid node address specified: ")
+    b.push_bytes(host)
+    b.push_byte(':')
+    b.push_bytes(port)
+    b
+}
+
+fn forget(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let id = p.arg(buf, 2)
+    if ctx.cluster.nodes[0].id == pulse.ctx.bytes_to_str(id) {
+        return reply_err(mut out, "ERR I tried hard but I can't forget myself...")
+    }
+    let .Some(ni) = ctx.cluster.node_index(id) else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Unknown node ")
+        b.push_bytes(id)
+        return reply_err_bytes(mut out, b.view_of())
+    }
+    ctx.cluster.remove_node(ni)
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn replicate(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let id = p.arg(buf, 2)
+    if ctx.cluster.nodes[0].id == pulse.ctx.bytes_to_str(id) {
+        return reply_err(mut out, "ERR Can't replicate myself")
+    }
+    let .Some(ni) = ctx.cluster.node_index(id) else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Unknown node ")
+        b.push_bytes(id)
+        return reply_err_bytes(mut out, b.view_of())
+    }
+    if ctx.cluster.nodes[ni].is_slave() {
+        return reply_err(mut out, "ERR I can only replicate a master, not a replica.")
+    }
+    if ctx.cluster.nodes[0].is_master() {
+        let owned: u64 = 0
+        for s in 0..pulse.cluster.SLOTS { if ctx.cluster.owners[s] == 0u16 { owned += 1 } }
+        if owned > 0 || ctx.db.len() > 0 {
+            return reply_err(mut out, "ERR To set a master the node must be empty and without assigned slots.")
+        }
+    }
+    let target = ctx.cluster.nodes[ni].clone()
+    ctx.cluster.nodes[0].flags = (ctx.cluster.nodes[0].flags & ~pulse.cluster.MASTER) | pulse.cluster.SLAVE
+    ctx.cluster.nodes[0].master_id = target.id.clone()
+    ctx.cluster.nodes[0].shard_id = target.shard_id.clone()
+    if target.port > 0 {
+        pulse.repl.set_replica(mut ctx, target.ip, target.port, now, true)
+    }
+    saved(mut ctx)
+    reply_ok(mut out)
+}
+
+fn replicas(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let id = p.arg(buf, 2)
+    let .Some(ni) = ctx.cluster.node_index(id) else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Unknown node ")
+        b.push_bytes(id)
+        return reply_err_bytes(mut out, b.view_of())
+    }
+    if !ctx.cluster.nodes[ni].is_master() {
+        return reply_err(mut out, "ERR The specified node is not a master")
+    }
+    let master_id = ctx.cluster.nodes[ni].id.clone()
+    let lines: Vec<str> = []
+    for i in 0..ctx.cluster.nodes.len() {
+        if ctx.cluster.nodes[i].master_id == master_id && ctx.cluster.nodes[i].is_slave() {
+            lines.push(ctx.cluster.node_line(i, true))
+        }
+    }
+    pulse.resp.array(mut out, lines.len())
+    for line in lines { pulse.resp.bulk_str(mut out, line) }
+    .Continue
+}
+
+fn count_reports(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let id = p.arg(buf, 2)
+    let .Some(ni) = ctx.cluster.node_index(id) else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Unknown node ")
+        b.push_bytes(id)
+        return reply_err_bytes(mut out, b.view_of())
+    }
+    pulse.resp.integer(mut out, ctx.cluster.nodes[ni].fail_reports.to_i64())
+    .Continue
+}
+
+fn failover(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 3 {
+        return reply_err(mut out, "ERR unknown subcommand or wrong number of arguments for 'FAILOVER'. Try CLUSTER HELP.")
+    }
+    if p.argc() == 3 {
+        let w = p.arg(buf, 2)
+        if !pulse.cmd.name_is(w, "FORCE") && !pulse.cmd.name_is(w, "TAKEOVER") {
+            return reply_err(mut out, "ERR syntax error")
+        }
+    }
+    if ctx.cluster.nodes[0].is_master() {
+        return reply_err(mut out, "ERR You should send CLUSTER FAILOVER to a replica")
+    }
+    reply_err(mut out, "ERR CLUSTER FAILOVER is not supported yet")
+}
+
+fn cluster_slots(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
+    let st = ctx.cluster
+    let ranges: Vec<(u16, u16, u16)> = []
+    let s: u64 = 0
+    while s < pulse.cluster.SLOTS {
+        let o = st.owners[s]
+        if o == pulse.cluster.NONE { s += 1; continue }
+        let start = s
+        s += 1
+        while s < pulse.cluster.SLOTS && st.owners[s] == o { s += 1 }
+        ranges.push((start.to_u16(), (s - 1).to_u16(), o))
+    }
+    pulse.resp.array(mut out, ranges.len())
+    for (a, b, oi) in ranges {
+        pulse.resp.array(mut out, 3)
+        pulse.resp.integer(mut out, a.to_i64())
+        pulse.resp.integer(mut out, b.to_i64())
+        slot_node_info(mut out, st, oi.to_u64(), resp)
+        let master_id = st.nodes[oi.to_u64()].id.clone()
+        for j in 0..st.nodes.len() {
+            if j != oi.to_u64() && st.nodes[j].is_slave() && st.nodes[j].master_id == master_id {
+                slot_node_info(mut out, st, j, resp)
+            }
+        }
+    }
+    .Continue
+}
+
+fn slot_node_info(mut out: std.bytes.Bytes, st: pulse.cluster.State, idx: u64, resp: u8) {
+    let n = st.nodes[idx]
+    pulse.resp.array(mut out, 4)
+    pulse.resp.bulk_str(mut out, n.ip)
+    pulse.resp.integer(mut out, n.port.to_i64())
+    pulse.resp.bulk_str(mut out, n.id)
+    if n.hostname.len > 0 {
+        pulse.resp.map(mut out, resp, 1)
+        pulse.resp.bulk(mut out, b"hostname")
+        pulse.resp.bulk_str(mut out, n.hostname)
+    } else {
+        pulse.resp.map(mut out, resp, 0)
+    }
+}
+
+fn push_range_pairs(mut out: std.bytes.Bytes, st: pulse.cluster.State, idx: u64) {
+    let s: u64 = 0
+    while s < pulse.cluster.SLOTS {
+        if st.owners[s] == pulse.cluster.NONE || st.owners[s].to_u64() != idx { s += 1; continue }
+        let start = s
+        s += 1
+        while s < pulse.cluster.SLOTS && st.owners[s] != pulse.cluster.NONE && st.owners[s].to_u64() == idx { s += 1 }
+        pulse.resp.integer(mut out, start.to_i64())
+        pulse.resp.integer(mut out, (s - 1).to_i64())
+    }
+}
+
+fn str_in(list: Vec<str>, s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+fn cluster_shards(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
+    let st = ctx.cluster
+    // One shard per master, in node order.
+    let masters: Vec<u64> = []
+    let seen: Vec<str> = []
+    for i in 0..st.nodes.len() {
+        if !st.nodes[i].is_master() { continue }
+        if st.nodes[i].shard_id.len > 0 && str_in(seen, st.nodes[i].shard_id) { continue }
+        if st.nodes[i].shard_id.len > 0 { seen.push(st.nodes[i].shard_id.clone()) }
+        masters.push(i)
+    }
+    pulse.resp.array(mut out, masters.len())
+    for mi in masters {
+        let shard_id = st.nodes[mi].shard_id.clone()
+        let master_id = st.nodes[mi].id.clone()
+        pulse.resp.map(mut out, resp, 2)
+        pulse.resp.bulk(mut out, b"slots")
+        let nslots: u64 = 0
+        {
+            let s: u64 = 0
+            while s < pulse.cluster.SLOTS {
+                if st.owners[s] != pulse.cluster.NONE && st.owners[s].to_u64() == mi {
+                    nslots += 2
+                    s += 1
+                    while s < pulse.cluster.SLOTS && st.owners[s] != pulse.cluster.NONE && st.owners[s].to_u64() == mi { s += 1 }
+                } else { s += 1 }
+            }
+        }
+        pulse.resp.array(mut out, nslots)
+        push_range_pairs(mut out, st, mi)
+        pulse.resp.bulk(mut out, b"nodes")
+        let count: u64 = 1
+        for j in 0..st.nodes.len() {
+            if j != mi && st.nodes[j].is_slave() && st.nodes[j].master_id == master_id { count += 1 }
+        }
+        pulse.resp.array(mut out, count)
+        shard_node(mut out, st, mi, resp, true)
+        for j in 0..st.nodes.len() {
+            if j != mi && st.nodes[j].is_slave() && st.nodes[j].master_id == master_id {
+                shard_node(mut out, st, j, resp, false)
+            }
+        }
+        let _ = shard_id
+    }
+    .Continue
+}
+
+fn shard_node(mut out: std.bytes.Bytes, st: pulse.cluster.State, idx: u64, resp: u8, master: bool) {
+    let n = st.nodes[idx]
+    let has_host = n.hostname.len > 0
+    pulse.resp.map(mut out, resp, if has_host { 8u64 } else { 7u64 })
+    pulse.resp.bulk(mut out, b"id")
+    pulse.resp.bulk_str(mut out, n.id)
+    pulse.resp.bulk(mut out, b"port")
+    pulse.resp.integer(mut out, n.port.to_i64())
+    pulse.resp.bulk(mut out, b"ip")
+    pulse.resp.bulk_str(mut out, n.ip)
+    pulse.resp.bulk(mut out, b"endpoint")
+    pulse.resp.bulk_str(mut out, pulse.cluster.endpoint(st, n))
+    if has_host {
+        pulse.resp.bulk(mut out, b"hostname")
+        pulse.resp.bulk_str(mut out, n.hostname)
+    }
+    pulse.resp.bulk(mut out, b"role")
+    pulse.resp.bulk_str(mut out, if master { "master" } else { "replica" })
+    pulse.resp.bulk(mut out, b"replication-offset")
+    pulse.resp.integer(mut out, n.repl_offset)
+    pulse.resp.bulk(mut out, b"health")
+    pulse.resp.bulk_str(mut out, if (n.flags & (pulse.cluster.FAIL | pulse.cluster.PFAIL)) != 0 { "fail" } else { "online" })
+}
+
+// ---------------------------------------------------------------------------
+// CLUSTER SLOT-STATS
+
+fn stat_mode_has(mode: u8, metric: str) -> bool {
+    if metric == "key-count" { return true }
+    if mode == pulse.cluster.STAT_YES { return true }
+    if metric == "memory-bytes" { return mode == pulse.cluster.STAT_MEM }
+    if metric == "cpu-usec" { return mode == pulse.cluster.STAT_CPU }
+    if metric == "network-bytes-in" || metric == "network-bytes-out" { return mode == pulse.cluster.STAT_NET }
+    false
+}
+
+fn slot_memory(mut ctx: pulse.ctx.Ctx, slot: u16, now: i64) -> u64 {
+    let entries: Vec<u64> = []
+    ctx.db.slot_entries(slot, 1_000_000u64, mut entries)
+    let total: u64 = 0
+    for idx in entries {
+        if ctx.db.entry_live(idx, now) { total += ctx.db.entry_size(idx) }
+    }
+    total
+}
+
+fn stat_value(mut ctx: pulse.ctx.Ctx, slot: u16, metric: str, now: i64) -> u64 {
+    if metric == "key-count" { return ctx.db.slot_count(slot) }
+    if metric == "memory-bytes" { return slot_memory(mut ctx, slot, now) }
+    if metric == "cpu-usec" { return ctx.cluster.slot_cpu[slot.to_u64()] }
+    if metric == "network-bytes-in" { return ctx.cluster.slot_net_in[slot.to_u64()] }
+    if metric == "network-bytes-out" { return ctx.cluster.slot_net_out[slot.to_u64()] }
+    0
+}
+
+fn write_slot_stats(mut ctx: pulse.ctx.Ctx, slot: u16, mut out: std.bytes.Bytes, resp: u8, now: i64) {
+    let mode = ctx.cluster.stats_mode
+    let fields: u64 = if mode == pulse.cluster.STAT_YES { 5 }
+        else if mode == pulse.cluster.STAT_MEM { 2 }
+        else if mode == pulse.cluster.STAT_CPU { 2 }
+        else if mode == pulse.cluster.STAT_NET { 3 }
+        else { 1 }
+    pulse.resp.array(mut out, 2)
+    pulse.resp.integer(mut out, slot.to_i64())
+    pulse.resp.map(mut out, resp, fields)
+    pulse.resp.bulk(mut out, b"key-count")
+    pulse.resp.integer(mut out, ctx.db.slot_count(slot).to_i64())
+    if mode == pulse.cluster.STAT_YES || mode == pulse.cluster.STAT_MEM {
+        pulse.resp.bulk(mut out, b"memory-bytes")
+        pulse.resp.integer(mut out, slot_memory(mut ctx, slot, now).to_i64())
+    }
+    if mode == pulse.cluster.STAT_YES || mode == pulse.cluster.STAT_CPU {
+        pulse.resp.bulk(mut out, b"cpu-usec")
+        pulse.resp.integer(mut out, ctx.cluster.slot_cpu[slot.to_u64()].to_i64())
+    }
+    if mode == pulse.cluster.STAT_YES || mode == pulse.cluster.STAT_NET {
+        pulse.resp.bulk(mut out, b"network-bytes-in")
+        pulse.resp.integer(mut out, ctx.cluster.slot_net_in[slot.to_u64()].to_i64())
+        pulse.resp.bulk(mut out, b"network-bytes-out")
+        pulse.resp.integer(mut out, ctx.cluster.slot_net_out[slot.to_u64()].to_i64())
+    }
+}
+
+fn slot_stats(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
+    let argc = p.argc()
+    let sub = p.arg(buf, 2)
+    let shape = "ERR unknown subcommand or wrong number of arguments for 'SLOT-STATS'. Try CLUSTER HELP."
+    if pulse.cmd.name_is(sub, "SLOTSRANGE") {
+        if argc != 5 { return reply_err(mut out, shape) }
+        return slot_range_query(mut ctx, p, buf, mut out, resp)
+    }
+    if pulse.cmd.name_is(sub, "ORDERBY") {
+        if argc < 5 { return reply_err(mut out, shape) }
+        let metric_b = p.arg(buf, 3)
+        let metric = pulse.ctx.bytes_to_str(metric_b)
+        if !stat_mode_has(ctx.cluster.stats_mode, metric) {
+            return reply_err(mut out, "ERR Unrecognized sort metric for ORDERBY.")
+        }
+        let has_limit = false
+        let limit: u64 = pulse.cluster.SLOTS
+        let asc = false
+        let has_order = false
+        let i: u64 = 4
+        while i < argc {
+            let w = p.arg(buf, i)
+            if pulse.cmd.name_is(w, "LIMIT") {
+                if has_limit { return reply_err(mut out, "ERR Multiple filters of the same type are disallowed.") }
+                if i + 1 >= argc { return reply_err(mut out, "ERR syntax error") }
+                let .Some(n) = pulse.cmd.parse_int(p.arg(buf, i + 1)) else {
+                    return reply_err(mut out, "ERR Limit has to lie in between 1 and 16384 (maximum number of slots).")
+                }
+                if n < 1 || n > 16384 { return reply_err(mut out, "ERR Limit has to lie in between 1 and 16384 (maximum number of slots).") }
+                has_limit = true
+                limit = n.to_u64()
+                i += 2
+                continue
+            }
+            if pulse.cmd.name_is(w, "ASC") || pulse.cmd.name_is(w, "DESC") {
+                if has_order { return reply_err(mut out, "ERR Multiple filters of the same type are disallowed.") }
+                has_order = true
+                asc = pulse.cmd.name_is(w, "ASC")
+                i += 1
+                continue
+            }
+            return reply_err(mut out, "ERR syntax error")
+        }
+        let items: Vec<(u64, u64)> = []
+        for s in 0..pulse.cluster.SLOTS {
+            if ctx.cluster.owners[s] != 0u16 { continue }
+            let v = stat_value(mut ctx, s.to_u16(), metric, ctx.now_ms)
+            items.push((v, s))
+        }
+        if asc {
+            items.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } })
+        } else {
+            items.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } })
+        }
+        let n = pulse.cmd.least(limit, items.len())
+        pulse.resp.array(mut out, n)
+        for j in 0..n { write_slot_stats(mut ctx, items[j].1.to_u16(), mut out, resp, ctx.now_ms) }
+        return .Continue
+    }
+    reply_err(mut out, shape)
+}
+
+fn slot_range_query(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
+    let .Some(sn) = pulse.cmd.parse_int(p.arg(buf, 3)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+    let .Some(en) = pulse.cmd.parse_int(p.arg(buf, 4)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+    if sn < 0 || en < 0 || sn >= pulse.cluster.SLOTS.to_i64() || en >= pulse.cluster.SLOTS.to_i64() {
+        return reply_err(mut out, "ERR Invalid or out of range slot")
+    }
+    if sn > en { return reply_err(mut out, "ERR Start slot number $sn is greater than end slot number $en") }
+    let slots: Vec<u64> = []
+    let s = sn.to_u64()
+    while s <= en.to_u64() {
+        if ctx.cluster.owners[s] == 0u16 { slots.push(s) }
+        s += 1
+    }
+    pulse.resp.array(mut out, slots.len())
+    for s in slots { write_slot_stats(mut ctx, s.to_u16(), mut out, resp, ctx.now_ms) }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// CLUSTER MIGRATION (stage 1/2: status and cancel are empty; import validates its arguments)
+
+fn migration(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() < 4 {
+        return pulse.cmd.reply_arity(mut out, "cluster|migration")
+    }
+    let sub = p.arg(buf, 2)
+    let argc = p.argc()
+    if pulse.cmd.name_is(sub, "IMPORT") {
+        if argc < 5 || (argc - 3) % 2 != 0 {
+            return pulse.cmd.reply_arity(mut out, "cluster|migration")
+        }
+        let i: u64 = 3
+        let source: u64 = 0
+        let have = false
+        while i < argc {
+            let .Some(a) = parse_slot(p.arg(buf, i)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+            let .Some(b) = parse_slot(p.arg(buf, i + 1)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+            if a > b { return reply_err(mut out, "ERR start slot number $a is greater than end slot number $b") }
+            let s = a
+            while s <= b {
+                let o = ctx.cluster.owners[s.to_u64()]
+                if o == pulse.cluster.NONE { return reply_err(mut out, "ERR slot has no owner: $s") }
+                if o == 0u16 { return reply_err(mut out, "ERR this node is already the owner of the slot range") }
+                if have && o.to_u64() != source { return reply_err(mut out, "ERR slots belong to different source nodes") }
+                source = o.to_u64()
+                have = true
+                s += 1
+            }
+            i += 2
+        }
+        return reply_err(mut out, "ERR CLUSTER MIGRATION is not supported yet")
+    }
+    if pulse.cmd.name_is(sub, "STATUS") {
+        if argc == 4 && pulse.cmd.name_is(p.arg(buf, 3), "ALL") {
+            pulse.resp.array(mut out, 0)
+            return .Continue
+        }
+        if argc == 5 && pulse.cmd.name_is(p.arg(buf, 3), "ID") {
+            pulse.resp.array(mut out, 0)
+            return .Continue
+        }
+        return pulse.cmd.reply_arity(mut out, "cluster|migration")
+    }
+    if pulse.cmd.name_is(sub, "CANCEL") {
+        if argc == 4 && pulse.cmd.name_is(p.arg(buf, 3), "ALL") {
+            pulse.resp.integer(mut out, 0)
+            return .Continue
+        }
+        if argc == 5 && pulse.cmd.name_is(p.arg(buf, 3), "ID") {
+            pulse.resp.integer(mut out, 0)
+            return .Continue
+        }
+        return pulse.cmd.reply_arity(mut out, "cluster|migration")
+    }
+    reply_err(mut out, "ERR unknown subcommand or wrong number of arguments for 'MIGRATION'. Try CLUSTER HELP.")
 }

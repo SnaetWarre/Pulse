@@ -41,7 +41,7 @@ pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
             "commandstats" => pulse.cmd_stats.info_commandstats(mut b, ctx),
             "errorstats" => pulse.cmd_stats.info_errorstats(mut b, ctx),
             "latencystats" => pulse.cmd_stats.info_latencystats(mut b, ctx),
-            "cluster" => b.push_str("# Cluster\r\ncluster_enabled:0\r\n"),
+            "cluster" => b.push_str("# Cluster\r\ncluster_enabled:${if ctx.cluster.on { 1u8 } else { 0u8 }}\r\n"),
             "keyspace" => keyspace(mut b, ctx, now),
             "keysizes" => keysizes(mut b, mut ctx),
             _ => b.push_str("# Streams\r\n"),
@@ -83,7 +83,7 @@ fn push_zeros(mut b: std.bytes.Bytes, names: str) {
 fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     let up = if ctx.now_ms > ctx.start_ms { (ctx.now_ms - ctx.start_ms) / 1000 } else { 0 }
     let hz = ctx.config_get(b"hz") ?? "10"
-    b.push_str("# Server\r\nredis_version:8.12.2\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:standalone\r\n")
+    b.push_str("# Server\r\nredis_version:8.12.2\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:${if ctx.cluster.on { "cluster" } else { "standalone" }}\r\n")
     b.push_str("os:${ctx.process.system}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:${ctx.network}\r\natomicvar_api:c11-builtin\r\ngcc_version:0.0.0\r\n")
     let tcp_port = if ctx.port != 0 { ctx.port } else { ctx.tls_port }
     b.push_str("process_id:${ctx.process.id}\r\nprocess_supervised:no\r\nrun_id:${ctx.run_id}\r\ntcp_port:$tcp_port\r\nserver_time_usec:${ctx.now_us}\r\n")

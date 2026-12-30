@@ -306,6 +306,10 @@ pub struct Session {
     pub from_master: bool = false
     /// A connection from a replica to this server.
     pub replica_link: bool = false
+    /// CLUSTER ASKING: the next command may touch an importing slot.
+    pub asking: bool = false
+    /// CLUSTER READONLY: reads of this replica's master's slots run locally.
+    pub readonly: bool = false
 }
 
 pub fn Session.new() -> Session {
@@ -465,6 +469,8 @@ pub struct Ctx {
     pub repl: pulse.repl.State = pulse.repl.State {}
     /// The outgoing TLS client of the master link, when tls-replication is on.
     pub link_tls: Option<pulse.tls.Client> = .None
+    /// Cluster layout and the slot statistics, empty when cluster mode is off.
+    pub cluster: pulse.cluster.State = pulse.cluster.State {}
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
@@ -611,6 +617,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
     if eq_ci(name, "save") || eq_ci(name, "stop-writes-on-bgsave-error") || eq_ci(name, "auto-aof-rewrite-percentage") || eq_ci(name, "auto-aof-rewrite-min-size") || eq_ci(name, "appendfsync") { pulse.save.configure(mut ctx) }
     if eq_ci(name, "tracking-table-max-keys") { ctx.track.max_keys = ctx.config_u64(name) }
+    if name.len() > 8 && eq_ci(name[0..8], "cluster-") { pulse.cluster.config_changed(mut ctx, name, value) }
     pulse.repl.gates_changed(mut ctx, name)
     if eq_ci(name, "requirepass") && ctx.users.all[0] is .Some(_) {
         let u = ctx.users.duplicate(0)

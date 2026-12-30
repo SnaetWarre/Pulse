@@ -8616,6 +8616,198 @@ def tls_without_openssl(ctx):
     ctx.check("blocked", p.returncode != 0 and "libssl" in text and "BLOCKED_DLOPEN" in text, (p.returncode, text[-500:]))
 
 
+def cluster_node_line(node_id, port, bus, flags, master, epoch, slots, shard, hostname=""):
+    return f"{node_id} 127.0.0.1:{port}@{bus},{hostname},tls-port=0,shard-id={shard} {flags} {master} 0 0 {epoch} connected {slots}".rstrip()
+
+
+def _cluster_ports(n):
+    ports = []
+    while len(ports) < n:
+        p = free_port()
+        if p not in ports and p not in EXCLUDED_PORTS:
+            ports.append(p)
+    return ports
+
+
+@test("cluster_stage1_routing", checks=("replies", "redirects", "ask", "readonly", "multi", "scripts", "stats", "persist"), pulse_only=True, timeout=40)
+def cluster_stage1_routing(ctx):
+    ids = ["a" * 40, "b" * 40, "c" * 40, "d" * 40]
+    shards = ["1" * 40, "2" * 40, "3" * 40, "1" * 40]
+    ports = _cluster_ports(8)
+    cports = ports[:4]
+    bports = ports[4:]
+    ranges = ["0-5460", "5461-10922", "10923-16383"]
+    roots = []
+    srvs = []
+    for i in range(4):
+        d = os.path.join(ctx.tmpdir, f"cluster-{i}")
+        os.makedirs(d, exist_ok=True)
+        roots.append(d)
+        lines = []
+        for j in range(3):
+            flags = "myself,master" if i == j else "master"
+            lines.append(cluster_node_line(ids[j], cports[j], bports[j], flags, "-", j + 1, ranges[j], shards[j]))
+        if i == 3:
+            lines.append(cluster_node_line(ids[3], cports[3], bports[3], "myself,slave", ids[0], 1, "", shards[0]))
+        else:
+            lines.append(cluster_node_line(ids[3], cports[3], bports[3], "slave", ids[0], 1, "", shards[0]))
+        lines.append("vars currentEpoch 3 lastVoteEpoch 0")
+        with open(os.path.join(d, "nodes.conf"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+        args = [
+            "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf",
+            "--cluster-announce-ip", "127.0.0.1", "--cluster-port", str(bports[i]),
+            "--cluster-node-timeout", "3000",
+        ]
+        if i == 0:
+            args += ["--cluster-slot-stats-enabled", "yes"]
+        srv = ServerProc("pulse", cports[i], d, extra_args=args)
+        ctx.servers.append(srv)
+        srv.start()
+        srvs.append(srv)
+    a, b, c, d = (ctx.conn(s) for s in srvs)
+    raw, _ = a.command("CLUSTER", "INFO")
+    ctx.check("replies",
+              b"cluster_state:ok\r\n" in raw and b"cluster_slots_assigned:16384\r\n" in raw
+              and b"cluster_known_nodes:4\r\n" in raw and b"cluster_size:3\r\n" in raw, raw[:200])
+    raw, _ = a.command("INFO", "server")
+    assert b"redis_mode:cluster\r\n" in raw, raw[:200]
+    raw, _ = a.command("INFO", "cluster")
+    assert b"cluster_enabled:1\r\n" in raw, raw[-200:]
+    raw, _ = a.command("CLUSTER", "NODES")
+    ctx.check("replies", ids[0].encode() in raw and b"myself,master" in raw and b"0-5460" in raw, raw[:300])
+    # Redirects, cross-slot and command limits.
+    raw, _ = a.command("GET", "foo")
+    ctx.check("redirects", raw == f"-MOVED 12182 127.0.0.1:{cports[2]}\r\n".encode(), raw)
+    raw, _ = a.command("MGET", "foo", "bar")
+    assert raw == b"-CROSSSLOT Keys in request don't hash to the same slot\r\n", raw
+    raw, _ = a.command("SET", "bar", "v1")
+    assert raw == b"+OK\r\n", raw
+    raw, _ = a.command("SELECT", "1")
+    assert raw == b"-ERR SELECT is not allowed in cluster mode\r\n", raw
+    raw, _ = a.command("SWAPDB", "0", "1")
+    assert raw == b"-ERR SWAPDB is not allowed in cluster mode\r\n", raw
+    raw, _ = a.command("MOVE", "bar", "1")
+    assert raw == b"-ERR MOVE is not allowed in cluster mode\r\n", raw
+    raw, _ = a.command("MOVE", "foo", "1")
+    assert raw.startswith(b"-MOVED 12182 "), raw
+    raw, _ = b.command("SET", "bar", "v1")
+    assert raw == f"-MOVED 5061 127.0.0.1:{cports[0]}\r\n".encode(), raw
+    # MULTI/EXEC queue checks and cross-slot at EXEC.
+    a.command("MULTI")
+    assert a.command("SET", "bar", "1")[0] == b"+QUEUED\r\n"
+    assert a.command("SET", "baz", "2")[0] == b"+QUEUED\r\n"
+    raw, _ = a.command("EXEC")
+    assert raw == b"-CROSSSLOT Keys in request don't hash to the same slot\r\n", raw
+    a.command("MULTI")
+    assert a.command("GET", "bar")[0] == b"+QUEUED\r\n"
+    raw, _ = a.command("GET", "foo")
+    assert raw.startswith(b"-MOVED 12182 "), raw
+    raw, _ = a.command("EXEC")
+    assert raw.startswith(b"-EXECABORT Transaction discarded because of previous errors."), raw
+    ctx.check("multi", True)
+    # Scripts: local keys work, non-local keys and cross-slot calls are refused.
+    raw, _ = a.command("EVAL", "return redis.call('set','bar','9')", "0")
+    assert raw == b"+OK\r\n", raw
+    raw, _ = a.command("EVAL", "return redis.call('set','foo','9')", "0")
+    assert raw.startswith(b"-ERR Script attempted to access a non local key in a cluster node script: "), raw
+    raw, _ = a.command("EVAL", "return redis.call('mget','bar','baz')", "0")
+    assert raw.startswith(b"-ERR Command 'mget' in script attempted to access keys that don't hash to the same slot script: "), raw
+    raw, _ = a.command("EVAL", "return 1", "0")
+    assert raw == b":1\r\n", raw
+    raw, _ = a.command("EVAL", "return redis.call('mget','foo','bar')", "2", "foo", "bar")
+    assert raw == b"-CROSSSLOT Keys in request don't hash to the same slot\r\n", raw
+    lib = "#!lua name=libnc\nredis.register_function{function_name='nc',callback=function() return 1 end,flags={'no-cluster'}}"
+    assert a.command("FUNCTION", "LOAD", lib)[0].startswith(b"$5\r\nlibnc")
+    raw, _ = a.command("FCALL", "nc", "0")
+    assert raw == b"-ERR Can not run script on cluster, 'no-cluster' flag is set.\r\n", raw
+    ctx.check("scripts", True)
+    # Sharded pub/sub is slot-addressed.
+    raw, _ = a.command("SPUBLISH", "foo", "x")
+    assert raw.startswith(b"-MOVED 12182 "), raw
+    raw, _ = a.command("SSUBSCRIBE", "foo")
+    assert raw.startswith(b"-MOVED 12182 "), raw
+    # ASK migration: MIGRATING on the owner, IMPORTING on the destination.
+    a.command("SET", "bar", "v1")
+    assert a.command("CLUSTER", "SETSLOT", "5061", "MIGRATING", ids[2])[0] == b"+OK\r\n"
+    assert c.command("CLUSTER", "SETSLOT", "5061", "IMPORTING", ids[0])[0] == b"+OK\r\n"
+    raw, _ = a.command("GET", "bar")
+    assert raw == b"$2\r\nv1\r\n", raw
+    raw, _ = a.command("GET", "{bar}missing")
+    assert raw == f"-ASK 5061 127.0.0.1:{cports[2]}\r\n".encode(), raw
+    raw, _ = a.command("MGET", "bar", "{bar}m2")
+    assert raw == b"-TRYAGAIN Multiple keys request during rehashing of slot\r\n", raw
+    raw, _ = c.command("GET", "bar")
+    assert raw.startswith(b"-MOVED 5061 "), raw
+    assert c.command("ASKING")[0] == b"+OK\r\n"
+    raw, _ = c.command("GET", "bar")
+    assert raw == b"$-1\r\n", raw
+    raw, _ = c.command("GET", "bar")
+    assert raw.startswith(b"-MOVED 5061 "), raw
+    ctx.check("ask", True)
+    # ASKING is consumed by the next command, even one without keys.
+    c.command("ASKING")
+    c.command("PING")
+    raw, _ = c.command("GET", "bar")
+    assert raw.startswith(b"-MOVED 5061 "), raw
+    a.command("CLUSTER", "SETSLOT", "5061", "STABLE")
+    c.command("CLUSTER", "SETSLOT", "5061", "STABLE")
+    # A replica only serves reads of its master's slots after READONLY.
+    raw, _ = d.command("GET", "bar")
+    assert raw == f"-MOVED 5061 127.0.0.1:{cports[0]}\r\n".encode(), raw
+    assert d.command("READONLY")[0] == b"+OK\r\n"
+    raw, _ = d.command("GET", "bar")
+    assert raw == b"$-1\r\n", raw
+    raw, _ = d.command("SET", "bar", "x")
+    assert raw == f"-MOVED 5061 127.0.0.1:{cports[0]}\r\n".encode(), raw
+    assert d.command("READWRITE")[0] == b"+OK\r\n"
+    raw, _ = d.command("GET", "bar")
+    assert raw.startswith(b"-MOVED 5061 "), raw
+    ctx.check("readonly", True)
+    # Slot statistics and per-slot key lists.
+    raw, _ = a.command("CLUSTER", "COUNTKEYSINSLOT", "5061")
+    assert raw == b":1\r\n", raw
+    raw, _ = a.command("CLUSTER", "GETKEYSINSLOT", "5061", "10")
+    assert b"bar" in raw, raw
+    raw, _ = a.command("CLUSTER", "SLOT-STATS", "SLOTSRANGE", "5061", "5061")
+    assert b"key-count" in raw and b"memory-bytes" in raw and b"cpu-usec" in raw and b"network-bytes-in" in raw, raw
+    stats = bytes(raw)
+    metrics = {}
+    parts = stats.split(b"\r\n")
+    for i in range(len(parts) - 1):
+        if parts[i] in (b"key-count", b"memory-bytes", b"cpu-usec", b"network-bytes-in", b"network-bytes-out"):
+            metrics[parts[i]] = int(parts[i + 1][1:])
+    ctx.check("stats",
+              metrics.get(b"key-count") == 1 and metrics.get(b"memory-bytes", 0) > 0
+              and metrics.get(b"cpu-usec", 1) >= 0 and metrics.get(b"network-bytes-in", 0) > 0,
+              metrics)
+    # nodes.conf is saved before the reply and survives a crash.
+    myid, _ = a.command("CLUSTER", "MYID")
+    myid = myid.split(b"\r\n")[1]
+    raw, _ = a.command("CLUSTER", "DELSLOTS", "0")
+    assert raw == b"+OK\r\n", raw
+    with open(os.path.join(roots[0], "nodes.conf")) as f:
+        conf = f.read()
+    assert myid.decode() in conf and " 1-5460" in conf, conf
+    old = srvs[0]
+    old.kill_now()
+    srv2 = ServerProc("pulse", cports[0], roots[0], extra_args=args_of(srvs[0]))
+    ctx.servers.append(srv2)
+    srv2.start()
+    a2 = ctx.conn(srv2)
+    raw, _ = a2.command("CLUSTER", "MYID")
+    assert raw.split(b"\r\n")[1] == myid, raw
+    raw, _ = a2.command("CLUSTER", "NODES")
+    assert b"1-5460" in raw and myid in raw, raw
+    ctx.check("persist", True)
+
+
+def args_of(srv):
+    # Extra args after the fixed --save "" prefix that ServerProc builds.
+    fixed = [PULSE_BIN, "--host", srv.host, "--port", str(srv.port), "--save", ""]
+    return srv.extra_args
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pulse integration tests")
     group = ap.add_mutually_exclusive_group(required=True)

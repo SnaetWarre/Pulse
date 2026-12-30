@@ -1,0 +1,130 @@
+/// Tests for cluster layout, nodes.conf and the per-slot key index.
+namespace pulse.cluster
+
+priv fn test_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([9; 16]))
+}
+
+priv fn sorted_entries(mut db: pulse.db.Db, slot: u16) -> Vec<u64> {
+    let out: Vec<u64> = []
+    db.slot_entries(slot, 1_000_000u64, mut out)
+    out.sort()
+    out
+}
+
+test "slot index follows adds, swaps, renames and flushes" {
+    let db = test_db()
+    assert db.slot_count(0) == 0
+    db.enable_slot_index()
+    let keys: Vec<Vec<u8>> = [b"alpha".to_vec(), b"beta".to_vec(), b"{tag}1".to_vec(), b"{tag}2".to_vec(), b"foo".to_vec(), b"bar".to_vec()]
+    for k in keys { db.str_put(k, b"v", 10)? }
+    assert db.len() == 6
+    // The slot count of each key is what the CRC says, and the entry list matches.
+    for k in keys {
+        let s = pulse.crc.key_slot(k)
+        let listed: u64 = 0
+        for idx in sorted_entries(mut db, s) {
+            if db.entry_key(idx).eq(k) { listed += 1 }
+        }
+        assert listed == 1
+    }
+    let tag_slot = pulse.crc.key_slot(b"{tag}1")
+    assert db.slot_count(tag_slot) == 2
+    assert sorted_entries(mut db, tag_slot).len() == 2
+    // Removing moves the last entry into the hole; lists stay consistent.
+    assert db.remove(b"beta", 10)
+    assert db.remove(b"{tag}1", 10)
+    assert db.slot_count(tag_slot) == 1
+    assert db.slot_count(pulse.crc.key_slot(b"beta")) == 0
+    assert sorted_entries(mut db, tag_slot).len() == 1
+    // Renaming changes the slot the key belongs to.
+    assert db.rename_key(b"alpha", b"{tag}3", 10) == pulse.db.RenameResult.Renamed
+    assert db.slot_count(pulse.crc.key_slot(b"alpha")) == 0
+    assert db.slot_count(tag_slot) == 2
+    assert sorted_entries(mut db, tag_slot).len() == 2
+    // Flushing empties every list.
+    db.flush()
+    assert db.len() == 0
+    assert db.slot_count(tag_slot) == 0
+    assert sorted_entries(mut db, tag_slot).len() == 0
+}
+
+test "slot index survives replacement and expiry" {
+    let db = test_db()
+    db.enable_slot_index()
+    let k: [u8] = b"k"
+    let s = pulse.crc.key_slot(k)
+    db.str_put(k, b"one", 10)?
+    db.str_put(k, b"two", 10)?
+    assert db.slot_count(s) == 1
+    db.set_expiry(k, 20, 10)
+    assert db.find(k, 15) is .Some(_)
+    assert db.find(k, 25) is .None
+    assert db.slot_count(s) == 0
+    assert sorted_entries(mut db, s).len() == 0
+}
+
+test "nodes.conf parses and writes back" {
+    let st = new_state()
+    st.on = true
+    st.init_slots()
+    let id1 = "1".repeat(40)
+    let sh1 = "a".repeat(40)
+    let id2 = "2".repeat(40)
+    let sh2 = "b".repeat(40)
+    st.add_self(id1, sh1)
+    st.add_node(Node {
+        id: id2.clone(), shard_id: sh2.clone(), ip: "10.0.0.2", port: 7001, bus_port: 17001, tls_port: 0,
+        hostname: "node-two", nodename: "second", flags: MASTER, master_id: "",
+        ping_sent: 0, pong_recv: 12345, config_epoch: 5, link_state: 1, fail_reports: 0, repl_offset: 0,
+    })
+    for s in 0..100u64 { st.owners[s] = 0u16 }
+    for s in 100..200u64 { st.owners[s] = 1u16 }
+    st.migrating[0] = 1u16
+    st.importing[150] = 0u16
+    st.current_epoch = 7
+    st.last_vote_epoch = 3
+    let text = st.config_text()
+    assert text.contains("vars currentEpoch 7 lastVoteEpoch 3\n")
+    assert text.contains("[0->-${id2}]")
+    assert text.contains("[150-<-${id1}]")
+    let other = new_state()
+    other.init_slots()
+    assert other.parse_config(std.bytes.of_str(text))
+    assert other.nodes.len() == 2
+    assert other.nodes[0].id == id1
+    assert other.nodes[1].id == id2
+    assert other.nodes[1].hostname == "node-two"
+    assert other.nodes[1].nodename == "second"
+    assert other.nodes[1].port == 7001
+    assert other.nodes[1].bus_port == 17001
+    assert other.nodes[1].config_epoch == 5
+    assert other.current_epoch == 7
+    assert other.last_vote_epoch == 3
+    assert other.owners[0] == 0u16
+    assert other.owners[150] == 1u16
+    assert other.migrating[0] == 1u16
+    assert other.importing[150] == 0u16
+    assert other.config_text() == text
+    assert other.node_line(0, false).starts_with("${id1} :0@0")
+}
+
+test "cluster state counts slots by owner health" {
+    let st = new_state()
+    st.on = true
+    st.init_slots()
+    st.add_self("1".repeat(40), "a".repeat(40))
+    st.refresh_state(0)
+    assert !st.state_ok
+    assert st.slots_assigned == 0
+    for s in 0..SLOTS { st.owners[s] = 0u16 }
+    st.refresh_state(0)
+    assert st.state_ok
+    assert st.slots_assigned == SLOTS
+    assert st.slots_ok == SLOTS
+    assert st.cluster_size == 1
+    st.nodes[0].flags = st.nodes[0].flags | FAIL
+    st.refresh_state(0)
+    assert !st.state_ok
+    assert st.slots_fail == SLOTS
+}

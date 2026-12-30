@@ -852,6 +852,7 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
 fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let d = parse_db_arg(p.arg(buf, 1))
     let .Ok(n) = d else { return db_arg_error(mut out, d) }
+    if ctx.cluster.on && n != 0 { return pulse.cmd.fail_with(mut out, "ERR SELECT is not allowed in cluster mode") }
     if n < 0i64 || n.to_u64() >= ctx.db.databases {
         pulse.resp.error(mut out, "ERR DB index is out of range")
         return .Continue
@@ -866,6 +867,7 @@ fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 }
 
 fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.cluster.on { return pulse.cmd.fail_with(mut out, "ERR SWAPDB is not allowed in cluster mode") }
     let .Ok(a) = parse_db_arg(p.arg(buf, 1)) else { return pulse.cmd.fail_with(mut out, "ERR invalid first DB index") }
     let .Ok(b) = parse_db_arg(p.arg(buf, 2)) else { return pulse.cmd.fail_with(mut out, "ERR invalid second DB index") }
     if a < 0i64 || b < 0i64 || a.to_u64() >= ctx.db.databases || b.to_u64() >= ctx.db.databases {
@@ -880,6 +882,7 @@ fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 }
 
 fn cmd_move(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.cluster.on { return pulse.cmd.fail_with(mut out, "ERR MOVE is not allowed in cluster mode") }
     let d = parse_db_arg(p.arg(buf, 2))
     let .Ok(dst) = d else { return db_arg_error(mut out, d) }
     if dst < 0i64 || dst.to_u64() >= ctx.db.databases {

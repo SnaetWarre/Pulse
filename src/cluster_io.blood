@@ -1,0 +1,13 @@
+/// Cluster bus connections. Stage 1 has no bus yet; stage 2 fills these in.
+namespace pulse.cluster_io
+
+pub fn meet(mut ctx: pulse.ctx.Ctx, host: [u8], port: u16, bus: u16, now: i64) {
+    let _ = (host, port, bus, now)
+    let _ = ctx.cluster.on
+}
+
+pub fn reply_links(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
+    let _ = (resp, ctx.cluster.on)
+    pulse.resp.array(mut out, 0)
+    .Continue
+}

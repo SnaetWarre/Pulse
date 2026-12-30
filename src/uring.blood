@@ -91,6 +91,7 @@ priv fn serve_uring(
             expire_tls_handshakes(mut ctx, mut conns, mut touched, now_ms)
             pulse.bounds.tend(mut ctx)
             pulse.cmd_migrate.tend(mut ctx)
+            if ctx.cluster.dirty { let _ = pulse.cluster.save(mut ctx) }
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
@@ -159,6 +160,7 @@ priv fn serve_uring(
             }
         }
 
+        if ctx.cluster.dirty { let _ = pulse.cluster.save(mut ctx) }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
         if pulse.repl.any_work(ctx) {
             pulse.repl.pump_journal(mut ctx)
@@ -215,6 +217,7 @@ priv fn serve_uring(
 
     pulse.cmd_migrate.close_all(mut ctx)
     pulse.repl.shutdown(mut ctx)
+    if ctx.cluster.on { let _ = pulse.cluster.save(mut ctx) }
     if ctx.aof.is_some() {
         sync_aof(mut ctx)?
     }

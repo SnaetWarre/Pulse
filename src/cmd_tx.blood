@@ -69,6 +69,13 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         abandon(mut ctx, mut ses)
         return pulse.cmd.fail_with(mut out, "EXECABORT Transaction discarded because of previous errors.")
     }
+    if ctx.cluster.on {
+        if pulse.cluster_route.check_transaction(ctx, ses.multi_queue) is .Some(why) {
+            abandon(mut ctx, mut ses)
+            pulse.resp.error(mut out, why)
+            return .Continue
+        }
+    }
     if ctx.is_spoiled(ses.slot) {
         abandon(mut ctx, mut ses)
         pulse.resp.null_array_resp(mut out, ses.resp)

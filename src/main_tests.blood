@@ -69,7 +69,7 @@ test "options: what is wrong" {
         assert refused("--port") == "$head'port'\nwrong number of arguments"
         assert refused("--bogus") == "$head'bogus'\nBad directive or wrong number of arguments"
         assert refused("--appendonly yes") == ""
-        assert refused("--cluster-enabled yes").contains("Pulse does not support this yet")
+        assert refused("--cluster-enabled yes") == ""
         let .Ok(aofcfg) = started("--appendonly yes") else { assert false; return }
         let aofon = false
         for (name, value) in aofcfg.values { if name == "appendonly" { assert value == "yes"; aofon = true } }

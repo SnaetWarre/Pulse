@@ -1,0 +1,750 @@
+/// Cluster layout: nodes, hash slots, epochs and the nodes.conf file. No sockets or command replies.
+namespace pulse.cluster
+
+pub const SLOTS: u64 = 16384
+pub const NONE: u16 = 0xffff
+
+pub const MASTER: u16 = 1
+pub const SLAVE: u16 = 2
+pub const PFAIL: u16 = 4
+pub const FAIL: u16 = 8
+pub const MYSELF: u16 = 16
+pub const HANDSHAKE: u16 = 32
+pub const NOADDR: u16 = 64
+pub const NOFAILOVER: u16 = 128
+
+pub const STAT_KINDS: u64 = 11
+pub const MSG_PING: u64 = 0
+pub const MSG_PONG: u64 = 1
+pub const MSG_MEET: u64 = 2
+pub const MSG_FAIL: u64 = 3
+pub const MSG_PUBLISH: u64 = 4
+pub const MSG_FAILOVER_AUTH_REQUEST: u64 = 5
+pub const MSG_FAILOVER_AUTH_ACK: u64 = 6
+pub const MSG_UPDATE: u64 = 7
+pub const MSG_MFSTART: u64 = 8
+pub const MSG_MODULE: u64 = 9
+pub const MSG_PUBLISH_SHARD: u64 = 10
+
+pub const MSG_NAMES: [str; 11] = ["ping", "pong", "meet", "fail", "publish", "failover_auth_request", "failover_auth_ack", "update", "mfstart", "module", "publishshard"]
+
+pub const STAT_NO: u8 = 0
+pub const STAT_YES: u8 = 1
+pub const STAT_CPU: u8 = 2
+pub const STAT_NET: u8 = 3
+pub const STAT_MEM: u8 = 4
+
+pub struct Node {
+    pub id: str = ""
+    pub shard_id: str = ""
+    pub ip: str = ""
+    pub port: u16 = 0
+    pub bus_port: u16 = 0
+    pub tls_port: u16 = 0
+    pub hostname: str = ""
+    pub nodename: str = ""
+    pub flags: u16 = 0
+    pub master_id: str = ""
+    pub ping_sent: i64 = 0
+    pub pong_recv: i64 = 0
+    pub config_epoch: u64 = 0
+    /// 1 connected, 0 disconnected.
+    pub link_state: u8 = 1
+    /// Number of other masters currently reporting this node as failed.
+    pub fail_reports: u64 = 0
+    pub repl_offset: i64 = 0
+}
+
+pub struct State {
+    pub on: bool = false
+    pub nodes: Vec<Node> = []
+    /// Per-slot owner index into `nodes`, or NONE.
+    pub owners: Vec<u16> = []
+    /// Per-slot migrating target node index, or NONE.
+    pub migrating: Vec<u16> = []
+    /// Per-slot importing source node index, or NONE.
+    pub importing: Vec<u16> = []
+    pub current_epoch: u64 = 0
+    pub last_vote_epoch: u64 = 0
+    pub config_file: str = ""
+    pub config_path: str = ""
+    /// Slot statistics counters, filled when cluster mode is on.
+    pub slot_keys: Vec<u64> = []
+    pub slot_mem: Vec<u64> = []
+    pub slot_cpu: Vec<u64> = []
+    pub slot_net_in: Vec<u64> = []
+    pub slot_net_out: Vec<u64> = []
+    pub stats_sent: Vec<u64> = []
+    pub stats_recv: Vec<u64> = []
+    pub links_exceeded: u64 = 0
+    /// Whether the cached state below is ok, and when it was computed.
+    pub state_ok: bool = false
+    pub state_at_ms: i64 = 0
+    pub slots_assigned: u64 = 0
+    pub slots_ok: u64 = 0
+    pub slots_pfail: u64 = 0
+    pub slots_fail: u64 = 0
+    pub cluster_size: u64 = 0
+    /// The preferred endpoint type from the config (0 ip, 1 hostname, 2 unknown).
+    pub endpoint_kind: u8 = 0
+    /// Claims that must be saved, so the event loop writes nodes.conf.
+    pub dirty: bool = false
+    /// The cluster secret sent in the bus extension, for internal connections.
+    pub my_shard_id: str = ""
+    pub require_full: bool = true
+    pub allow_reads_when_down: bool = false
+    pub stats_mode: u8 = 0
+    pub routed_has: bool = false
+    pub routed_slot: u16 = 0
+}
+
+pub fn new_state() -> State {
+    State {}
+}
+
+/// Fills the per-slot arrays and counters. Called once when cluster mode starts.
+pub fn State.init_slots(mut st: State) {
+    if st.owners.len() == SLOTS { return }
+    st.owners = Vec.filled(SLOTS, NONE)
+    st.migrating = Vec.filled(SLOTS, NONE)
+    st.importing = Vec.filled(SLOTS, NONE)
+    st.slot_keys = Vec.filled(SLOTS, 0u64)
+    st.slot_mem = Vec.filled(SLOTS, 0u64)
+    st.slot_cpu = Vec.filled(SLOTS, 0u64)
+    st.slot_net_in = Vec.filled(SLOTS, 0u64)
+    st.slot_net_out = Vec.filled(SLOTS, 0u64)
+    st.stats_sent = Vec.filled(STAT_KINDS, 0u64)
+    st.stats_recv = Vec.filled(STAT_KINDS, 0u64)
+}
+
+pub fn State.node_index(st: State, id: [u8]) -> Option<u64> {
+    for i in 0..st.nodes.len() {
+        if st.nodes[i].id == pulse.ctx.bytes_to_str(id) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.node_by_id(st: State, id: str) -> Option<u64> {
+    for i in 0..st.nodes.len() {
+        if st.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Node.is_master(n: Node) -> bool { n.flags & MASTER != 0 }
+pub fn Node.is_slave(n: Node) -> bool { n.flags & SLAVE != 0 }
+pub fn Node.is_self(n: Node) -> bool { n.flags & MYSELF != 0 }
+pub fn Node.failed(n: Node) -> bool { n.flags & (FAIL | PFAIL) != 0 }
+
+/// Adds an empty node with a generated id and shard id. Returns its index.
+pub fn State.add_self(mut st: State, id: str, shard: str) {
+    st.nodes.push(Node { id: id.clone(), shard_id: shard.clone(), flags: MASTER | MYSELF, link_state: 1 })
+}
+
+pub fn State.add_node(mut st: State, n: Node) -> u64 {
+    st.nodes.push(n.clone())
+    st.nodes.len() - 1
+}
+
+/// Removes node `idx`. Self cannot go. Slot ownership and slot states are remapped.
+pub fn State.remove_node(mut st: State, idx: u64) {
+    if idx == 0 || idx >= st.nodes.len() { return }
+    let gone_id = st.nodes[idx].id.clone()
+    let _ = st.nodes.try_remove(idx)
+    for i in 0..st.owners.len() {
+        st.owners[i] = remap_node(st.owners[i], idx)
+        st.migrating[i] = remap_node(st.migrating[i], idx)
+        st.importing[i] = remap_node(st.importing[i], idx)
+    }
+    // No node may keep a removed node as its master.
+    for i in 0..st.nodes.len() {
+        if st.nodes[i].master_id == gone_id { st.nodes[i].master_id = "" }
+    }
+    st.dirty = true
+}
+
+/// Clears all slot ownership, states and per-slot stats.
+fn remap_node(x: u16, gone: u64) -> u16 {
+    if x == NONE { return NONE }
+    if x.to_u64() == gone { return NONE }
+    if x.to_u64() > gone { return x - 1 }
+    x
+}
+
+pub fn State.clear_slots(mut st: State) {
+    for i in 0..st.owners.len() {
+        st.owners[i] = NONE
+        st.migrating[i] = NONE
+        st.importing[i] = NONE
+        st.slot_cpu[i] = 0
+        st.slot_net_in[i] = 0
+        st.slot_net_out[i] = 0
+    }
+    st.dirty = true
+}
+
+pub fn State.owner_of(st: State, slot: u16) -> Option<u64> {
+    let v = st.owners[slot.to_u64()]
+    if v == NONE { return .None }
+    .Some(v.to_u64())
+}
+
+/// The node of the master that serves `slot`, walking a replica to its master.
+pub fn State.master_of_node(st: State, idx: u64) -> u64 {
+    if idx >= st.nodes.len() { return 0 }
+    if st.nodes[idx].is_master() { return idx }
+    let id = st.nodes[idx].master_id.clone()
+    st.node_by_id(id) ?? 0
+}
+
+pub fn State.slot_count(st: State, slot: u16) -> u64 {
+    if st.slot_keys.len() != SLOTS { return 0 }
+    st.slot_keys[slot.to_u64()]
+}
+
+/// Recomputes `cluster_state` and the slot counters the way Redis reports them.
+pub fn State.refresh_state(mut st: State, now_ms: i64) {
+    let assigned: u64 = 0
+    let ok: u64 = 0
+    let pfail: u64 = 0
+    let fail: u64 = 0
+    let masters: u64 = 0
+    let has_slots = Vec.filled(st.nodes.len(), false)
+    for s in 0..SLOTS {
+        let o = st.owners[s]
+        if o == NONE { continue }
+        assigned += 1
+        let idx = o.to_u64()
+        if idx >= st.nodes.len() { fail += 1; continue }
+        has_slots[idx] = true
+        if st.nodes[idx].flags & FAIL != 0 { fail += 1 }
+        else if st.nodes[idx].flags & PFAIL != 0 { pfail += 1 }
+        else { ok += 1 }
+    }
+    for i in 0..st.nodes.len() {
+        if has_slots[i] && st.nodes[i].is_master() { masters += 1 }
+    }
+    st.slots_assigned = assigned
+    st.slots_ok = ok
+    st.slots_pfail = pfail
+    st.slots_fail = fail
+    st.cluster_size = masters
+    st.state_ok = assigned == SLOTS && ok == SLOTS
+    st.state_at_ms = now_ms
+}
+
+// ---------------------------------------------------------------------------
+// Formatting
+
+fn add_flag(mut b: std.bytes.Bytes, word: str) {
+    if b.len() > 0 { b.push_byte(',') }
+    b.push_str(word)
+}
+
+pub fn flag_names(n: Node) -> str {
+    let b = std.bytes.Bytes.new()
+    if n.flags & MYSELF != 0 { add_flag(mut b, "myself") }
+    if n.flags & MASTER != 0 { add_flag(mut b, "master") }
+    else if n.flags & SLAVE != 0 { add_flag(mut b, "slave") }
+    if n.flags & PFAIL != 0 { add_flag(mut b, "pfail") }
+    if n.flags & FAIL != 0 { add_flag(mut b, "fail") }
+    if n.flags & HANDSHAKE != 0 { add_flag(mut b, "handshake") }
+    if n.flags & NOADDR != 0 { add_flag(mut b, "noaddr") }
+    if n.flags & NOFAILOVER != 0 { add_flag(mut b, "nofailover") }
+    b.to_str() ?? ""
+}
+
+/// `<ip>:<port>@<bus-port>` followed by the metadata fields of nodes.conf.
+pub fn addr_of(n: Node, with_meta: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${n.ip}:${n.port}@${n.bus_port}")
+    if with_meta {
+        b.push_byte(',')
+        b.push_str(n.hostname)
+        b.push_str(",tls-port=${n.tls_port}")
+        if n.nodename.len > 0 { b.push_str(",nodename=${n.nodename}") }
+        b.push_str(",shard-id=${n.shard_id}")
+    }
+    b.to_str() ?? ""
+}
+
+/// The narrow host field that CLUSTER NODES prints with the address.
+pub fn host_meta(n: Node) -> str {
+    if n.hostname.len == 0 { return "" }
+    ",${n.hostname}"
+}
+
+/// The endpoint used in redirections and CLUSTER SHARDS.
+pub fn endpoint(st: State, n: Node) -> str {
+    if st.endpoint_kind == 1u8 && n.hostname.len > 0 { return n.hostname.clone() }
+    if st.endpoint_kind == 2u8 { return "?" }
+    n.ip.clone()
+}
+
+/// Where a client should go for `node`: `<endpoint>:<port>`.
+pub fn redirect_to(st: State, idx: u64) -> str {
+    let n = st.nodes[idx]
+    let ep = endpoint(st, n)
+    "${ep}:${n.port}"
+}
+
+pub fn State.ranges_of(st: State, idx: u64, mut b: std.bytes.Bytes) {
+    let start = NONE
+    let at: u64 = 0
+    while at <= SLOTS {
+        let is_owner = at < SLOTS && st.owners[at] != NONE && st.owners[at].to_u64() == idx
+        if is_owner {
+            if start == NONE { start = at.to_u16() }
+        } else if start != NONE {
+            if b.len() > 0 { b.push_byte(' ') }
+            b.push_str("$start")
+            if start.to_u64() != at - 1 { b.push_byte('-'); b.push_str("${at - 1}") }
+            start = NONE
+        }
+        at += 1
+    }
+}
+
+/// The CLUSTER NODES line of node `idx`, without the trailing newline.
+pub fn State.node_line(st: State, idx: u64, for_replica_list: bool) -> str {
+    let n = st.nodes[idx]
+    let b = std.bytes.Bytes.new()
+    b.push_str(n.id)
+    b.push_byte(' ')
+    b.push_str(addr_of(n, false))
+    b.push_str(host_meta(n))
+    b.push_byte(' ')
+    let flags = if n.flags & MYSELF != 0 && !for_replica_list { flag_names(n) } else {
+        let copy = n
+        copy.flags = copy.flags & ~MYSELF
+        flag_names(copy)
+    }
+    b.push_str(flags)
+    b.push_byte(' ')
+    if n.is_master() { b.push_byte('-') } else { b.push_str(n.master_id) }
+    b.push_str(" ${n.ping_sent} ${n.pong_recv} ${n.config_epoch} ${if n.link_state != 0 { "connected" } else { "disconnected" }}")
+    if !for_replica_list {
+        let slots = std.bytes.Bytes.new()
+        st.ranges_of(idx, mut slots)
+        // Migrating and importing annotations come after the ranges, as Redis prints them.
+        for s in 0..SLOTS {
+            if st.migrating[s] != NONE && st.owners[s].to_u64() == idx {
+                if slots.len() > 0 { slots.push_byte(' ') }
+                slots.push_byte('[')
+                slots.push_str("$s->-")
+                slots.push_str(st.nodes[st.migrating[s].to_u64()].id)
+                slots.push_byte(']')
+            }
+        }
+        if idx == 0 {
+            for s in 0..SLOTS {
+                if st.importing[s] != NONE {
+                    if slots.len() > 0 { slots.push_byte(' ') }
+                    slots.push_byte('[')
+                    slots.push_str("$s-<-")
+                    slots.push_str(st.nodes[st.importing[s].to_u64()].id)
+                    slots.push_byte(']')
+                }
+            }
+        }
+        if slots.len() > 0 { b.push_byte(' '); b.push_bytes(slots.view_of()) }
+    }
+    b.to_str() ?? ""
+}
+
+/// The full CLUSTER NODES text, ending in a newline when it has lines.
+pub fn State.nodes_text(st: State) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..st.nodes.len() {
+        b.push_str(st.node_line(i, false))
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+/// The whole nodes.conf text.
+pub fn State.config_text(st: State) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..st.nodes.len() {
+        let n = st.nodes[i]
+        b.push_str(n.id)
+        b.push_byte(' ')
+        b.push_str(addr_of(n, true))
+        b.push_byte(' ')
+        let copy = n
+        if copy.flags & MYSELF != 0 { copy.flags = copy.flags | MYSELF }
+        b.push_str(flag_names(copy))
+        b.push_byte(' ')
+        if n.is_master() { b.push_byte('-') } else { b.push_str(n.master_id) }
+        b.push_str(" ${if n.is_self() { 0 } else { n.ping_sent }} ${if n.is_self() { 0 } else { n.pong_recv }} ${n.config_epoch} ${if n.link_state != 0 { "connected" } else { "disconnected" }}")
+        let slots = std.bytes.Bytes.new()
+        st.ranges_of(i, mut slots)
+        for s in 0..SLOTS {
+            if st.migrating[s] != NONE && st.owners[s].to_u64() == i {
+                if slots.len() > 0 { slots.push_byte(' ') }
+                slots.push_str("[$s->-${st.nodes[st.migrating[s].to_u64()].id}]")
+            }
+        }
+        if i == 0 {
+            for s in 0..SLOTS {
+                if st.importing[s] != NONE {
+                    if slots.len() > 0 { slots.push_byte(' ') }
+                    slots.push_str("[$s-<-${st.nodes[st.importing[s].to_u64()].id}]")
+                }
+            }
+        }
+        if slots.len() > 0 { b.push_byte(' '); b.push_bytes(slots.view_of()) }
+        b.push_byte('\n')
+    }
+    b.push_str("vars currentEpoch ${st.current_epoch} lastVoteEpoch ${st.last_vote_epoch}\n")
+    b.to_str() ?? ""
+}
+
+/// Writes `text` to `path` through a temporary file, with fsync and rename.
+pub fn store(path: str, text: str, pid: i32) -> bool needs { std.sys.Fs } {
+    if path.len == 0 { return false }
+    let draft = "$path.tmp-$pid"
+    let ok = try {
+        let fd = std.sys.Fs.open(draft, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { std.sys.Fs.remove(draft) ?? (); return false }
+    let renamed = try {
+        std.sys.Fs.rename(draft, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !renamed { std.sys.Fs.remove(draft) ?? (); return false }
+    let _ = try { pulse.snapshot.sync_dir(path)?; true } catch { std.sys.IoError { .. } => false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Parsing nodes.conf
+
+fn parse_u64_bytes(s: [u8]) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let n: u64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if n > (std.u64.MAX - d) / 10 { return .None }
+        n = n * 10 + d
+    }
+    .Some(n)
+}
+
+fn parse_i64_bytes(s: [u8]) -> i64 {
+    pulse.cmd.parse_int(s) ?? 0
+}
+
+/// Parses one node line. Returns its node, slot ownership ranges and annotations.
+fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, str, bool)>) -> Option<u64> {
+    let text = pulse.ctx.bytes_to_str(line)
+    let parts = text.split(" ")
+    if parts.len() < 8 { return .None }
+    let id = parts[0].clone()
+    let addr = parts[1].clone()
+    let flags = parts[2].clone()
+    let master = parts[3].clone()
+    let ping = pulse.cmd.parse_int(std.bytes.of_str(parts[4])) ?? 0
+    let pong = pulse.cmd.parse_int(std.bytes.of_str(parts[5])) ?? 0
+    let epoch = parse_u64_bytes(std.bytes.of_str(parts[6])) ?? 0
+    let link = parts[7] == "connected"
+    // Address and metadata: ip:port@busport,hostname,tls-port=...,nodename=...,shard-id=...
+    let comma = std.bytes.find_byte(std.bytes.of_str(addr), 0, addr.len, ',')
+    let core = if comma < addr.len { addr[0..comma].clone() } else { addr.clone() }
+    let at_colon: u64 = 0
+    // IPv6 is bracketed in the form Redis writes; accept that too.
+    if core.starts_with("[") {
+        let close = std.bytes.find_byte(std.bytes.of_str(core), 0, core.len, ']')
+        if close < core.len { at_colon = close + 1 } else { at_colon = 0 }
+    } else {
+        // Find the last colon before '@' so that IPv6 without brackets still works.
+        let at = std.bytes.find_byte(std.bytes.of_str(core), 0, core.len, '@')
+        let end = if at < core.len { at } else { core.len }
+        let i: u64 = 0
+        while i < end { if core.byte(i) == ':' { at_colon = i }; i += 1 }
+    }
+    let ip = if at_colon > 0 {
+        let raw = core[0..at_colon].clone()
+        if core.byte(0) == '[' && raw.len >= 2 { raw[1..raw.len - 1].clone() } else if core.byte(0) == '[' { raw } else { raw }
+    } else { "" }
+    let after_colon = if at_colon < core.len { core[at_colon + 1..core.len].clone() } else { "" }
+    let at_at = std.bytes.find_byte(std.bytes.of_str(after_colon), 0, after_colon.len, '@')
+    let port_text = if at_at < after_colon.len { after_colon[0..at_at].clone() } else { after_colon.clone() }
+    let bus_text = if at_at < after_colon.len { after_colon[at_at + 1..after_colon.len].clone() } else { "" }
+    let port = (pulse.cmd.parse_int(std.bytes.of_str(port_text)) ?? 0).to_u16()
+    let bus_port = (pulse.cmd.parse_int(std.bytes.of_str(bus_text)) ?? 0).to_u16()
+    let hostname = ""
+    let nodename = ""
+    let tls_port: u16 = 0
+    let shard_id = ""
+    if comma < addr.len {
+        let metas = addr[comma + 1..addr.len].clone()
+        for part in metas.split(",") {
+            if part.starts_with("tls-port=") {
+                tls_port = (pulse.cmd.parse_int(std.bytes.of_str(part[9..part.len])) ?? 0).to_u16()
+            } else if part.starts_with("nodename=") {
+                nodename = part[9..part.len].clone()
+            } else if part.starts_with("shard-id=") {
+                shard_id = part[9..part.len].clone()
+            } else if part.len > 0 {
+                hostname = part.clone()
+            }
+        }
+    }
+    let f: u16 = 0
+    for word in flags.split(",") {
+        if word == "myself" { f = f | MYSELF }
+        else if word == "master" { f = f | MASTER }
+        else if word == "slave" || word == "replica" { f = f | SLAVE }
+        else if word == "pfail" { f = f | PFAIL }
+        else if word == "fail" { f = f | FAIL }
+        else if word == "handshake" { f = f | HANDSHAKE }
+        else if word == "noaddr" { f = f | NOADDR }
+        else if word == "nofailover" { f = f | NOFAILOVER }
+    }
+    let master_id = if f & SLAVE != 0 && master != "-" { master.clone() } else { "" }
+    let node = Node {
+        id, shard_id, ip, port, bus_port, tls_port, hostname, nodename,
+        flags: f, master_id, ping_sent: ping, pong_recv: pong, config_epoch: epoch,
+        link_state: if link { 1 } else { 0 },
+    }
+    st.nodes.push(node)
+    // Ownership and importing/migrating brackets.
+    for i in 8..parts.len() {
+        let tok = parts[i]
+        if tok.starts_with("[") && tok.ends_with("]") {
+            let inner = tok[1..tok.len - 1].clone()
+            if inner.contains("->-") {
+                let cut = inner.find("->-") ?? 99999u64
+                let sl = parse_u64_bytes(std.bytes.of_str(inner[0..cut])) ?? 99999
+                let target = inner[cut + 3..inner.len].clone()
+                if sl < SLOTS { brackets.push((sl.to_u16(), target, true)) }
+            } else if inner.contains("-<-") {
+                let cut = inner.find("-<-") ?? 99999u64
+                let sl = parse_u64_bytes(std.bytes.of_str(inner[0..cut])) ?? 99999
+                let source = inner[cut + 3..inner.len].clone()
+                if sl < SLOTS { brackets.push((sl.to_u16(), source, false)) }
+            }
+            continue
+        }
+        let dash = std.bytes.find_byte(std.bytes.of_str(tok), 0, tok.len, '-')
+        if dash < tok.len {
+            let a = parse_u64_bytes(std.bytes.of_str(tok[0..dash])) ?? 99999
+            let b = parse_u64_bytes(std.bytes.of_str(tok[dash + 1..tok.len])) ?? 99999
+            if a <= b && b < SLOTS {
+                let s = a
+                while s <= b { if st.owners[s] == NONE { st.owners[s] = idx.to_u16() }; s += 1 }
+            }
+        } else {
+            let a = parse_u64_bytes(std.bytes.of_str(tok)) ?? 99999
+            if a < SLOTS && st.owners[a] == NONE { st.owners[a] = idx.to_u16() }
+        }
+    }
+    .Some(idx)
+}
+
+fn swap_ref(x: u16, si: u64) -> u16 {
+    if x == NONE { return NONE }
+    if x == 0 { return si.to_u16() }
+    if x.to_u64() == si { return 0 }
+    x
+}
+
+/// Loads nodes.conf text into `st`. Returns false when there is no self node line.
+pub fn State.parse_config(mut st: State, text: [u8]) -> bool {
+    st.init_slots()
+    let brackets: Vec<(u16, str, bool)> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        let line = pulse.config.trimmed(text[from..end])
+        from = end + 1
+        if line.len == 0 || line[0] == '#' { continue }
+        let ns = pulse.ctx.bytes_to_str(line)
+        if ns.starts_with("vars ") {
+            let parts = ns.split(" ")
+            let i: u64 = 1
+            while i + 1 < parts.len() {
+                if parts[i] == "currentEpoch" { st.current_epoch = parse_u64_bytes(std.bytes.of_str(parts[i + 1])) ?? 0 }
+                else if parts[i] == "lastVoteEpoch" { st.last_vote_epoch = parse_u64_bytes(std.bytes.of_str(parts[i + 1])) ?? 0 }
+                i += 2
+            }
+            continue
+        }
+        let idx = st.nodes.len()
+        let _ = parse_node_line(line, idx, mut st, mut brackets)
+    }
+    // Find self and move it to index 0.
+    let self_idx: i64 = -1
+    for i in 0..st.nodes.len() {
+        if st.nodes[i].flags & MYSELF != 0 { self_idx = i.to_i64() }
+    }
+    if self_idx < 0 { return false }
+    let si = self_idx.to_u64()
+    // The owners are indexes into the parse order. Swap the nodes and fix all references.
+    if si != 0 {
+        st.nodes.swap(0, si)
+            for i in 0..SLOTS {
+            st.owners[i] = swap_ref(st.owners[i], si)
+            st.migrating[i] = swap_ref(st.migrating[i], si)
+            st.importing[i] = swap_ref(st.importing[i], si)
+        }
+    }
+    // Resolve importing/migrating targets by node id.
+    for (slot, target, is_migrating) in brackets {
+        if st.node_index(std.bytes.of_str(target)) is .Some(ti) {
+            if is_migrating { st.migrating[slot.to_u64()] = ti.to_u16() }
+            else { st.importing[slot.to_u64()] = ti.to_u16() }
+        }
+    }
+    // Shard ids of masters and their replicas.
+    for i in 0..st.nodes.len() {
+        if st.nodes[i].is_master() && st.nodes[i].shard_id.len == 0 {
+            st.nodes[i].shard_id = st.nodes[i].id.clone()
+        }
+    }
+    for i in 0..st.nodes.len() {
+        if st.nodes[i].is_slave() && st.nodes[i].shard_id.len == 0 {
+            if st.node_by_id(st.nodes[i].master_id.clone()) is .Some(mi) {
+                st.nodes[i].shard_id = st.nodes[mi].shard_id.clone()
+            } else {
+                st.nodes[i].shard_id = st.nodes[i].id.clone()
+            }
+        }
+    }
+    true
+}
+
+/// Updates self's owned ports and announced metadata after the config is loaded.
+pub fn State.fix_self(mut st: State, port: u16, bus_port: u16, tls_port: u16, announce_ip: str, hostname: str, nodename: str, announce_port: u16, announce_bus: u16, announce_tls: u16) {
+    if st.nodes.len() == 0 { return }
+    let p = if announce_port > 0 { announce_port } else { port }
+    let bp = if announce_bus > 0 { announce_bus } else { bus_port }
+    let tp = if announce_tls > 0 { announce_tls } else { tls_port }
+    st.nodes[0].port = p
+    st.nodes[0].bus_port = bp
+    st.nodes[0].tls_port = tp
+    st.nodes[0].flags = st.nodes[0].flags | MYSELF
+    if announce_ip.len > 0 { st.nodes[0].ip = announce_ip.clone() }
+    if hostname.len > 0 { st.nodes[0].hostname = hostname.clone() }
+    if nodename.len > 0 { st.nodes[0].nodename = nodename.clone() }
+    if !st.nodes[0].is_master() && !st.nodes[0].is_slave() { st.nodes[0].flags = st.nodes[0].flags | MASTER }
+}
+
+/// Whether a slot is served locally, for script access checks.
+pub fn State.slot_local(st: State, slot: u16) -> bool {
+    let o = st.owners[slot.to_u64()]
+    if o == NONE { return false }
+    let oi = o.to_u64()
+    if oi == 0 { return true }
+    if st.importing[slot.to_u64()] != NONE { return true }
+    // A replica serves its master's slots for local reads.
+    if st.nodes[0].is_slave() && st.nodes[oi].id == st.nodes[0].master_id { return true }
+    false
+}
+
+/// Applies the configuration settings that shape this node's addresses and endpoint rendering.
+pub fn State.apply_config(mut st: State, pref: str, require: str, allow: str, stats: str, nofail: str) {
+    st.endpoint_kind = if pref == "hostname" { 1u8 } else if pref == "unknown-endpoint" { 2u8 } else { 0u8 }
+    st.require_full = require != "no"
+    st.allow_reads_when_down = allow == "yes"
+    st.stats_mode = if stats == "yes" { STAT_YES } else if stats == "cpu" { STAT_CPU } else if stats == "net" { STAT_NET } else if stats == "mem" { STAT_MEM } else { STAT_NO }
+    if st.nodes.len() > 0 {
+        let nofo = nofail == "yes"
+        if nofo && st.nodes[0].is_slave() { st.nodes[0].flags = st.nodes[0].flags | NOFAILOVER }
+        else if !nofo { st.nodes[0].flags = st.nodes[0].flags & ~NOFAILOVER }
+    }
+}
+
+pub fn slot_stats_mode(ctx: pulse.ctx.Ctx) -> u8 {
+    let mode = ctx.config_get(b"cluster-slot-stats-enabled") ?? "no"
+    if mode == "yes" { STAT_YES } else if mode == "cpu" { STAT_CPU } else if mode == "net" { STAT_NET } else if mode == "mem" { STAT_MEM } else { STAT_NO }
+}
+
+
+// ---------------------------------------------------------------------------
+// Startup
+
+/// Starts cluster mode from the configuration. Reads nodes.conf or makes a new node.
+pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
+    if (ctx.config_get(b"cluster-enabled") ?? "no") != "yes" { return }
+    let st = pulse.cluster.new_state()
+    st.on = true
+    st.init_slots()
+    let name = ctx.config_get(b"cluster-config-file") ?? "nodes.conf"
+    st.config_file = name.clone()
+    let dir = ctx.config_get(b"dir") ?? "."
+    st.config_path = pulse.config.absolute(name, dir)
+    let loaded = try {
+        let text = std.sys.Fs.read(st.config_path)?
+        st.parse_config(text)
+    } catch { std.sys.IoError { .. } => false }
+    if !loaded {
+        // No usable file: make a fresh node id and shard id.
+        let id = ctx.new_run_id()
+        let shard = ctx.new_run_id()
+        st.nodes.clear()
+        st.owners = Vec.filled(SLOTS, NONE)
+        st.importing = Vec.filled(SLOTS, NONE)
+        st.migrating = Vec.filled(SLOTS, NONE)
+        st.add_self(id, shard)
+    }
+    let port = ctx.port
+    let cluster_port = ctx.config_u64(b"cluster-port")
+    let busy_port: u16 = if cluster_port > 0 { cluster_port.to_u16() } else if port > 0 { port.saturating_add(10_000) } else { 0 }
+    let announce_port = ctx.config_u64(b"cluster-announce-port").to_u16()
+    let announce_bus = ctx.config_u64(b"cluster-announce-bus-port").to_u16()
+    let announce_tls = ctx.config_u64(b"cluster-announce-tls-port").to_u16()
+    let ip = ctx.config_get(b"cluster-announce-ip") ?? ""
+    let hostname = ctx.config_get(b"cluster-announce-hostname") ?? ""
+    let nodename = ctx.config_get(b"cluster-announce-human-nodename") ?? ""
+    let tls_port = ctx.tls_port
+    st.fix_self(port, busy_port, tls_port, ip, hostname, nodename, announce_port, announce_bus, announce_tls)
+    let pref = ctx.config_get(b"cluster-preferred-endpoint-type") ?? "ip"
+    let req = ctx.config_get(b"cluster-require-full-coverage") ?? "yes"
+    let allow = ctx.config_get(b"cluster-allow-reads-when-down") ?? "no"
+    let stats = ctx.config_get(b"cluster-slot-stats-enabled") ?? "no"
+    let nofo = ctx.config_get(b"cluster-replica-no-failover") ?? "no"
+    st.apply_config(pref, req, allow, stats, nofo)
+    st.refresh_state(now)
+    ctx.cluster = move st
+    ctx.db.enable_slot_index()
+    let saved = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id)
+    if !saved { ctx.log.push(b"CLUSTER failed to save nodes.conf") }
+}
+
+/// Saves nodes.conf if cluster mode is on.
+pub fn save(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
+    if !ctx.cluster.on { return true }
+    let ok = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id)
+    if ok { ctx.cluster.dirty = false }
+    ok
+}
+
+/// Refreshes the cached fields after a cluster setting changed.
+pub fn config_changed(mut ctx: pulse.ctx.Ctx, name: [u8], value: str) {
+    if !ctx.cluster.on { return }
+    if pulse.ctx.eq_ci(name, "cluster-announce-ip") { ctx.cluster.nodes[0].ip = value.clone() }
+    else if pulse.ctx.eq_ci(name, "cluster-announce-hostname") { ctx.cluster.nodes[0].hostname = value.clone() }
+    else if pulse.ctx.eq_ci(name, "cluster-announce-human-nodename") { ctx.cluster.nodes[0].nodename = value.clone() }
+    else if pulse.ctx.eq_ci(name, "cluster-announce-port") { ctx.cluster.nodes[0].port = (pulse.cmd.parse_int(std.bytes.of_str(value)) ?? 0).to_u16() }
+    else if pulse.ctx.eq_ci(name, "cluster-announce-bus-port") { ctx.cluster.nodes[0].bus_port = (pulse.cmd.parse_int(std.bytes.of_str(value)) ?? 0).to_u16() }
+    else if pulse.ctx.eq_ci(name, "cluster-announce-tls-port") { ctx.cluster.nodes[0].tls_port = (pulse.cmd.parse_int(std.bytes.of_str(value)) ?? 0).to_u16() }
+    let pref = ctx.config_get(b"cluster-preferred-endpoint-type") ?? "ip"
+    let req = ctx.config_get(b"cluster-require-full-coverage") ?? "yes"
+    let allow = ctx.config_get(b"cluster-allow-reads-when-down") ?? "no"
+    let stats = ctx.config_get(b"cluster-slot-stats-enabled") ?? "no"
+    let nofo = ctx.config_get(b"cluster-replica-no-failover") ?? "no"
+    ctx.cluster.apply_config(pref, req, allow, stats, nofo)
+    ctx.cluster.refresh_state(ctx.now_ms)
+    let address_changed = pulse.ctx.eq_ci(name, "cluster-announce-ip") || pulse.ctx.eq_ci(name, "cluster-announce-hostname")
+        || pulse.ctx.eq_ci(name, "cluster-announce-human-nodename") || pulse.ctx.eq_ci(name, "cluster-announce-port")
+        || pulse.ctx.eq_ci(name, "cluster-announce-bus-port") || pulse.ctx.eq_ci(name, "cluster-announce-tls-port")
+        || pulse.ctx.eq_ci(name, "cluster-replica-no-failover")
+    if address_changed { ctx.cluster.dirty = true }
+}
