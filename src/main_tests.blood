@@ -146,6 +146,9 @@ test "options: the words of a setting in one piece" {
             assert set == "127.0.0.1 7000"
         }
         let s = pulse.config.Start {}
-        assert try { pulse.config.read_lines(b"replicaof \"127.0.0.1 7000 x\"", mut s, 0)?; false } catch { _ => true }
+        let why = try { pulse.config.read_lines(b"replicaof \"127.0.0.1 7000 x\"", mut s, 0)?; "" } catch {
+            pulse.config.Fault { text } => text
+        }
+        assert why.ends_with("wrong number of arguments")
     }
 }
