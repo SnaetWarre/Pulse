@@ -1967,13 +1967,15 @@ def client_limits(ctx):
             s = client()
             s.sendall(resp("GET", "big"))
             got.append(("hard", wait_closed(s)))
-            config("client-output-buffer-limit", "normal 0 0 0 pubsub 0 1000000 1")
-            for seconds in (0, 3):
+            config("client-output-buffer-limit", "normal 0 0 0 pubsub 0 1000000 3")
+            for seconds in (0, 4):
                 s = client("SUBSCRIBE", "c")
-                for _ in range(20):
-                    admin.command("PUBLISH", "c", b"y" * 900000)
+                # Four big messages fill the socket buffers many times over in a few commands, so the
+                # short soft limit cannot run out while publishing even on a loaded machine.
+                for _ in range(4):
+                    admin.command("PUBLISH", "c", b"y" * 3000000)
                 time.sleep(seconds)
-                # One that reads in time stays.
+                # One that reads in time stays; one that waits past the soft limit is gone.
                 gone = admin.command("PUBSUB", "NUMSUB", "c")[0]
                 got.append(("soft", seconds, gone))
                 s.close()
@@ -3112,6 +3114,64 @@ def aof_databases_and_fields(ctx):
         ctx.check("expiry", log.count(b"RESTORE") == log.count(b"ABSTTL") == 2)
         raw, _ = c.command("HGETALL", "h")
         ctx.check("fields", raw == b"*2\r\n$5\r\nstays\r\n$1\r\n1\r\n", repr(raw[:200]))
+
+
+@test("arrays", checks=("restart", "restore", "memory", "gaps"), pulse_only=True)
+def arrays(ctx):
+    """Arrays after a restart, damaged payloads, and the memory of large and of sparse ones."""
+    path = os.path.join(ctx.tmpdir, "arrays.aof")
+    srv = ctx.start_pulse(aof=path)
+    rng = random.Random(7)
+    top = 2 ** 64 - 2
+
+    def used(c):
+        return int(re.search(rb"used_memory:(\d+)", c.command("INFO", "memory")[1][1])[1])
+
+    def state(c):
+        return [c.command(*q)[0] for k in "abc" for q in (("DUMP", k), ("ARINFO", k, "FULL"), ("ARNEXT", k))]
+
+    with ctx.conn(srv) as c:
+        for _ in range(3000):
+            k = rng.choice("abc")
+            i = rng.choice([rng.randrange(3000), rng.randrange(10 ** 6), rng.randrange(top)])
+            values = [rng.choice(["1", "-2.5", "text", "x" * 300, str(rng.randrange(10 ** 18))]) for _ in range(rng.randint(1, 9))]
+            c.command(*rng.choice([("ARSET", k, i, *values), ("ARINSERT", k, *values), ("ARRING", k, 500, *values), ("ARDEL", k, rng.randrange(3000)),
+                                   ("ARDELRANGE", k, i, i + 500), ("ARSEEK", k, rng.randrange(5000))]))
+        before = state(c)
+        payload = c.command("DUMP", "c")[1][1]
+        # Whatever is cut off or changed, the server answers and goes on.
+        for _ in range(2000):
+            bad = bytearray(payload)
+            if rng.random() < 0.3:
+                del bad[rng.randrange(len(bad)):]
+            else:
+                bad[rng.randrange(len(bad))] ^= 1 << rng.randrange(8)
+            raw = c.command("RESTORE", "z", "0", bytes(bad), "REPLACE")[0]
+            ctx.check("restore", raw.startswith(b"-ERR"), repr(raw))
+    srv.signal_and_wait(signal.SIGINT, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("restart", state(c) == before, "the arrays differ after a restart")
+        c.command("FLUSHALL")
+        start = used(c)
+        for _ in range(200):
+            c.command("ARINSERT", "big", *("value %d" % i for i in range(1000)))
+        full = used(c)
+        size = int(c.command("MEMORY", "USAGE", "big")[1][1])
+        ctx.check("memory", 200_000 * 8 < size < 200_000 * 40 and abs(full - start - size) < 200_000, f"{start} {full} {size}")
+        c.command("UNLINK", "big")
+        wait_until(lambda: used(c) < start + 100_000)
+        ctx.check("memory", used(c) < start + 100_000, f"{start} {used(c)}")
+        # One value in every slice, and none of the places between them take memory.
+        c.command("ARMSET", "gaps", *(x for i in range(1000) for x in (i * 2 ** 50, "v")))
+        size = int(c.command("MEMORY", "USAGE", "gaps")[1][1])
+        ctx.check("gaps", size < 1000 * 400, f"{size}")
+        for q, want in ((("ARDELRANGE", "gaps", "1", str(top)), b":999\r\n"), (("ARCOUNT", "gaps"), b":1\r\n"),
+                        (("ARSET", "gaps", str(top), "v"), b":1\r\n"), (("AROP", "gaps", "0", str(top), "USED"), b":2\r\n"),
+                        (("ARLASTITEMS", "gaps", "9000000000"), b"-ERR count exceeds maximum of 1000000 items\r\n"),
+                        (("ARGETRANGE", "gaps", "0", "1000000"), b"-ERR range exceeds maximum of 1000000 items\r\n")):
+            raw = c.command(*q)[0]
+            ctx.check("gaps", raw == want, f"{q}: {raw}")
 
 
 @test("time_is_wall_clock", checks=("close",))
@@ -4445,7 +4505,7 @@ def aof_transaction_atomic(ctx):
 
 @test(
     "backup_online",
-    checks=("idle", "incrementing", "sealed", "restore", "cleanup", "aborted", "ttl", "errors"),
+    checks=("idle", "incrementing", "sealed", "restore", "redis_reads", "redis_makes", "cleanup", "aborted", "ttl", "errors"),
     pulse_only=True,
     timeout=90,
 )
@@ -4468,6 +4528,7 @@ def backup_online(ctx):
     srv = ctx.start_pulse(extra_args=in_dir(d))
     with ctx.conn(srv) as c:
         expect_raw(c, ("SET", "k0", "v0"), b"+OK\r\n")
+        expect_raw(c, ("ARSET", "arr", "0", "one", "two", "3.5"), b":3\r\n")
         ctx.check("idle", state_of(c) == "idle" and paths_of(c) == [])
         ctx.check("errors", c.command("BACKUP", "SEAL")[0] == b"-ERR No backup ready to seal (must be in the incrementing state)\r\n")
         ctx.check("errors", c.command("BACKUP", "ABORT")[0] == b"-ERR No backup in progress\r\n")
@@ -4479,6 +4540,7 @@ def backup_online(ctx):
         ctx.check("incrementing", len(base_paths) == 1 and os.path.isabs(base_paths[0]) and os.path.isfile(base_paths[0]), repr(base_paths))
         ctx.check("errors", c.command("BACKUP", "CLEANUP")[0] == b"-ERR Backup is in progress\r\n")
         expect_raw(c, ("SET", "k1", "v1"), b"+OK\r\n")
+        expect_raw(c, ("ARMSET", "arr", "10", "ten"), b":1\r\n")
         expect_raw(c, ("MULTI",), b"+OK\r\n")
         expect_raw(c, ("SET", "k2", "v2"), b"+QUEUED\r\n")
         expect_raw(c, ("INCR", "n"), b"+QUEUED\r\n")
@@ -4507,8 +4569,51 @@ def backup_online(ctx):
         expect_raw(c, ("GET", "k1"), reply_bulk(b"v1"))
         expect_raw(c, ("GET", "k2"), reply_bulk(b"v2"))
         expect_raw(c, ("GET", "n"), reply_bulk(b"1"))
+        expect_raw(c, ("ARGET", "arr", "0"), reply_bulk(b"one"))
+        expect_raw(c, ("ARGET", "arr", "2"), reply_bulk(b"3.5"))
+        expect_raw(c, ("ARGET", "arr", "10"), reply_bulk(b"ten"))
+        expect_raw(c, ("ARCOUNT", "arr"), b":4\r\n")
         ctx.check("restore", True)
     srv2.signal_and_wait(signal.SIGTERM, 3.0)
+    # Redis loads the sealed Pulse manifest, arrays included.
+    rdir = os.path.join(ctx.tmpdir, "redis-preload")
+    os.mkdir(rdir)
+    rsrv = ctx.start_redis(["--dir", rdir, "--preload-file", "aof:" + sealed[2]])
+    with ctx.conn(rsrv) as c:
+        expect_raw(c, ("GET", "k0"), reply_bulk(b"v0"))
+        expect_raw(c, ("GET", "n"), reply_bulk(b"1"))
+        expect_raw(c, ("ARGET", "arr", "2"), reply_bulk(b"3.5"))
+        expect_raw(c, ("ARGET", "arr", "10"), reply_bulk(b"ten"))
+        ctx.check("redis_reads", True)
+    rsrv.stop(timeout=3)
+    # Redis's own BACKUP, with an array in its base and increment, loads in Pulse.
+    rdir2 = os.path.join(ctx.tmpdir, "redis-backup")
+    os.mkdir(rdir2)
+    rsrv = ctx.start_redis(["--dir", rdir2])
+    with ctx.conn(rsrv) as c:
+        expect_raw(c, ("ARSET", "arr", "0", "a", "b"), b":2\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("redis_makes", wait_until(lambda: b"incrementing" in c.command("BACKUP", "STATUS")[0], 10.0))
+        expect_raw(c, ("ARMSET", "arr", "5", "five"), b":1\r\n")
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+    rsrv.stop(timeout=3)
+    rbdir = os.path.join(rdir2, "backupdir")
+    rb = next(os.path.join(rbdir, f) for f in os.listdir(rbdir) if f.endswith(".base.rdb"))
+    ri = next(os.path.join(rbdir, f) for f in os.listdir(rbdir) if f.endswith(".incr.aof"))
+    combined2 = os.path.join(ctx.tmpdir, "restored-redis.aof")
+    with open(combined2, "wb") as f:
+        for part in (rb, ri):
+            with open(part, "rb") as g:
+                f.write(g.read())
+    d2 = os.path.join(ctx.tmpdir, "redis-backup-restore")
+    os.mkdir(d2)
+    srv3 = ctx.start_pulse(aof=combined2, extra_args=in_dir(d2))
+    with ctx.conn(srv3) as c:
+        expect_raw(c, ("ARGET", "arr", "0"), reply_bulk(b"a"))
+        expect_raw(c, ("ARGET", "arr", "5"), reply_bulk(b"five"))
+        expect_raw(c, ("ARCOUNT", "arr"), b":3\r\n")
+        ctx.check("redis_makes", True)
+    srv3.signal_and_wait(signal.SIGTERM, 3.0)
     with ctx.conn(srv) as c:
         expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
         ctx.check("cleanup", state_of(c) == "idle" and paths_of(c) == [] and not any(os.path.exists(p) for p in sealed))
@@ -4566,7 +4671,7 @@ def snapshot_fill(rng, count):
             yield ("SELECT", i * 12 // count)
         key = "k%d" % i
         many = rng.choice([1, 3, 20, 130, 600]) if rng.random() < 0.3 else rng.randrange(1, 12)
-        kind = i % 7
+        kind = i % 8
         if kind == 0:
             yield ("SET", key, text())
         elif kind == 1:
@@ -4581,12 +4686,15 @@ def snapshot_fill(rng, count):
             yield ("HSET", key, "f", "v", *(x for _ in range(many) for x in (text(), text())))
             if rng.random() < 0.5:
                 yield ("HPEXPIREAT", key, now + rng.randrange(10**6, 10**9), "FIELDS", 1, "f")
-        else:
+        elif kind == 6:
             for j in range(min(many, 140)):
                 yield ("XADD", key, f"{j + 1}-{rng.randrange(9)}", rng.choice("abc"), text(), "n", text())
             yield ("XGROUP", "CREATE", key, "g", 0)
             yield ("XREADGROUP", "GROUP", "g", "c", "COUNT", 4, "STREAMS", key, ">")
             yield ("XDEL", key, "2-1")
+        else:
+            yield ("ARSET", key, "0", *(text() for _ in range(min(many, 24))))
+            yield ("ARMSET", key, str(rng.randrange(30, 900)), text())
         if rng.random() < 0.3:
             yield ("PEXPIREAT", key, now + rng.randrange(10**6, 10**10))
 
@@ -4613,6 +4721,7 @@ def everything(conn, encodings=True):
             asks = {
                 "string": [("GET", key)], "list": [("LRANGE", key, 0, -1)], "set": [("SMEMBERS", key)], "hash": [("HGETALL", key)],
                 "zset": [("ZRANGE", key, 0, -1, "WITHSCORES")], "stream": [("XRANGE", key, "-", "+"), ("XINFO", "GROUPS", key), ("XPENDING", key, "g")],
+                "array": [("ARINFO", key), ("ARNEXT", key), ("ARGETRANGE", key, 0, 1000)],
             }[kind]
             got = [conn.command(*a)[1][1] for a in asks]
             if kind == "set":

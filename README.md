@@ -17,7 +17,7 @@
 Pulse is a small in-memory data store that speaks the Redis protocol. It is written in [Blood](https://blood-lang.org), a new systems language from Anomaly.
 
 - **Works with Redis clients.** Pulse speaks RESP2 and RESP3, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it.
-- **Behaves like Redis 8.12.2.** It has [221 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, places, HyperLogLog and keys. We send the same bytes to both servers and compare the replies.
+- **Behaves like Redis 8.12.2.** It has [239 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, places, HyperLogLog and keys. We send the same bytes to both servers and compare the replies.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart.** Pulse saves snapshots like Redis does, and reads the `dump.rdb` of a Redis server. `--aof <path>` also writes every change to an append-only file.
 - **Bounded input.** A request can't be larger than 64 MiB or carry more than 1,048,576 arguments, and before a client logs in no more than 10 of 16 KiB. A malformed request gets an error and that connection closes.
@@ -88,6 +88,7 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Sets, with expiry per member | 29 | 262 of 262 |
 | Sorted sets | 38 | 352 of 352 |
 | Streams, with consumer groups | 20 | 256 of 256 |
+| Arrays | 18 | 164 of 164 |
 | Geo | 10 | 126 of 126 |
 | HyperLogLog | 5 | 40 of 40 |
 | Keys and expiry, without `MIGRATE` | 32 | 280 of 282 |
@@ -113,7 +114,7 @@ A key that has expired is removed when a command touches it. A periodic sweep re
 
 Pulse keeps its data in `dump.rdb`, in the format of Redis 8.12.2. It loads the file when it starts, and Redis can load what Pulse saved. By default it saves when 1 key changed in an hour, 100 in 5 minutes or 10,000 in a minute, as Redis does, and when it stops. `--save`, `--dir` and `--dbfilename` change that. `SAVE`, `BGSAVE`, `LASTSAVE` and `SHUTDOWN` work too.
 
-To move from Redis, stop it with `SHUTDOWN SAVE` and start Pulse with `--dir` set to the directory of its `dump.rdb`. Pulse loads all types except vector sets, arrays, functions and hash templates. When a file holds one of those, or is damaged, Pulse says so and doesn't start, so that it never replaces that file with less.
+To move from Redis, stop it with `SHUTDOWN SAVE` and start Pulse with `--dir` set to the directory of its `dump.rdb`. Pulse loads all types except vector sets, functions and hash templates. When a file holds one of those, or is damaged, Pulse says so and doesn't start, so that it never replaces that file with less.
 
 A save in the background runs in a child process, and clients only wait while Pulse makes that process. With 1,000,000 keys of about 70 bytes the longest wait we saw was 9 ms, and 13 ms with Redis. The new file gets its name only when it is complete and on disk, so a crash or a full disk leaves the old one as it was. When a save in the background fails, Pulse refuses writes until one succeeds, as Redis does (`stop-writes-on-bgsave-error`).
 
@@ -186,7 +187,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ## Known limitations
 
-- Arrays, vector sets, Lua, replication, clustering and TLS are not supported yet.
+- Vector sets, Lua, replication, clustering and TLS are not supported yet.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - If syncing the append-only file fails, Pulse stops.

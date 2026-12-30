@@ -132,7 +132,7 @@ fn persistence(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("rdb_saves:${s.saves.started}\r\nrdb_saves_consecutive_failures:${s.saves.failures}\r\nrdb_last_cow_size:${s.saves.own}\r\nrdb_last_load_keys_expired:${s.loaded.expired}\r\nrdb_last_load_keys_loaded:${s.loaded.keys}\r\n")
     b.push_str("aof_enabled:${bit(ctx.aof_on)}\r\naof_rewrite_in_progress:${bit(rewriting)}\r\naof_rewrite_scheduled:${bit(s.want_rewrite)}\r\naof_last_rewrite_time_sec:${s.rewrites.seconds}\r\naof_current_rewrite_time_sec:${if rewriting { age } else { -1 }}\r\n")
     b.push_str("aof_last_bgrewrite_status:${went(s.rewrites.ok)}\r\naof_rewrites:${s.rewrites.started}\r\naof_rewrites_consecutive_failures:${s.rewrites.failures}\r\naof_last_write_status:${if s.aof_error.len() == 0 { "ok" } else { "err" }}\r\naof_last_cow_size:${s.rewrites.own}\r\n")
-    b.push_str("backup_in_progress:${bit(ctx.backup.in_progress())}\r\n")
+    b.push_str("backup_in_progress:${bit(pulse.backup.in_progress(ctx))}\r\n")
     push_zeros(mut b, "module_fork_in_progress module_fork_last_cow_size")
     if ctx.aof_on {
         b.push_str("aof_current_size:${s.log_size}\r\naof_base_size:${s.log_base}\r\naof_pending_rewrite:0\r\naof_buffer_length:${ctx.db.journal.len()}\r\n")

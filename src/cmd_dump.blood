@@ -41,7 +41,8 @@ pub fn type_of(db: pulse.db.Db, i: u64) -> u8 {
         },
         .ZSet => if db.zsets.at[id].big { 5 } else { 17 },
         .Stream => pulse.stream.DUMP_TYPE,
-        .Array | .Json => 0,
+        .Array => pulse.array.DUMP_TYPE,
+        .Json => 0,
     }
 }
 
@@ -119,7 +120,8 @@ pub fn write_value(db: pulse.db.Db, i: u64, mut out: Vec<u8>, pack: bool) -> boo
         .Stream => {
             db.streams.at[id].write(mut out, pack)
         },
-        .Array | .Json => return false,
+        .Array => db.arrays.at[id].write(mut out, pack),
+        .Json => return false,
     }
     true
 }
@@ -200,6 +202,7 @@ pub enum Ready {
     Hash(ReadyHash)
     ZSet(pulse.db.ZSet)
     Stream(pulse.stream.Stream)
+    Array(pulse.array.Array)
 }
 
 /// A hash, or a set.
@@ -234,7 +237,7 @@ fn read_payload(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Ba
 /// Whether a value has nothing in it. Only a string and a stream may be like that.
 pub fn is_empty(v: Ready) -> bool {
     match v {
-        .Str(_) | .Stream(_) => false,
+        .Str(_) | .Stream(_) | .Array(_) => false,
         .List(l) => l.items.len() == 0,
         .Hash(h) => h.map.len() == 0,
         .ZSet(z) => z.scores.len() == 0,
@@ -245,6 +248,7 @@ pub fn is_empty(v: Ready) -> bool {
 pub fn read(ctx: pulse.ctx.Ctx, kind: u8, mut r: pulse.rdb.Rd) -> Ready fails { pulse.rdb.Bad } {
     let key = ctx.db.dict_key()
     r.start()
+    if kind == pulse.array.DUMP_TYPE { return Ready.Array(pulse.array.Array.read(mut r, ctx.shape)?) }
     if kind == 16 || kind == 17 || kind == 18 || kind == 20 { return read_packed(ctx, kind, mut r)? }
     let from = r.i
     match pulse.rdb.read_value(mut r, kind, key)? {
@@ -284,6 +288,7 @@ pub fn read(ctx: pulse.ctx.Ctx, kind: u8, mut r: pulse.rdb.Rd) -> Ready fails { 
             Ready.ZSet(move z)
         },
         .Stream(s) => Ready.Stream(move s),
+
     }
 }
 
@@ -378,6 +383,10 @@ pub fn put(mut ctx: pulse.ctx.Ctx, k: [u8], move v: Ready) {
         .Stream(s) => {
             let id = ctx.db.replace(k, .Stream).id
             ctx.db.streams.at[id] = move s
+        },
+        .Array(a) => {
+            let id = ctx.db.replace(k, .Array).id
+            ctx.db.arrays.at[id] = move a
         },
     }
 }

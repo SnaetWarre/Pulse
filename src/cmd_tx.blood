@@ -87,8 +87,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let closed = false
     let first = ctx.wishes.len()
     let sent: u64 = 0
-    let logged = ctx.db.journaling && !ctx.replay && multi_writes
-    if logged { pulse.cmd.journal_begin(mut ctx) }
+    let logged = multi_writes && pulse.cmd.journal_begin(mut ctx)
     for i in 0..n {
         let args = queue[i].args
         let req = std.bytes.Bytes.with_capacity(64u64)
@@ -118,7 +117,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         }
     }
     ses.in_exec = false
-    if logged { pulse.cmd.journal_end(mut ctx) }
+    if logged { pulse.cmd.journal_end(mut ctx, true) }
     for w in first..ctx.wishes.len() {
         if ctx.wishes[w].back > 0 { ctx.wishes[w].back = sent - ctx.wishes[w].back + pulse.files.OK_LEN }
     }

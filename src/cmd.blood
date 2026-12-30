@@ -196,16 +196,18 @@ fn reply_unknown(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8]) {
 }
 
 /// Marks the start of a transaction in the log. Commands between it and `journal_end` are replayed
-/// together, or not at all when a crash leaves the end off.
-pub fn journal_begin(mut ctx: pulse.ctx.Ctx) {
-    if !ctx.db.journaling || ctx.replay { return }
+/// together, or not at all when a crash leaves the end off. Returns whether it wrote the marker, to
+/// hand to `journal_end` when the commands are done.
+pub fn journal_begin(mut ctx: pulse.ctx.Ctx) -> bool {
+    if !ctx.db.journaling || ctx.replay { return false }
     ctx.db.journal_here()
     ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
+    true
 }
 
-/// Marks the end of a transaction in the log.
-pub fn journal_end(mut ctx: pulse.ctx.Ctx) {
-    if !ctx.db.journaling || ctx.replay { return }
+/// Marks the end of a transaction in the log, if `journal_begin` wrote its start.
+pub fn journal_end(mut ctx: pulse.ctx.Ctx, open: bool) {
+    if !open || !ctx.db.journaling || ctx.replay { return }
     ctx.db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
 }
 
