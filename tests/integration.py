@@ -3113,6 +3113,64 @@ def aof_databases_and_fields(ctx):
         ctx.check("fields", raw == b"*2\r\n$5\r\nstays\r\n$1\r\n1\r\n", repr(raw[:200]))
 
 
+@test("arrays", checks=("restart", "restore", "memory", "gaps"), pulse_only=True)
+def arrays(ctx):
+    """Arrays after a restart, damaged payloads, and the memory of large and of sparse ones."""
+    path = os.path.join(ctx.tmpdir, "arrays.aof")
+    srv = ctx.start_pulse(aof=path)
+    rng = random.Random(7)
+    top = 2 ** 64 - 2
+
+    def used(c):
+        return int(re.search(rb"used_memory:(\d+)", c.command("INFO", "memory")[1][1])[1])
+
+    def state(c):
+        return [c.command(*q)[0] for k in "abc" for q in (("DUMP", k), ("ARINFO", k, "FULL"), ("ARNEXT", k))]
+
+    with ctx.conn(srv) as c:
+        for _ in range(3000):
+            k = rng.choice("abc")
+            i = rng.choice([rng.randrange(3000), rng.randrange(10 ** 6), rng.randrange(top)])
+            values = [rng.choice(["1", "-2.5", "text", "x" * 300, str(rng.randrange(10 ** 18))]) for _ in range(rng.randint(1, 9))]
+            c.command(*rng.choice([("ARSET", k, i, *values), ("ARINSERT", k, *values), ("ARRING", k, 500, *values), ("ARDEL", k, rng.randrange(3000)),
+                                   ("ARDELRANGE", k, i, i + 500), ("ARSEEK", k, rng.randrange(5000))]))
+        before = state(c)
+        payload = c.command("DUMP", "c")[1][1]
+        # Whatever is cut off or changed, the server answers and goes on.
+        for _ in range(2000):
+            bad = bytearray(payload)
+            if rng.random() < 0.3:
+                del bad[rng.randrange(len(bad)):]
+            else:
+                bad[rng.randrange(len(bad))] ^= 1 << rng.randrange(8)
+            raw = c.command("RESTORE", "z", "0", bytes(bad), "REPLACE")[0]
+            ctx.check("restore", raw.startswith(b"-ERR"), repr(raw))
+    srv.signal_and_wait(signal.SIGINT, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("restart", state(c) == before, "the arrays differ after a restart")
+        c.command("FLUSHALL")
+        start = used(c)
+        for _ in range(200):
+            c.command("ARINSERT", "big", *("value %d" % i for i in range(1000)))
+        full = used(c)
+        size = int(c.command("MEMORY", "USAGE", "big")[1][1])
+        ctx.check("memory", 200_000 * 8 < size < 200_000 * 40 and abs(full - start - size) < 200_000, f"{start} {full} {size}")
+        c.command("UNLINK", "big")
+        wait_until(lambda: used(c) < start + 100_000)
+        ctx.check("memory", used(c) < start + 100_000, f"{start} {used(c)}")
+        # One value in every slice, and none of the places between them take memory.
+        c.command("ARMSET", "gaps", *(x for i in range(1000) for x in (i * 2 ** 50, "v")))
+        size = int(c.command("MEMORY", "USAGE", "gaps")[1][1])
+        ctx.check("gaps", size < 1000 * 400, f"{size}")
+        for q, want in ((("ARDELRANGE", "gaps", "1", str(top)), b":999\r\n"), (("ARCOUNT", "gaps"), b":1\r\n"),
+                        (("ARSET", "gaps", str(top), "v"), b":1\r\n"), (("AROP", "gaps", "0", str(top), "USED"), b":2\r\n"),
+                        (("ARLASTITEMS", "gaps", "9000000000"), b"-ERR count exceeds maximum of 1000000 items\r\n"),
+                        (("ARGETRANGE", "gaps", "0", "1000000"), b"-ERR range exceeds maximum of 1000000 items\r\n")):
+            raw = c.command(*q)[0]
+            ctx.check("gaps", raw == want, f"{q}: {raw}")
+
+
 @test("time_is_wall_clock", checks=("close",))
 def time_is_wall_clock(ctx):
     srv = ctx.start_target()

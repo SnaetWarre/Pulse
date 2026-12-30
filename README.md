@@ -17,7 +17,7 @@
 Pulse is a small in-memory data store that speaks the Redis protocol. It is written in [Blood](https://blood-lang.org), a new systems language from Anomaly.
 
 - **Works with Redis clients.** Pulse speaks RESP2 and RESP3, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it.
-- **Behaves like Redis 8.12.2.** It has [221 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, places, HyperLogLog and keys. We send the same bytes to both servers and compare the replies.
+- **Behaves like Redis 8.12.2.** It has [239 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, places, HyperLogLog and keys. We send the same bytes to both servers and compare the replies.
 - **TLS 1.2 and 1.3 when asked.** `tls-port` beside the plain port, with Redis's `tls-*` settings, certificate verification and client certificates, through the system's OpenSSL 3 loaded only when TLS is configured.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart if you ask.** `--aof <path>` writes every change to an append-only file and replays it on startup.
@@ -103,6 +103,7 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Sets, with expiry per member | 29 | 262 of 262 |
 | Sorted sets | 38 | 352 of 352 |
 | Streams, with consumer groups | 20 | 256 of 256 |
+| Arrays | 18 | 164 of 164 |
 | Geo | 10 | 126 of 126 |
 | HyperLogLog | 5 | 40 of 40 |
 | Keys and expiry, without `MIGRATE` | 32 | 280 of 282 |
@@ -180,7 +181,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ## Known limitations
 
-- Arrays, vector sets, Lua, replication and clustering are not supported yet.
+- Vector sets, Lua, replication and clustering are not supported yet.
 - TLS needs OpenSSL 3 shared libraries on the machine, and Linux/Unix. The outgoing TLS client is implemented and unit-tested but no command uses it yet; TLS 1.0 and 1.1 are refused by OpenSSL's default security level.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
