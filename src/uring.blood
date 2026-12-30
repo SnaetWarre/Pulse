@@ -23,7 +23,7 @@ priv fn op_data(op: u64, fd: i32) -> u64 {
 priv fn serve_uring(
     sig: std.sys.SignalWatcher,
     mut ctx: pulse.ctx.Ctx,
-) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys, pulse.save.Disk } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, pulse.ears.Sockets, std.sys.Stdio, std.os.Libc, pulse.process.Sys, pulse.save.Disk, pulse.tls.Ops } fails { std.sys.IoError } {
     let .Some(sig_fd) = std.sys.Signals.poll_fd(sig) else { return false }
     let sig_raw = std.os.BorrowedFd.raw_fd(sig_fd)
     let first = std.os.from_raw(ctx.ears[0].fd)
@@ -40,12 +40,13 @@ priv fn serve_uring(
     }
     ctx.network = "io_uring"
     std.sys.Stdio.eprintln("pulse: using io_uring\npulse: ready on ${pulse.ears.places(ctx)}")
-    hear(mut ring, mut ctx)
+    hear(mut ring, mut ctx, false)
 
     let lim = Limits {}
     let client_count: u64 = 0
     // Clients with something to send, receive or close, once this turn's changes are in the AOF.
     let touched: Vec<i32> = Vec.with_capacity(256)
+    let tls_pending: Vec<(i32, u64)> = []
     let watching_signals = true
     let timer_set = false
     let start_ns = std.sys.Clock.now()
@@ -58,7 +59,7 @@ priv fn serve_uring(
         let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() || ctx.save.adding() || ctx.scripts.busy
             || ctx.stream_slots.len() > 0 && streams_pumpable(ctx, conns) { 0 } else { 1 }
         if !timer_set {
-            let base = next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.save.busy(ctx.dirty) || pulse.backup.busy(ctx) { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now())
+            let base = next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.save.busy(ctx.dirty) || pulse.backup.busy(ctx) { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on() || ctx.tls.handshakes > 0, next_sweep, next_sync, std.sys.Clock.now())
             let capped = if ctx.next_wake() != 0 {
                 let wall_ms = std.sys.Clock.wall().ns / 1_000_000
                 cap_blocked_timeout(base, ctx, wall_ms)
@@ -89,11 +90,25 @@ priv fn serve_uring(
             let behind = ctx.pause_until_ms == 0 && !ctx.scripts.busy && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             retry_ears(mut ctx)
+            expire_tls_handshakes(mut ctx, mut conns, mut touched, now_ms)
             pulse.bounds.tend(mut ctx)
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut touched, now_ms, lim)
+        let tls_accepts: u64 = 0
+        if tls_pending.len() > 0 {
+            let max_tls = ctx.config_u64(b"max-new-tls-connections-per-cycle")
+            while tls_accepts < max_tls && tls_pending.len() > 0 {
+                let (fd, ear_id) = tls_pending.pop() ?? continue
+                let .Some(e) = pulse.ears.find(ctx, ear_id) else { close_raw(fd); continue }
+                if take_conn(mut ctx, mut conns, ring, fd, e, client_count, now_ms) {
+                    client_count += 1
+                    queue_send(mut touched, mut conns[fd.to_u64()])
+                    if ctx.ears[e].tls { tls_accepts += 1 }
+                }
+            }
+        }
         keep_on(mut ctx, mut conns, mut touched, now_ms, lim)
         while !ctx.shutdown {
             let done = ring.pop_cqe()
@@ -119,21 +134,15 @@ priv fn serve_uring(
                 }
                 ctx.ears[e].on = false
                 ctx.ears_news = true
+                let max_tls = if ctx.ears[e].tls { ctx.config_u64(b"max-new-tls-connections-per-cycle") } else { 0u64 }
                 if done.res < 0 {
                     ctx.ears[e].failed = true
-                } else if refusal(mut ctx, done.res, client_count, ctx.ears[e].unix) is .Some(why) {
-                    reject_client(done.res, why)
-                } else {
-                    let fd = done.res
-                    if !ctx.ears[e].unix { tune(ring, fd) }
-                    while conns.len() <= fd.to_u64() {
-                        conns.push(conn_dead())
-                    }
-                    let nc = conn_new(fd)
-                    nc.session = greet(mut ctx, fd, e)
-                    conns[fd.to_u64()] = move nc
+                } else if ctx.ears[e].tls && tls_accepts >= max_tls {
+                    tls_pending.push((done.res, ctx.ears[e].id))
+                } else if take_conn(mut ctx, mut conns, ring, done.res, e, client_count, now_ms) {
                     client_count += 1
-                    queue_send(mut touched, mut conns[fd.to_u64()])
+                    queue_send(mut touched, mut conns[done.res.to_u64()])
+                    if ctx.ears[e].tls { tls_accepts += 1 }
                 }
             } else if op == OP_SIGNAL {
                 watching_signals = more
@@ -168,15 +177,16 @@ priv fn serve_uring(
             if ring.sq_pending_count() >= QUEUE_FULL {
                 let _ = ring.submit_and_wait(0)
             }
-            if !settle_client(mut ring, mut conns[idx], lim) {
+            if !settle_client(mut ring, mut conns[idx], mut ctx, lim) {
                 touched[left] = fd
                 left += 1
                 continue
             }
             conns[idx].queued = false
             if ctx.bounds.watching() { record(mut conns[idx], mut ctx, false) }
-            if finished(conns[idx]) {
+            if finished(ctx, conns[idx]) {
                 leave(mut ctx, mut conns[idx])
+                pulse.tls.Ops.drop_conn(mut ctx, conns[idx].tls)
                 close_raw(fd)
                 let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
                 conns[idx] = conn_dead()
@@ -185,7 +195,7 @@ priv fn serve_uring(
             }
         }
         touched.truncate(left)
-        if ctx.ears_news { hear(mut ring, mut ctx) }
+        if ctx.ears_news { hear(mut ring, mut ctx, tls_pending.len() > 0) }
         if !watching_signals {
             watching_signals = push_signal(mut ring, sig_raw)
         }
@@ -196,18 +206,20 @@ priv fn serve_uring(
     }
     for i in 0..conns.len() {
         if conns[i].fd >= 0 && !conns[i].sending {
-            let _ = flush(mut conns[i], lim)
+            let _ = flush(mut ctx, mut conns[i], lim)
         }
     }
     true
 }
 
 /// Asks the ring for the next client of each socket that waits for them.
-priv fn hear(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx) needs { std.sys.Net } {
+priv fn hear(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx, tls_paused: bool) needs { std.sys.Net } {
     ctx.ears_news = false
+    let skipped = false
     let i: u64 = 0
     while i < ctx.ears.len() {
         if !ctx.ears[i].on && !ctx.ears[i].failed {
+            if tls_paused && ctx.ears[i].tls { skipped = true; i += 1; continue }
             let f = std.os.from_raw(ctx.ears[i].fd)
             if std.sys.Net.native_fd(f) is .Some(nat) { ctx.ears[i].on = ring.push_accept(nat, op_data(OP_ACCEPT, ctx.ears[i].id.to_i32())) }
             let _ = std.os.into_raw(move f)
@@ -215,9 +227,56 @@ priv fn hear(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx) needs { std.sys.Ne
         }
         i += 1
     }
+    if skipped { ctx.ears_news = true }
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+/// Registers an accepted fd, after refusal, TLS setup and session creation. False when refused or failed.
+priv fn take_conn(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, ring: std.sys.Uring, fd: i32, e: u64, client_count: u64, now_ms: i64) -> bool needs { std.sys.Net, std.os.Libc, pulse.tls.Ops } {
+    let deny_tls = false
+    if refusal(mut ctx, fd, client_count, ctx.ears[e].unix) is .Some(why) {
+        if ctx.ears[e].tls {
+            if why.starts_with("-ERR max") {
+                close_raw(fd)
+                return false
+            }
+            deny_tls = true
+        } else {
+            reject_client(fd, why)
+            return false
+        }
+    }
+    let tls_idx: u32 = 0
+    if ctx.ears[e].tls {
+        match pulse.tls.Ops.alloc_server(mut ctx, now_ms) {
+            .Ok(i) => {
+                tls_idx = i
+                if deny_tls { pulse.tls.Ops.mark_protected(mut ctx, tls_idx) }
+            },
+            .Err(_) => { close_raw(fd); return false },
+        }
+    }
+    if !ctx.ears[e].unix { tune(ring, fd) }
+    while conns.len() <= fd.to_u64() { conns.push(conn_dead()) }
+    let nc = conn_new(fd)
+    nc.tls = tls_idx
+    nc.session = greet(mut ctx, fd, e)
+    conns[fd.to_u64()] = move nc
+    true
+}
+
+priv fn tls_fail_uring(mut ctx: pulse.ctx.Ctx, mut r: Conn) needs { pulse.tls.Ops } {
+    if r.tls != 0 && pulse.tls.Ops.tx_pending(ctx, r.tls) > 0 {
+        r.closing = true
+        r.eof = true
+        r.paused = false
+        r.outbox = std.bytes.Bytes.new()
+        r.out_at = 0
+    } else {
+        drop_client(mut ctx, mut r)
+    }
+}
+
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops } {
     if !more {
         r.receiving = false
         r.cancelling = false
@@ -226,11 +285,50 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
         let buf = (done.flags >> 16).to_u16()
         if done.res > 0 && !r.closing {
             capture_upgrade(mut r)
-            if !pulse.resp.buffer_fits(r.inbox.len(), done.res.to_u64()) {
+            if !pulse.resp.buffer_fits(r.inbox.len(), 1u64) {
                 ring.recycle_buf(buf)
                 ctx.bounds.cut_query += 1
-                drop_client(mut r)
+                drop_client(mut ctx, mut r)
                 return
+            }
+            if r.tls != 0 {
+                let rx = pulse.tls.Ops.take_rx(mut ctx, r.tls)
+                ring.copy_buf_into(buf, done.res.to_u32(), mut rx)
+                let before = r.inbox.len()
+                let room = pulse.resp.MAX_BUFFER - 1u64 - r.inbox.len()
+                let io = pulse.tls.Ops.feed_and_pump(mut ctx, r.tls, rx.view_of(), mut r.inbox, room)
+                pulse.tls.Ops.put_rx(mut ctx, r.tls, move rx)
+                let added = r.inbox.len() - before
+                if added > 0 { count_read(mut r, added); r.fresh = true } else { r.session.traffic.reads += 1 }
+                capture_upgrade(mut r)
+                ring.recycle_buf(buf)
+                if pulse.tls.Ops.take_protected(mut ctx, r.tls) {
+                    r.outbox.push_str(PROTECTED)
+                    r.eof = true
+                    r.closing = true
+                    return
+                }
+                maybe_tls_user(mut ctx, mut r)
+                match io {
+                    .Failed => { tls_fail_uring(mut ctx, mut r); return },
+                    .Closed => {
+                        if pulse.tls.Ops.is_fatal(ctx, r.tls) { tls_fail_uring(mut ctx, mut r); return }
+                        r.eof = true
+                        run_client(mut r, mut ctx, now, lim)
+                        return
+                    },
+                    .Data => {
+                        if pulse.tls.Ops.is_fatal(ctx, r.tls) { tls_fail_uring(mut ctx, mut r); return }
+                        if pulse.tls.Ops.peer_closed(ctx, r.tls) || pulse.tls.Ops.tcp_eof(ctx, r.tls) { r.eof = true }
+                        run_client(mut r, mut ctx, now, lim)
+                        return
+                    },
+                    .Blocked => {
+                        if pulse.tls.Ops.is_fatal(ctx, r.tls) { tls_fail_uring(mut ctx, mut r); return }
+                        run_client(mut r, mut ctx, now, lim)
+                        return
+                    },
+                }
             }
             ring.copy_buf_into(buf, done.res.to_u32(), mut r.inbox)
             count_read(mut r, done.res.to_u64())
@@ -239,26 +337,44 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
         ring.recycle_buf(buf)
     }
     if done.res == 0 {
+        if r.tls != 0 {
+            pulse.tls.Ops.mark_tcp_eof(mut ctx, r.tls)
+            if !pulse.tls.Ops.handshake_done(ctx, r.tls) {
+                tls_fail_uring(mut ctx, mut r)
+                return
+            }
+            r.eof = true
+            run_client(mut r, mut ctx, now, lim)
+            return
+        }
         r.eof = true
     } else if done.res < 0 {
         // Out of buffers or cancelled: settle_client receives again if it should.
         if done.res != -ENOBUFS && done.res != -ECANCELED && done.res != -std.os.EINTR && done.res != -std.os.EAGAIN {
-            drop_client(mut r)
+            drop_client(mut ctx, mut r)
         }
         return
     }
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops } {
     let buf = ring.take_send_buf()
     r.sending = false
     r.in_flight = 0
     if res <= 0 {
-        drop_client(mut r)
+        drop_client(mut ctx, mut r)
         return
     }
     if r.dropped { return }
+    if r.tls != 0 {
+        let remaining = pulse.tls.Ops.store_send_result(mut ctx, r.tls, move buf, res.to_i64())
+        r.session.traffic.writes += 1
+        if remaining > 0 { return }
+        r.paused = false
+        run_client(mut r, mut ctx, now, lim)
+        return
+    }
     r.session.traffic.bytes_out += res.to_u64()
     r.session.traffic.writes += 1
     let at = r.sent_from + res.to_u64()
@@ -281,27 +397,52 @@ priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.c
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops } {
     // Unsent replies from a short send must go first, or they could grow without limit.
     if r.sending || r.paused || r.closing || r.out_at > 0 {
         return
     }
+    if r.tls != 0 {
+        if !pulse.tls.Ops.handshake_done(ctx, r.tls) { return }
+        if pulse.tls.Ops.tx_pending(ctx, r.tls) > 0 { return }
+    }
     if r.session.blocked && r.inbox.len() >= lim.input {
-        drop_client(mut r)
+        drop_client(mut ctx, mut r)
         return
     }
     process(mut r, mut ctx, now, lim)
 }
 
 /// Queues what the client needs next. Returns false if the ring had no room, to try again next turn.
-priv fn settle_client(mut ring: std.sys.Uring, mut r: Conn, lim: Limits) -> bool needs { std.sys.Net } {
+priv fn settle_client(mut ring: std.sys.Uring, mut r: Conn, mut ctx: pulse.ctx.Ctx, lim: Limits) -> bool needs { std.sys.Net, pulse.tls.Ops } {
     let fd = r.fd
     let f = std.os.from_raw(fd)
     let ok = true
     if std.sys.Net.native_fd(f) is .Some(nat) {
-        if !r.sending && unsent(r) > 0 {
+        if r.tls != 0 {
+            if !r.sending {
+                let prep = pulse.tls.Ops.prepare_send(mut ctx, r.tls, mut r.outbox, r.out_at, lim.output + 65_536, r.closing, r.dropped)
+                r.out_at = prep.out_at
+                r.session.traffic.bytes_out += prep.sealed
+                if prep.has {
+                    let buf = std.mem.replace(mut prep.buf, std.bytes.Bytes.new())
+                    let size = buf.len()
+                    match ring.push_send(nat, move buf, 0, op_data(OP_SEND, fd)) {
+                        .Queued => {
+                            r.sending = true
+                            r.in_flight = size
+                            r.sent_from = 0
+                        },
+                        .Empty { buf } | .Full { buf } => {
+                            pulse.tls.Ops.restore_send(mut ctx, r.tls, move buf)
+                            ok = false
+                        },
+                    }
+                }
+            }
+        } else if !r.sending && unsent(ctx, r) > 0 {
             let from = r.out_at
-            let size = unsent(r)
+            let size = unsent(ctx, r)
             let out = std.mem.replace(mut r.outbox, std.bytes.Bytes.new())
             match ring.push_send(nat, move out, from, op_data(OP_SEND, fd)) {
                 .Queued => {
@@ -318,7 +459,7 @@ priv fn settle_client(mut ring: std.sys.Uring, mut r: Conn, lim: Limits) -> bool
         }
         // A client that doesn't read could keep a send waiting for ever.
         if r.dropped && r.sending { ring.shutdown_rdwr(nat) }
-        let busy = r.sending || r.paused
+        let busy = r.sending || r.paused || (r.tls != 0 && pulse.tls.Ops.tx_pending(ctx, r.tls) > 0)
         let want = !r.closing && !r.eof && (!busy || r.inbox.len() < ahead(r, lim))
         if want && !r.receiving {
             if ring.push_recv_mshot(nat, op_data(OP_RECV, fd)) { r.receiving = true } else { ok = false }
@@ -330,8 +471,10 @@ priv fn settle_client(mut ring: std.sys.Uring, mut r: Conn, lim: Limits) -> bool
     ok
 }
 
-priv fn finished(r: Conn) -> bool {
-    r.closing && !r.sending && !r.receiving && unsent(r) == 0
+priv fn finished(ctx: pulse.ctx.Ctx, r: Conn) -> bool needs { pulse.tls.Ops } {
+    if !(r.closing && !r.sending && !r.receiving && unsent(ctx, r) == 0) { return false }
+    if r.tls == 0 || r.dropped { return true }
+    pulse.tls.Ops.close_ready(ctx, r.tls)
 }
 
 priv fn push_signal(mut ring: std.sys.Uring, raw: i32) -> bool needs { std.sys.Net } {

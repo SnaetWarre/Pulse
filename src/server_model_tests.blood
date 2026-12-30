@@ -209,6 +209,39 @@ priv layer FakeKernel: Kernel {
     }
 }
 
+
+/// The model runs plain connections only: TLS operations are never reached.
+priv layer NoTls: pulse.tls.Ops {
+    fn configure(mut _ctx: pulse.ctx.Ctx) -> Result<(), str> { .Err("TLS is not available in the model") }
+    fn shutdown_all(mut _ctx: pulse.ctx.Ctx) {}
+    fn alloc_server(mut _ctx: pulse.ctx.Ctx, _now_ms: i64) -> Result<u32, str> { .Err("TLS is not available in the model") }
+    fn drop_conn(mut _ctx: pulse.ctx.Ctx, _idx: u32) {}
+    fn active(_ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn tx_pending(_ctx: pulse.ctx.Ctx, _idx: u32) -> u64 { 0 }
+    fn memory(_ctx: pulse.ctx.Ctx, _idx: u32) -> u64 { 0 }
+    fn handshake_done(_ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn is_fatal(_ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn close_ready(_ctx: pulse.ctx.Ctx, _idx: u32) -> bool { true }
+    fn peer_closed(_ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn tcp_eof(_ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn handshake_expired(_ctx: pulse.ctx.Ctx, _idx: u32, _now_ms: i64) -> bool { false }
+    fn discard_tx(mut _ctx: pulse.ctx.Ctx, _idx: u32) {}
+    fn fail(mut _ctx: pulse.ctx.Ctx, _idx: u32) {}
+    fn mark_tcp_eof(mut _ctx: pulse.ctx.Ctx, _idx: u32) {}
+    fn mark_protected(mut _ctx: pulse.ctx.Ctx, _idx: u32) {}
+    fn take_protected(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn peer_cn(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> Option<str> { Option.None }
+    fn take_user_check(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> bool { false }
+    fn take_rx(mut _ctx: pulse.ctx.Ctx, _idx: u32) -> std.bytes.Bytes { std.bytes.Bytes.new() }
+    fn put_rx(mut _ctx: pulse.ctx.Ctx, _idx: u32, move _b: std.bytes.Bytes) {}
+    fn feed_and_pump(mut _ctx: pulse.ctx.Ctx, _idx: u32, _data: [u8], mut _inbox: std.bytes.Bytes, _max_plain: u64) -> pulse.tls.Io { .Failed }
+    fn recv_epoll(mut _ctx: pulse.ctx.Ctx, _idx: u32, _fd: i32, mut _inbox: std.bytes.Bytes, _max_in: u64, _max_plain: u64) -> pulse.tls.Io { .Failed }
+    fn flush_epoll(mut _ctx: pulse.ctx.Ctx, _idx: u32, _fd: i32, mut _outbox: std.bytes.Bytes, _out_at: u64, _cap: u64, _closing: bool, _dropped: bool) -> pulse.tls.FlushResult { pulse.tls.FlushResult {} }
+    fn prepare_send(mut _ctx: pulse.ctx.Ctx, _idx: u32, mut _outbox: std.bytes.Bytes, _out_at: u64, _cap: u64, _closing: bool, _dropped: bool) -> pulse.tls.SendPrep { pulse.tls.SendPrep {} }
+    fn store_send_result(mut _ctx: pulse.ctx.Ctx, _idx: u32, move _buf: std.bytes.Bytes, _res: i64) -> u64 { 0 }
+    fn restore_send(mut _ctx: pulse.ctx.Ctx, _idx: u32, move _buf: std.bytes.Bytes) {}
+}
+
 priv fn unused() -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, "not used by the model") }
 
 priv layer FakePoll: std.sys.Poll needs { Kernel } {
@@ -272,7 +305,7 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(boo
     let expect = replies(w, s.tail)
     let n = s
     provide { FakeKernel } {
-        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars } {
+        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars, NoTls } {
             let made0 = s.made.to_u64()
             let c = conn_new(3)
             c.inbox.push_bytes(input[s.in_from.to_u64()..s.taken.to_u64()])
@@ -286,10 +319,10 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(boo
             c.eof = s.eof
             c.closing = s.closing
 
-            let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([7; 16]))
+            let ctx = pulse.ctx.Ctx.new(pulse.db.Db.new(std.crypto.SipKey.from_bytes([7; 16])), 1)
             let before = ran(w, made0)
-            if before > 0 { db.set(b"n", ['0' + before.to_u8()], 0) }
-            db.journaling = true
+            if before > 0 { ctx.db.set(b"n", ['0' + before.to_u8()], 0) }
+            ctx.db.journaling = true
 
             Kernel.load(Wire {
                 input: input.clone(), expect: expect.clone()
@@ -301,17 +334,17 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(boo
             let poll = std.sys.test_poller()
             let queue: Vec<i32> = []
             let (readable, writable, hangup, failed) = ev
-            let keep = handle_client(mut poll, mut c, mut db, 1, readable, writable, hangup, failed, mut queue, lim)
+            let keep = handle_client(mut poll, mut c, mut ctx, 1, readable, writable, hangup, failed, mut queue, lim)
             if keep && later is .Some((r2, w2, h2, e2)) {
-                keep = handle_client(mut poll, mut c, mut db, 1, r2, w2, h2, e2, mut queue, lim)
+                keep = handle_client(mut poll, mut c, mut ctx, 1, r2, w2, h2, e2, mut queue, lim)
             }
 
             // `serve` appends the journal here, between running commands and sending replies.
-            let count = db.get(b"n", 1) ?? .None
+            let count = ctx.db.get(b"n", 1) ?? .None
             let after: u64 = if count is .Some(d) { (d[0] - '0').to_u64() } else { 0 }
             Kernel.logged(if after == w.incrs { 255 } else { after * REPLY })
-            let logged_ok = db.journal.is_empty() == (after == before)
-            if keep && queue.len() > 0 { keep = send_replies(mut poll, mut c, lim) }
+            let logged_ok = ctx.db.journal.is_empty() == (after == before)
+            if keep && queue.len() > 0 { keep = send_replies(mut poll, mut c, mut ctx, lim) }
 
             let k = Kernel.take()
             n.taken = k.taken.to_u8()

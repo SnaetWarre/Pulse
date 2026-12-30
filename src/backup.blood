@@ -338,6 +338,7 @@ fn begin_snapshot(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std
     pulse.snapshot.remove_regular(manifest_temp)
     let top: i32 = 1024
     for c in ctx.clients { if c.fd >= top { top = c.fd + 1 } }
+    for e in ctx.ears { if e.fd >= top { top = e.fd + 1 } }
     let side = pulse.process.split(top)
     if side is .Child(pipe) {
         let style = pulse.snapshot.Style.of(ctx, true)

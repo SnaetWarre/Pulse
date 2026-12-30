@@ -414,6 +414,7 @@ fn start(mut ctx: pulse.ctx.Ctx, job: Job) -> bool needs { std.sys.Fs, std.os.Li
     let me = ctx.process.id
     let top: i32 = 1024
     for c in ctx.clients { if c.fd >= top { top = c.fd + 1 } }
+    for e in ctx.ears { if e.fd >= top { top = e.fd + 1 } }
     let aof_off_rewrite = job == .Rewrite && ctx.aof.is_none()
     let target: str = if job == .Rewrite {
         if !aof_off_rewrite {
