@@ -1012,7 +1012,6 @@ fn migration(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, 
         let i: u64 = 3
         let source: u64 = 0
         let have = false
-        let bad = false
         while i < argc {
             let .Some(a) = parse_slot(p.arg(buf, i)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
             let .Some(b) = parse_slot(p.arg(buf, i + 1)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
@@ -1420,7 +1419,7 @@ fn flush_aof_now(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
         ctx.save.log_size = a.end
         a.sync(mut ctx.db)?
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
     ctx.aof = .Some(a)
     ok
 }

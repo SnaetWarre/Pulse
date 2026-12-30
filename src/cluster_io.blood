@@ -1198,7 +1198,6 @@ fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch_in: u64, now:
     if !ctx.cluster.nodes[idx].is_master() { return false }
     let sender_epoch = if ctx.cluster.nodes[idx].config_epoch > epoch_in { ctx.cluster.nodes[idx].config_epoch } else { epoch_in }
     let sender_id = ctx.cluster.nodes[idx].id.clone()
-    let sender_epoch = if ctx.cluster.nodes[idx].config_epoch > epoch_in { ctx.cluster.nodes[idx].config_epoch } else { epoch_in }
     for s in 0..pulse.cluster.SLOTS {
         let set = pulse.cluster_bus.bitmap_get(bits, s.to_u16())
         let raw = ctx.cluster.owners[s]

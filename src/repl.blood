@@ -1811,7 +1811,7 @@ fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, std.
             a.rewrite(mut ctx)?
             ctx.save.log_size = a.end
             true
-        } catch { _ => false }
+        } catch { std.sys.IoError { .. } => false }
         ctx.aof = .Some(a)
         if !ok { return link_failed(mut ctx, now, 1000) }
     }
