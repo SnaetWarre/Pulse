@@ -191,6 +191,10 @@ fn pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
 // ---------------------------------------------------------------------------
 // Reads.
 
+/// The length of the list that `glance` found.
+@inline(always)
+fn list_len(ctx: pulse.ctx.Ctx, f: pulse.db.Found) -> u64 { if f.id == pulse.db.FOLDED { ctx.db.folded_len(f.entry) } else { ctx.db.lists.at[f.id].items.len() } }
+
 fn cmd_lrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let .Some(start) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
         return pulse.cmd.reply_not_integer(mut out)
@@ -199,9 +203,8 @@ fn cmd_lrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         return pulse.cmd.reply_not_integer(mut out)
     }
     let k = p.arg(buf, 1)
-    let maybe = ctx.db.list(k, now)?
-    if maybe is .Some(list) {
-        let n = list.len().to_i64()
+    if ctx.db.glance(k, .List, now)? is .Some(f) {
+        let n = list_len(ctx, f).to_i64()
         let floor = 0i64 - n
         let s: i64 = if start < 0i64 {
             if start < floor { 0i64 } else { n + start }
@@ -216,6 +219,15 @@ fn cmd_lrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         let from = s.to_u64()
         let count = (e - s + 1i64).to_u64()
         pulse.resp.array(mut out, count)
+        if f.id == pulse.db.FOLDED {
+            let (at, i): (u64, u64) = (0, 0)
+            while i < from + count && ctx.db.hash_next(f, mut at) is .Some((item, _)) {
+                if i >= from { pulse.resp.bulk(mut out, item) }
+                i += 1
+            }
+            return .Continue
+        }
+        let list = ctx.db.lists.at[f.id].items
         let c = list.seek(from)
         for _ in 0..count { if list.next(mut c) is .Some(item) { pulse.resp.bulk(mut out, item) } }
     } else {
@@ -225,28 +237,30 @@ fn cmd_lrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 }
 
 fn cmd_llen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let n = if ctx.db.list(p.arg(buf, 1), now)? is .Some(list) { list.len() } else { 0u64 }
+    let n = if ctx.db.glance(p.arg(buf, 1), .List, now)? is .Some(f) { list_len(ctx, f) } else { 0u64 }
     pulse.resp.integer(mut out, n.to_i64())
     .Continue
 }
 
 fn cmd_lindex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let maybe = ctx.db.list(p.arg(buf, 1), now)?
-    if maybe is .None {
+    let .Some(f) = ctx.db.glance(p.arg(buf, 1), .List, now)? else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
-    let .Some(list) = maybe else { return .Continue }
     let .Some(idx) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
         return pulse.cmd.reply_not_integer(mut out)
     }
-    let n = list.len().to_i64()
+    let n = list_len(ctx, f).to_i64()
     let pos: i64 = if idx < 0i64 {
         if idx < 0i64 - n { -1i64 } else { n + idx }
     } else if idx >= n { -1i64 } else { idx }
     if pos < 0i64 {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
-    } else if list.get(pos.to_u64()) is .Some(item) {
+    } else if f.id == pulse.db.FOLDED {
+        let at: u64 = 0
+        for _ in 0..pos { let _ = ctx.db.hash_next(f, mut at) }
+        if ctx.db.hash_next(f, mut at) is .Some((item, _)) { pulse.resp.bulk(mut out, item) }
+    } else if ctx.db.lists.at[f.id].items.get(pos.to_u64()) is .Some(item) {
         pulse.resp.bulk(mut out, item)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)

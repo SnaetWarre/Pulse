@@ -48,6 +48,8 @@ const CHUNK: u64 = 1_048_576
 const STREAM_STRING: u64 = 1_048_576
 /// How much may wait for the disk. More at once would hold up others who sync a file.
 const SYNC_EVERY: u64 = 8_388_608
+/// How much of a file that is being loaded may stay mapped in memory.
+const LET_GO_EVERY: u64 = 33_554_432
 const TELL_NS: u64 = 500_000_000
 
 pub fn Style.of(ctx: pulse.ctx.Ctx, log: bool) -> Style {
@@ -316,6 +318,14 @@ fn shown(text: [u8]) -> str {
 /// Adds the keys of the RDB file in `data` to `ctx`. Those that expired by `now` are left out, none when
 /// it is 0. A key that exists already is an error, or with `merge` is replaced.
 pub fn load(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64, merge: bool) -> Loaded fails { Broken } {
+    let none = std.ReadMap.empty()
+    defer std.ReadMap.close(move none) ?? ()
+    load_mapped(mut ctx, none, data, now, merge)?
+}
+
+/// `load` for `data` that is the contents of `map`. It lets go of the pages that it is done with, so that
+/// the file and the keys don't both fill the memory.
+priv fn load_mapped(mut ctx: pulse.ctx.Ctx, map: std.ReadMap, data: [u8], now: i64, merge: bool) -> Loaded fails { Broken } {
     let home = ctx.db.active
     // Nobody hears of keys that come from a file.
     let tell = std.mem.replace(mut ctx.db.tell_new, false)
@@ -335,7 +345,7 @@ pub fn load(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64, merge: bool) -> Loaded
     let sum = Sum {}
     let done = Loaded {}
     let _ = ctx.db.use_db(0)
-    try { load_keys(mut ctx, data, mut r, now, merge, mut sum, mut done)? } catch {
+    try { load_keys(mut ctx, map, data, mut r, now, merge, mut sum, mut done)? } catch {
         pulse.rdb.Bad { .. } => fail Broken { why: "it is damaged or cut short near byte ${r.i} of ${data.len()}, after ${done.keys} keys" },
         _ => ?,
     }
@@ -350,13 +360,20 @@ pub fn load(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64, merge: bool) -> Loaded
     done
 }
 
-fn load_keys(mut ctx: pulse.ctx.Ctx, data: [u8], mut r: pulse.rdb.Rd, now: i64, merge: bool, mut sum: Sum, mut done: Loaded) fails { pulse.rdb.Bad, Broken } {
+fn load_keys(mut ctx: pulse.ctx.Ctx, map: std.ReadMap, data: [u8], mut r: pulse.rdb.Rd, now: i64, merge: bool, mut sum: Sum, mut done: Loaded) fails { pulse.rdb.Bad, Broken } {
     let (key_made, value_made): (Vec<u8>, Vec<u8>) = ([], [])
     let expire: i64 = 0
     let idle: Option<i64> = .None
     let freq: Option<i64> = .None
+    let let_go: u64 = 0
     loop {
-        if r.i - sum.at > CHUNK { sum.reach(r.d, r.i) }
+        if r.i - sum.at > CHUNK {
+            sum.reach(r.d, r.i)
+            if r.i - let_go >= LET_GO_EVERY {
+                std.ReadMap.advise(map, .DontNeed) ?? ()
+                let_go = r.i
+            }
+        }
         let op = r.u8()?
         match op {
             EOF => return,
@@ -453,5 +470,5 @@ pub fn load_from(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, path: str, now: i64, mer
     let map = try { std.sys.Fs.mmap_ro_fd(fd)? } catch { e => fail e.with_path(path) }
     defer std.ReadMap.close(move map) ?? ()
     std.ReadMap.advise(map, .Sequential) ?? ()
-    try { load(mut ctx, map.view_of(), now, merge)? } catch { Broken { why } => fail Broken { why: "can't load '$path': $why" } }
+    try { load_mapped(mut ctx, map, map.view_of(), now, merge)? } catch { Broken { why } => fail Broken { why: "can't load '$path': $why" } }
 }

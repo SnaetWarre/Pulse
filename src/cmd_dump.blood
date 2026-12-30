@@ -58,9 +58,15 @@ pub fn write_value(db: pulse.db.Db, i: u64, mut out: Vec<u8>, pack: bool) -> boo
         .Str => pulse.rdb.write_string(mut out, db.entry_text(i), pack),
         .List => {
             let w = pulse.rdb.ListWriter.new(pack)
-            let items = db.lists.at[id].items
-            let c = items.seek(0)
-            while items.next(mut c) is .Some(x) { w.push(x) }
+            if id == pulse.db.FOLDED {
+                let item_at: u64 = 0
+                let found = pulse.db.Found { entry: i, id }
+                while db.hash_next(found, mut item_at) is .Some((x, _)) { w.push(x) }
+            } else {
+                let items = db.lists.at[id].items
+                let c = items.seek(0)
+                while items.next(mut c) is .Some(x) { w.push(x) }
+            }
             w.finish(mut out)
         },
         .Hash | .Set => {

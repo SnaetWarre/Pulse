@@ -4497,6 +4497,7 @@ def folded_small_collections(ctx):
             c.command("HSET", f"h{i}", "f0", "v0", "f1", "v1", "f2", "v2")
             c.command("SADD", f"s{i}", str(i), str(i + 1), str(i + 2))
             c.command("ZADD", f"z{i}", "1.5", "a", "2", "b", "-0", "c")
+            c.command("RPUSH", f"l{i}", "a", "", "7")
         # Older values are folded now; reads and writes must act on the same data.
         expect_raw(c, ("HGET", "h0", "f1"), b"$2\r\nv1\r\n")
         expect_raw(c, ("HLEN", "h0"), b":3\r\n")
@@ -4518,7 +4519,22 @@ def folded_small_collections(ctx):
         expect_raw(c, ("SMEMBERS", "s1new"), b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
         expect_raw(c, ("COPY", "s0", "s0copy"), b":1\r\n")
         expect_raw(c, ("SMEMBERS", "s0copy"), b"*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n")
-        expect_raw(c, ("DBSIZE",), b":601\r\n")
+        abc = b"*3\r\n$1\r\na\r\n$0\r\n\r\n$1\r\n7\r\n"
+        expect_raw(c, ("LRANGE", "l0", "0", "-1"), abc)
+        expect_raw(c, ("LRANGE", "l0", "1", "-2"), b"*1\r\n$0\r\n\r\n")
+        expect_raw(c, ("LLEN", "l0"), b":3\r\n")
+        expect_raw(c, ("LINDEX", "l0", "-1"), b"$1\r\n7\r\n")
+        expect_raw(c, ("LINDEX", "l0", "3"), b"$-1\r\n")
+        ld = c.command("DUMP", "l0")[1][1]
+        expect_raw(c, ("RESTORE", "l0", "0", ld, "REPLACE"), b"+OK\r\n")
+        expect_raw(c, ("COPY", "l0", "l0copy"), b":1\r\n")
+        expect_raw(c, ("RENAME", "l1", "l1new"), b"+OK\r\n")
+        expect_raw(c, ("LRANGE", "l1new", "0", "-1"), abc)
+        expect_raw(c, ("EVAL", "return redis.call('lindex', KEYS[1], 0)", "1", "l2"), b"$1\r\na\r\n")
+        expect_raw(c, ("LMOVE", "l3", "l4", "LEFT", "RIGHT"), b"$1\r\na\r\n")
+        expect_raw(c, ("BLPOP", "nothing", "l5", "0"), b"*2\r\n$2\r\nl5\r\n$1\r\na\r\n")
+        expect_raw(c, ("RPUSH", "l0copy", "9"), b":4\r\n")
+        expect_raw(c, ("DBSIZE",), b":802\r\n")
         # DUMP reads folded values, and RESTORE gives the same value back.
         hd = c.command("DUMP", "h0")[1][1]
         expect_raw(c, ("RESTORE", "h0copy", "0", hd), b"+OK\r\n")
@@ -4553,6 +4569,7 @@ def folded_small_collections(ctx):
             c.command("HGETALL", "h199")[0],
             c.command("SMEMBERS", "s199")[0],
             c.command("ZRANGE", "z199", "0", "-1", "WITHSCORES")[0],
+            *(c.command("LRANGE", k, "0", "-1")[0] for k in ("l0", "l0copy", "l1new", "l3", "l4", "l5", "l199")),
         )
     with ctx.conn(srv) as c:
         before = state(c)
@@ -4637,12 +4654,15 @@ def folded_snapshots(ctx):
             c.command("HSET", f"h{i}", "f0", "1", "f1", "2", "f2", "3")
             c.command("SADD", f"s{i}", str(i), str(i + 1), str(i + 2))
             c.command("ZADD", f"z{i}", "1.5", "a", "2", "b", "-0", "c")
+            c.command("RPUSH", f"l{i}", "a", "", "7")
         def state(conn):
             return (
                 conn.command("HGETALL", "h0")[0],
                 conn.command("SMEMBERS", "s0")[0],
                 conn.command("ZRANGE", "z0", "0", "-1", "WITHSCORES")[0],
                 conn.command("HGETALL", "h199")[0],
+                conn.command("LRANGE", "l0", "0", "-1")[0],
+                conn.command("LRANGE", "l199", "0", "-1")[0],
                 conn.command("DBSIZE")[0],
             )
         want = state(c)
@@ -4676,6 +4696,7 @@ def folded_snapshots(ctx):
         expect_raw(c, ("SADD", "s0", "9"), b":1\r\n")
         expect_raw(c, ("ZADD", "z0", "4", "d"), b":1\r\n")
         expect_raw(c, ("HSET", "h0", "f3", "4"), b":1\r\n")
+        expect_raw(c, ("RPUSH", "l0", "b"), b":4\r\n")
         expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
         raw, _ = c.command("BACKUP", "LIST")
         sealed = [x.decode() for x in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
@@ -9909,6 +9930,73 @@ def streamed_rdb_waits_ack(ctx):
         mc.close()
 
 
+@test("full_sync_child_dies", checks=("early", "marker", "cut", "alive", "freed", "again"), pulse_only=True, timeout=50, alone=True)
+def full_sync_child_dies(ctx):
+    """The snapshot goes out while it is being written. When that stops halfway, the replica never sees the end."""
+    master = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    mc = ctx.conn(master)
+    s = None
+    try:
+        for i in range(40):
+            mc.command("SET", f"big{i}", os.urandom(3_000_000))
+        s = socket.create_connection((master.host, master.port), timeout=5)
+        s.sendall(enc("REPLCONF", "capa", "eof", "capa", "psync2") + enc("PSYNC", "?", "-1"))
+        pid = master.proc.pid
+        kids = []
+
+        def child():
+            with open(f"/proc/{pid}/task/{pid}/children") as f:
+                kids[:] = f.read().split()
+            return kids
+
+        wait_until(child)
+        time.sleep(0.05)
+        os.kill(int(kids[0]), signal.SIGSTOP)
+        got = b""
+        s.settimeout(1.0)
+        try:
+            while True:
+                chunk = s.recv(1 << 20)
+                if not chunk:
+                    break
+                got += chunk
+        except socket.timeout:
+            pass
+        ctx.check("early", b"$EOF:" in got and b"REDIS00" in got, "nothing was sent before the snapshot was complete")
+        marker = got[got.index(b"$EOF:") + 5:][:40]
+        ctx.check("marker", got.count(marker) == 1, "the marker came before the end")
+        expect_raw(mc, ("SET", "during", "1"), b"+OK\r\n")
+        os.kill(int(kids[0]), signal.SIGKILL)
+        s.settimeout(5.0)
+        tail = b""
+        try:
+            while chunk := s.recv(1 << 20):
+                tail += chunk
+        except ConnectionResetError:
+            pass
+        ctx.check("cut", marker not in tail, "the marker was sent for a broken snapshot")
+        ctx.check("alive", mc.command("PING")[0] == b"+PONG\r\n" and mc.command("DEBUG", "JOURNAL")[0] == b"+OK\r\n")
+        replica = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+        with ctx.conn(replica) as rc:
+            rc.command("REPLICAOF", master.host, str(master.port))
+            _wait_get(rc, "during", "1", 20.0)
+            expect_raw(mc, ("SET", "after", "1"), b"+OK\r\n")
+            _wait_get(rc, "after", "1")
+            ctx.check("again", rc.command("DEBUG", "DIGEST")[0] == mc.command("DEBUG", "DIGEST")[0])
+
+            def held(srv):
+                links = [os.path.join(f"/proc/{srv.proc.pid}/fd", n) for n in os.listdir(f"/proc/{srv.proc.pid}/fd")]
+                return [t for t in (os.readlink(x) for x in links if os.path.islink(x)) if "temp-" in t]
+
+            wait_until(lambda: not held(master) and not held(replica))
+            left = [n for x in (master, replica) for n in os.listdir(x.tmpdir) if n.startswith("temp-")]
+            ctx.check("freed", not left, left)
+    finally:
+        if s is not None:
+            s.close()
+        mc.close()
+
+
 @test(
     "vector_sets",
     checks=("vadd", "card", "dim", "mem", "scores", "attrs", "filter", "range", "dump", "expire", "copy"),
@@ -12983,6 +13071,80 @@ def cluster_slot_migration(ctx):
         for c in conns:
             try: c.close()
             except OSError: pass
+
+
+@test("cluster_folded_lists", checks=("folded", "index", "replica", "moved", "takeover", "back"), pulse_only=True, timeout=60, alone=True)
+def cluster_folded_lists(ctx):
+    """Small lists that are packed beside their keys move with their slot, and live on in a replica that takes over."""
+    import binascii
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 3, "cfl")
+    a, b, r = conns
+    slot = 30
+    tag = next(t for t in ("{%d}" % j for j in range(200000)) if binascii.crc_hqx(t[1:-1].encode(), 0) & 16383 == slot)
+    names = [f"{tag}l{i}" for i in range(300)]
+    want = {n: [b"a%d" % i, b"", b"7"] for i, n in enumerate(names)}
+
+    def ok(c, *cmd):
+        got = c.command(*cmd)[0]
+        assert got == b"+OK\r\n", (cmd, got)
+
+    def items(c, n):
+        return [v for _, v in c.command("LRANGE", n, "0", "-1")[1][1]]
+
+    def listed(c):
+        return sorted(v.decode() for _, v in c.command("CLUSTER", "GETKEYSINSLOT", str(slot), "1000")[1][1])
+
+    def count(c):
+        return parse_int_reply(c.command("CLUSTER", "COUNTKEYSINSLOT", str(slot))[0])
+
+    def move(src, dst, to):
+        ok(dst, "CLUSTER", "SETSLOT", str(slot), "IMPORTING", _cluster2_myid(src))
+        ok(src, "CLUSTER", "SETSLOT", str(slot), "MIGRATING", _cluster2_myid(dst))
+        while keys := [v.decode() for _, v in src.command("CLUSTER", "GETKEYSINSLOT", str(slot), "37")[1][1]]:
+            ok(src, "MIGRATE", "127.0.0.1", str(cports[to]), "", "0", "5000", "KEYS", *keys)
+        for c in (dst, src):
+            ok(c, "CLUSTER", "SETSLOT", str(slot), "NODE", _cluster2_myid(dst))
+
+    try:
+        ok(a, "CLUSTER", "MEET", "127.0.0.1", str(cports[1]), str(bports[1]))
+        ok(a, "CLUSTER", "MEET", "127.0.0.1", str(cports[2]), str(bports[2]))
+        _cluster2_wait_known(conns, ids)
+        ok(a, "CLUSTER", "ADDSLOTSRANGE", "0", "8191")
+        ok(b, "CLUSTER", "ADDSLOTSRANGE", "8192", "16383")
+        _cluster2_wait_state([a, b], "ok")
+        for n in names:
+            a.command("RPUSH", n, *want[n])
+        size = [parse_int_reply(a.command("MEMORY", "USAGE", n)[0]) for n in (names[0], names[-1])]
+        ctx.check("folded", size[0] < size[1], size)
+        ctx.check("index", listed(a) == sorted(names) and count(a) == 300)
+        ok(r, "CLUSTER", "REPLICATE", ids[1])
+        _cluster2_wait(lambda: b"master_link_status:up" in r.command("INFO", "replication")[0], 8, "replica in sync")
+        move(a, b, 1)
+        # One is opened, one goes, and one is new.
+        b.command("LPUSH", names[0], "new")
+        want[names[0]].insert(0, b"new")
+        b.command("LPOP", names[1], "3")
+        del want[names[1]]
+        b.command("RPUSH", f"{tag}more", "x")
+        want[f"{tag}more"] = [b"x"]
+        got = {n: items(b, n) for n in listed(b)}
+        ctx.check("moved", got == want and count(b) == 300 and count(a) == 0 and listed(a) == [], (count(a), count(b)))
+        ok(r, "READONLY")
+        _cluster2_wait(lambda: listed(r) == sorted(want), 8, "replica slot index")
+        ctx.check("replica", {n: items(r, n) for n in listed(r)} == want and count(r) == 300)
+        ok(r, "CLUSTER", "FAILOVER", "TAKEOVER")
+        _cluster2_wait(lambda: _cluster_slot_in(_cluster2_view(a)[ids[2]], slot), 8, "takeover")
+        r.command("RPUSH", names[2], "z")
+        want[names[2]].append(b"z")
+        ctx.check("takeover", {n: items(r, n) for n in listed(r)} == want and count(r) == 300)
+        move(r, a, 0)
+        ctx.check("back", {n: items(a, n) for n in listed(a)} == want and count(a) == 300 and count(r) == 0, (count(a), count(r)))
+    finally:
+        for c in conns:
+            try:
+                c.close()
+            except OSError:
+                pass
 
 
 @test("cluster_replica_migration", checks=("disabled", "barrier", "migrated"), pulse_only=True, timeout=40, alone=True)

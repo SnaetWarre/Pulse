@@ -810,9 +810,16 @@ pub fn Db.look(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails
     let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != kind { fail WrongType {} }
     let id = db.entries[i].id
-    if id == FOLDED && (kind == .Hash || kind == .Set || kind == .ZSet) { id = unfold(mut db, i) }
+    if id == FOLDED && foldable(kind) { return .Some(Found { entry: i, id: unfold_seen(mut db, i, kind) }) }
     db.watch_size(kind, id)
     .Some(Found { entry: i, id })
+}
+
+@cold
+priv fn unfold_seen(mut db: Db, i: u64, kind: Kind) -> u32 {
+    let id = unfold(mut db, i)
+    db.watch_size(kind, id)
+    id
 }
 
 /// `look` for a key that the command has looked at already.
@@ -820,7 +827,7 @@ pub fn Db.look_again(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found>
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     if db.entries[i].kind != kind { fail WrongType {} }
     let id = db.entries[i].id
-    if id == FOLDED && (kind == .Hash || kind == .Set || kind == .ZSet) { id = unfold(mut db, i) }
+    if id == FOLDED && foldable(kind) { id = unfold(mut db, i) }
     db.watch_size(kind, id)
     .Some(Found { entry: i, id })
 }
@@ -840,18 +847,19 @@ pub fn Db.make(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found fails { Wrong
     if Db.look(mut db, k, kind, now)? is .Some(f) { return f }
     let hash = hash_of(db, k)
     let id = new_value(mut db, kind, hash)
-    if kind == .Hash || kind == .Set || kind == .ZSet { note_open(mut db, kind, id, hash) }
+    if foldable(kind) { note_open(mut db, kind, id, hash) }
     db.watch_size(kind, id)
     add(mut db, Entry { hash, klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
 }
 
-/// `make` for a list, which never folds: no test for a folded value on its path.
+/// `make` for a list, on the path of LPUSH and RPUSH.
 @inline(always)
 pub fn Db.make_list(mut db: Db, k: [u8], now: i64) -> Found fails { WrongType } {
     if Db.look(mut db, k, .List, now)? is .Some(f) { return f }
     let hash = hash_of(db, k)
     let id = new_value(mut db, .List, hash)
+    note_open(mut db, .List, id, hash)
     db.watch_size(.List, id)
     add(mut db, Entry { hash, klen: k.len().to_u32(), kind: .List, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
@@ -873,7 +881,7 @@ pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
         remove_at(mut db, i)
     }
     let id = new_value(mut db, kind, hash)
-    if kind == .Hash || kind == .Set || kind == .ZSet { note_open(mut db, kind, id, hash) }
+    if foldable(kind) { note_open(mut db, kind, id, hash) }
     db.watch_size(kind, id)
     let e = Entry { hash, klen: k.len().to_u32(), kind, flags, blob: copy_bytes(k), id }
     if used is .None { add(mut db, move e) } else { insert(mut db, move e) }
@@ -1487,7 +1495,7 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
     let moved_id = e.id
     let _ = db.use_db(dest)
     add(mut db, move e)
-    if moved_id != FOLDED && (moved_kind == .Hash || moved_kind == .Set || moved_kind == .ZSet) {
+    if moved_id != FOLDED && foldable(moved_kind) {
         note_open(mut db, moved_kind, moved_id, db.entries[db.entries.len() - 1].hash)
         if moved_kind == .Hash || moved_kind == .Set { hash_index(mut db, moved_id) }
     }
@@ -2196,7 +2204,7 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
         e.blob = copy_bytes(dst)
         db.watch_size(e.kind, e.id)
         if e.kind == .Hash || e.kind == .Set { db.hashes.at[e.id].owner = hash_of(db, dst) }
-        if e.kind == .Hash || e.kind == .Set || e.kind == .ZSet { note_open(mut db, e.kind, e.id, hash_of(db, dst)) }
+        if foldable(e.kind) { note_open(mut db, e.kind, e.id, hash_of(db, dst)) }
     }
     e.hash = hash_of(db, dst)
     e.klen = dst.len().to_u32()
@@ -2262,7 +2270,11 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
     match kind {
         .Str | .Json => 0,
         .Vector => db.vectors.put(db.vectors.at[id].clone()),
-        .List => db.lists.put(db.lists.at[id].clone()),
+        .List => {
+            let new = db.lists.put(db.lists.at[id].clone())
+            note_open(mut db, kind, new, hash_of(db, k))
+            new
+        },
         .Hash | .Set => {
             let h = db.hashes.at[id].clone()
             h.owner = hash_of(db, k)
