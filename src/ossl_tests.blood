@@ -1,0 +1,47 @@
+namespace pulse.ossl;
+
+/// The binding loads the system OpenSSL 3 libraries and makes both context roles.
+test "openssl binding loads and creates contexts" {
+    provide { std.Unsafe } {
+        provide { Dl } {
+            provide { Raw } {
+                provide { pulse.ossl.OsslLayer } {
+                    let .Ok(o) = pulse.ossl.Crypto.load() else {
+                        assert false
+                    }
+                    let .Ok(server) = pulse.ossl.Crypto.ctx_new(o, true) else {
+                        assert false
+                    }
+                    assert server != 0
+                    pulse.ossl.Crypto.ctx_free(o, server)
+                    let .Ok(client) = pulse.ossl.Crypto.ctx_new(o, false) else {
+                        assert false
+                    }
+                    assert client != 0
+                    pulse.ossl.Crypto.ctx_free(o, client)
+                }
+            }
+        }
+    }
+}
+
+/// A missing certificate path fails with OpenSSL's own message, not a trap.
+test "openssl binding reports failed certificate load" {
+    provide { std.Unsafe } {
+        provide { Dl } {
+            provide { Raw } {
+                provide { pulse.ossl.OsslLayer } {
+                    let .Ok(o) = pulse.ossl.Crypto.load() else {
+                        assert false
+                    }
+                    let .Ok(ctx) = pulse.ossl.Crypto.ctx_new(o, true) else {
+                        assert false
+                    }
+                    let r = pulse.ossl.Crypto.ctx_use_cert_file(o, ctx, c"/nonexistent/pulse-tls-test.pem")
+                    assert r is .Err(_)
+                    pulse.ossl.Crypto.ctx_free(o, ctx)
+                }
+            }
+        }
+    }
+}

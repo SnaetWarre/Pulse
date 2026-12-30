@@ -39,7 +39,7 @@ pub fn wish_listen(mut ctx: pulse.ctx.Ctx, command: u64, move changed: Vec<(str,
 }
 
 /// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
-pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels, pulse.repl.Spawn } {
+pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels, pulse.repl.Spawn, pulse.tls.Ops } {
     let gone = false
     let wishes = std.mem.take(mut ctx.wishes)
     for i in 0..wishes.len() {
@@ -121,21 +121,36 @@ pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs 
     pulse.cmd_acl.parse(text, name, pulse.cmd_acl.open_channels(ctx))
 }
 
-fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets, std.sys.Fs, pulse.save.Disk } {
+fn tls_blame(changed: Vec<(str, str, str)>) -> str {
+    let first = ""
+    for (name, _, _) in changed {
+        if name.starts_with("tls-") {
+            if first == "" { first = name.clone() }
+            if name != "tls-port" { return name.clone() }
+        }
+    }
+    first
+}
+
+fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets, std.sys.Fs, pulse.save.Disk, pulse.tls.Ops } {
     // What this command didn't name stays as it is, even if a later one in the same MULTI does.
     let hosts = ctx.hosts.clone()
     let port = ctx.port
+    let tls_port = ctx.tls_port
     let places = false
+    let tls_changed = false
     let aof: Option<bool> = .None
-    // Redis blames the first of the two.
+    // Redis blames the first of the listener settings.
     let blamed = ""
     let dir: Option<str> = .None
     for (name, _, new) in changed {
         if name == "bind" { hosts = pulse.ears.words(new); places = true }
         else if name == "port" { port = (pulse.cmd.parse_int(std.bytes.of_str(new)) ?? 0).to_u16(); places = true }
+        else if name == "tls-port" { tls_port = (pulse.cmd.parse_int(std.bytes.of_str(new)) ?? 0).to_u16(); places = true }
         else if name == "tcp-keepalive" { places = true; continue }
         else if name == "dir" { dir = .Some(new.clone()); continue }
         else if name == "appendonly" { aof = .Some(new == "yes"); continue }
+        else if name.starts_with("tls-") { tls_changed = true; continue }
         else { continue }
         if blamed == "" { blamed = name.clone() }
     }
@@ -143,8 +158,17 @@ fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> 
         let why: Option<str> = if path.len == 0 { .Some("No such file or directory") } else { why_not_dir(path) }
         if why is .Some(text) { return .Some(config_set_failed(std.bytes.of_str("dir"), text)) }
     }
+    if tls_changed {
+        match pulse.tls.Ops.configure(mut ctx) {
+            .Ok(_) => {},
+            .Err(_) => {
+                let at = tls_blame(changed)
+                return .Some(config_set_failed(std.bytes.of_str(at), "Unable to update TLS configuration. Check server logs."))
+            },
+        }
+    }
     if places {
-        if pulse.ears.listen(mut ctx, move hosts, port, false) is .Err(_) {
+        if pulse.ears.listen(mut ctx, move hosts, port, tls_port, false) is .Err(_) {
             return .Some("ERR CONFIG SET failed (possibly related to argument '$blamed') - ${if blamed == "bind" { "Failed to bind to specified addresses." } else { "Unable to listen on this port. Check server logs." }}")
         }
     }
@@ -175,14 +199,16 @@ fn undo(mut ctx: pulse.ctx.Ctx, mut wishes: Vec<Wish>, i: u64) {
 /// Puts every effect outside `Ctx.config` back to what the restored settings ask. A failed
 /// multi-setting `CONFIG SET` calls this after `undo`: listeners, append-only mode, and in a branch
 /// with TLS the TLS listeners, all follow the settings again.
-pub fn reconcile(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+pub fn reconcile(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops } {
     let want_aof = ctx.config_get(b"appendonly") == .Some("yes")
     if want_aof != ctx.aof_on || want_aof && ctx.aof.is_none() {
         let _ = pulse.save.Disk.perform(mut ctx, .Aof { on: want_aof })
     }
     let hosts = pulse.ears.words(ctx.config_get(b"bind") ?? "127.0.0.1")
     let port = (pulse.cmd.parse_int(std.bytes.of_str(ctx.config_get(b"port") ?? "0")) ?? 0).to_u16()
-    let _ = pulse.ears.listen(mut ctx, move hosts, port, false)
+    let tls_port = (pulse.cmd.parse_int(std.bytes.of_str(ctx.config_get(b"tls-port") ?? "0")) ?? 0).to_u16()
+    let _ = pulse.ears.listen(mut ctx, move hosts, port, tls_port, false)
+    if ctx.tls.ossl is .Some(_) { let _ = pulse.tls.Ops.configure(mut ctx) }
 }
 
 /// Writes the settings to the configuration file. Gives the error, if any.

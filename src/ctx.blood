@@ -392,6 +392,12 @@ pub struct Ctx {
     pub now_us: i64 = 0
     /// The port for TCP, 0 without one.
     pub port: u16 = 6379
+    /// The TLS port, 0 without one.
+    pub tls_port: u16 = 0
+    /// There has been a TLS listener.
+    pub tls_ever: bool = false
+    /// TLS contexts and per-connection state.
+    pub tls: pulse.tls.State = pulse.tls.State.new()
     /// The sockets that wait for clients.
     pub ears: Vec<pulse.ears.Ear> = []
     /// The words of `bind` that they are for.
@@ -457,6 +463,8 @@ pub struct Ctx {
     pub migrate: pulse.cmd_migrate.State = pulse.cmd_migrate.State {}
     /// Replication state: role, offsets, backlog, replicas and the master link.
     pub repl: pulse.repl.State = pulse.repl.State {}
+    /// The outgoing TLS client of the master link, when tls-replication is on.
+    pub link_tls: Option<pulse.tls.Client> = .None
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
@@ -581,6 +589,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "notify-keyspace-events") { ctx.refresh_notify() }
     pulse.bounds.configure(mut ctx, name, value)
     if eq_ci(name, "maxclients") { ctx.max_clients = ctx.config_u64(name) }
+    if eq_ci(name, "tls-port") { ctx.tls_port = ctx.config_u64(name).to_u16() }
     if eq_ci(name, "proto-max-bulk-len") { ctx.max_bulk_len = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-entries") { ctx.hash_lp_entries = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-value") { ctx.hash_lp_value = ctx.config_u64(name) }
