@@ -458,7 +458,8 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         // After an error EXEC refuses them all anyway.
         if !ses.multi_error {
             ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) })
-            ses.traffic.queued += p.pos.saturating_sub(p.start)
+            // As Redis counts it: the bytes of the arguments, not their wire framing.
+            for i in 0..p.argc() { ses.traffic.queued = ses.traffic.queued.saturating_add(p.arg(buf, i).len()) }
             if writes(id) { ses.multi_writes = true }
             if flags & pulse.table.FLAG_DENYOOM != 0 { ses.multi_grows = true }
         }

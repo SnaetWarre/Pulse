@@ -595,9 +595,9 @@ test "a SET EX at the request limit survives a reopen, though its journal form i
             db.journaling = true
             let v: Vec<u8> = std.Vec.filled(67_108_810, 120)
             let wire = req5(b"SET", b"k", v, b"EX", b"9")
-            assert wire.len() <= pulse.resp.MAX_REQUEST
+            assert wire.len() <= pulse.resp.MAX_BULK
             let _ = exec_all(mut db, wire, 1_800_000_000_000)
-            assert db.journal.len() > pulse.resp.MAX_REQUEST
+            assert db.journal.len() > wire.len()
             a.append(mut db)?
         }
         let db2 = new_db()

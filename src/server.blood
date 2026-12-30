@@ -16,7 +16,7 @@ priv struct Limits {
     /// Input a client may run before the others get a turn.
     run: u64 = 262_144
     /// Input a paused client may still buffer. A blocked one that sends more is cut off.
-    input: u64 = pulse.resp.MAX_REQUEST
+    input: u64 = 1_073_741_824
 }
 priv const SWEEP_NS: u64 = 100_000_000
 /// How soon the next sweep comes when the last one could not finish, and how many keys one removes.
@@ -62,6 +62,8 @@ priv struct Conn {
     sent_from: u64 = 0
     /// With `sending`, how many bytes that send holds.
     in_flight: u64 = 0
+    /// New bytes arrived since the last turn began, so the query buffer limit is checked before parsing.
+    fresh: bool = false
     session: pulse.ctx.Session = pulse.ctx.Session.new()
 }
 
@@ -211,6 +213,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     let stopped = false
 
     while true {
+        lim.input = ctx.bounds.query
         if ctx.ears_news { watch_ears(mut poll, mut ctx) }
         let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
@@ -424,6 +427,7 @@ priv fn handle_client_impl(
         if c.session.blocked && c.inbox.len() >= lim.input { return false }
         match recv_some(mut c, lim.recv) {
             .Data => {
+                c.fresh = true
                 process(mut c, mut ctx, now, lim)
                 if c.closing && unsent(c) == 0 {
                     return false
@@ -493,11 +497,29 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
     c.yielded = false
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
-    run_inbox(mut c, mut ctx, now, lim)
+    // A read that makes the unparsed tail plus the commands in MULTI exceed the limit closes the
+    // connection without a reply, as Redis does. Bytes parsed into arguments no longer count.
+    let fresh = c.fresh
+    c.fresh = false
+    if fresh && !c.closing && !c.dropped && c.inbox.len().saturating_add(c.session.traffic.queued) > ctx.bounds.query {
+        let avail = c.inbox.len().saturating_sub(c.parser.pos)
+        let pending = if c.parser.bulk is .Some(len) {
+            let need = len.saturating_add(2u64)
+            if avail < need { avail } else { need }
+        } else if c.parser.left == 0u64 && c.parser.args.len() == 0u64 && c.parser.bulk is .None {
+            // Between requests only bytes together with a MULTI queue count. A complete request of
+            // many arguments has already left this tail and can be longer than the limit.
+            if c.session.traffic.queued > 0u64 { avail } else { 0u64 }
+        } else {
+            avail
+        }
+        if pending > 0u64 && pending.saturating_add(c.session.traffic.queued) > ctx.bounds.query {
+            ctx.bounds.cut_query += 1
+            drop_client(mut c)
+        }
+    }
+    if !c.closing { run_inbox(mut c, mut ctx, now, lim) }
     if !c.closing && !c.dropped && unsent(c) > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, unsent(c)) { drop_client(mut c) }
-    // While it is paused or yields, the rest of its input may be commands that wait for their turn.
-    let asked = if c.paused || c.yielded { 0 } else { c.inbox.len() - c.parser.start }
-    if !c.closing && !c.dropped && asked + c.session.traffic.queued > ctx.bounds.query { ctx.bounds.cut_query += 1; drop_client(mut c) }
     record(mut c, mut ctx, true)
     if c.eof && !c.paused && !c.yielded { c.closing = true }
 }
@@ -534,6 +556,8 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
     let run = pulse.stats.begin()
+    let bulk_limit = ctx.max_bulk_len
+    if c.parser.max_bulk != bulk_limit { c.parser.max_bulk = bulk_limit }
     while !c.closing {
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         ctx.db.after = warmed
@@ -549,6 +573,10 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
             .Need | .Quoted => break,
             .Ready => {
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
+                if ctx.max_bulk_len != bulk_limit {
+                    bulk_limit = ctx.max_bulk_len
+                    c.parser.max_bulk = bulk_limit
+                }
                 c.parser.finish()
                 run.total += 1
                 if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, c.session.id, mut c.outbox) { action = .Close }
