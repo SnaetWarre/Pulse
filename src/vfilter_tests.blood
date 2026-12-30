@@ -43,10 +43,10 @@ test "filter expressions match Redis" {
 test "filter expressions have depth and size limits" {
     let deep: Vec<u8> = []
     let i: u64 = 0
-    while i < 300u64 { deep.push_byte('('); i += 1u64 }
+    while i < MAX_DEPTH + 1u64 { deep.push_byte('('); i += 1u64 }
     deep.push_byte('1')
     i = 0
-    while i < 300u64 { deep.push_byte(')'); i += 1u64 }
+    while i < MAX_DEPTH + 1u64 { deep.push_byte(')'); i += 1u64 }
     let p = compile(deep.view_of())
     assert !p.ok
     let wide: Vec<u8> = []

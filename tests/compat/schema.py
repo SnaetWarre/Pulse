@@ -152,6 +152,8 @@ DYNAMIC_BASIC = {
 # Commands whose valid basic invocation is unsafe or stateful in a generic
 # generator; these are covered by hand-written cases in their family files.
 SKIP_AUTO_VALID = {
+    # What they answer depends on what the case before them started.
+    "save", "bgsave", "bgrewriteaof",
     "shutdown", "replicaof", "slaveof", "failover", "migrate",
     "psync", "sync", "debug", "hotkeys|start", "hotkeys|stop",
     "backup|start", "backup|seal", "backup|abort", "backup|cleanup",
@@ -167,6 +169,7 @@ NO_AUTO_OPTIONS = set(DYNAMIC_BASIC) | {
     # shape comparator cannot hide an error text difference.
     "hello",
     # Stateful/dangerous option combinations are covered by hand cases.
+    "bgsave",
     "acl|setuser", "client|kill", "client|pause", "client|tracking",
     "client|reply", "module|load", "module|loadex", "module|unload",
     "function|load", "function|restore", "function|delete", "script|load",

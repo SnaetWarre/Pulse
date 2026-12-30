@@ -34,6 +34,7 @@ fn with(text: str, more: [u8]) -> Vec<u8> {
 fn library_name(code: [u8]) -> std.Result<(Vec<u8>, u64), Vec<u8>> {
     if !code.starts_with(b"#!") { return .Err(b"ERR Missing library metadata".to_vec()) }
     let .Some(head) = head_of(code) else { return .Err(b"ERR Invalid library metadata".to_vec()) }
+    if head.words.len() == 0 || head.words[0].len() < 2 { return .Err(b"ERR Invalid library metadata".to_vec()) }
     let name: Option<Vec<u8>> = .None
     for i in 1..head.words.len() {
         let w: [u8] = head.words[i]
@@ -82,7 +83,7 @@ fn run_library(mut ctx: pulse.ctx.Ctx, mut e: Engine, code: [u8]) -> Option<Vec<
         let x = next ?? e.vm.run()
         next = .None
         match x {
-            .Host { id, args } => next = host(mut ctx, mut e, id, args),
+            .Host { id, args } => next = load_host(mut ctx, mut e, id, args),
             // What the log holds was fast enough before.
             .Tick => if !ctx.replay && std.perf.now_ns() - from > LOAD_NS { return .Some(b"ERR Error registering functions: ERR FUNCTION LOAD timeout".to_vec()) },
             .Done(_) => return .None,
@@ -304,6 +305,33 @@ fn Scripts.weigh(mut s: Scripts, mut db: pulse.db.Db, more: u64, less: u64) {
     db.other = db.other + more - less
 }
 
+/// Forgets every library, for loading a snapshot in place of what the server has.
+pub fn clear_libraries(mut ctx: pulse.ctx.Ctx) {
+    if ctx.scripts.libs.len() == 0 { return }
+    let .Some(e) = take(mut ctx) else { return }
+    let eng = move e
+    while ctx.scripts.libs.len() > 0 { drop_library(mut ctx, mut eng, ctx.scripts.libs.len() - 1) }
+    ctx.scripts.by_name = []
+    eng.vm.clean()
+    put(mut ctx, move eng)
+}
+
+/// The most code one library may take in an RDB file.
+pub const MAX_LIBRARY: u64 = 67_108_864
+
+/// Loads one library from an RDB file. Returns why it can't.
+pub fn load_rdb_library(mut ctx: pulse.ctx.Ctx, code: [u8]) -> Option<str> {
+    if code.len() > MAX_LIBRARY { return .Some("the library is too large") }
+    let .Some(e) = take(mut ctx) else { return .Some("not enough memory") }
+    let eng = move e
+    let wrong = add_libraries(mut ctx, mut eng, [code.to_vec()], .None, .Append)
+    put(mut ctx, move eng)
+    match wrong {
+        .None => .None,
+        .Some(text) => .Some(std.text.from_utf8_lossy(text)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FUNCTION DUMP and RESTORE
 
@@ -316,7 +344,7 @@ fn dump(ctx: pulse.ctx.Ctx) -> Vec<u8> {
     let b: Vec<u8> = []
     for l in ctx.scripts.libs {
         b.push(LIBRARY)
-        pulse.rdb.write_string(mut b, l.code)
+        pulse.rdb.write_string(mut b, l.code, true)
     }
     pulse.rdb.seal(mut b)
     b

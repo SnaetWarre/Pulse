@@ -102,8 +102,7 @@ test "dump payload has module framing" {
     let out: Vec<u8> = []
     write_dump(vs, mut out)
     assert out.len() > 20u64
-    assert out[0] == 7u8
-    assert out[1] == 0x81u8 && out[9] == 0u8
+    assert out[0] == 0x81u8 && out[1] == 0xbdu8 && out[8] == 0u8
 }
 
 test "SIMD kernels match naive values for every small length and offset" {
@@ -216,4 +215,146 @@ test "neighbor lists stay within bounds and links are symmetric" {
         }
         s += 1
     }
+}
+
+priv fn graph_invariants(vs: VectorSet) -> bool {
+    if vs.count == 0u64 { return vs.entry == NO_SLOT && vs.nodes.len() == 0u64 || vs.nodes.len() > 0u64 }
+    if vs.entry == NO_SLOT || vs.entry.to_u64() >= vs.nodes.len() || !vs.nodes[vs.entry.to_u64()].alive { return false }
+    let s: u64 = 0
+    while s < vs.nodes.len() {
+        let n = vs.nodes[s]
+        if n.alive {
+            if n.level > MAX_LEVEL || n.links.len() != n.level.to_u64() + 1u64 { return false }
+            if n.links.len() == 0u64 { return false }
+            let l: u64 = 0
+            while l < n.links.len() {
+                let cap = max_links_for(vs, l)
+                let list = n.links[l]
+                if list.len() > cap { return false }
+                let i: u64 = 0
+                while i < list.len() {
+                    let t = list[i].node
+                    if t == s.to_u32() || t.to_u64() >= vs.nodes.len() { return false }
+                    if !vs.nodes[t.to_u64()].alive || l >= vs.nodes[t.to_u64()].links.len() { return false }
+                    let back = vs.nodes[t.to_u64()].links[l]
+                    let found = false
+                    let j: u64 = 0
+                    while j < back.len() {
+                        if back[j].node == s.to_u32() { found = true; break }
+                        j += 1u64
+                    }
+                    if !found { return false }
+                    if std.f32.is_nan(list[i].w) { return false }
+                    let w = sim_links(vs, s.to_u32(), t)
+                    if std.f32.abs(list[i].w - w) > 0.001f32 { return false }
+                    let k: u64 = i + 1u64
+                    while k < list.len() {
+                        if list[k].node == t { return false }
+                        k += 1u64
+                    }
+                    i += 1u64
+                }
+                l += 1u64
+            }
+        }
+        s += 1u64
+    }
+    true
+}
+
+test "graph invariants survive random adds, removals and reuse" {
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    let quant: u8 = 0u8
+    while quant < 3u8 {
+        let vs = new(key, quant.to_u64() + 5u64, 8u64, 0u64, 4u64, quant)
+        let seedv: u64 = 1234567u64 + quant.to_u64()
+        let step: u64 = 0
+        while step < 80u64 {
+            seedv = seedv.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let slot = (seedv >> 33) % 40u64
+            let name = pulse.num.format_i64(slot.to_i64())
+            if step % 5u64 == 2u64 && vs.count > 5u64 {
+                let _ = remove(mut vs, std.bytes.of_str(name))
+            } else {
+                let v: Vec<f32> = Vec.with_capacity(8u64)
+                let cl = (seedv >> 20) % 4u64
+                let d: u64 = 0
+                while d < 8u64 {
+                    seedv = seedv.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                    let x = ((seedv >> 33) % 2001u64).to_f64() / 1000.0 - 1.0
+                    v.push((x * 0.2 + cl.to_f64() * 0.8).to_f32())
+                    d += 1u64
+                }
+                let _ = add(mut vs, std.bytes.of_str(name), b"{\"s\":1}", step % 3u64 == 0u64, v.view_of(), 32u64)
+                if step % 7u64 == 0u64 { let _ = set_attrs(mut vs, std.bytes.of_str(name), b"") }
+            }
+            assert graph_invariants(vs)
+            step += 1u64
+        }
+        assert vs.count > 0u64
+        quant += 1u8
+    }
+}
+
+test "clustered HNSW recall with a fixed seed" {
+    let key = std.crypto.SipKey.from_bytes([9; 16])
+    let vs = new(key, 11u64, 16u64, 0u64, 16u64, Q_Q8)
+    let seedv: u64 = 918273645u64
+    let centers: Vec<Vec<f32>> = []
+    let c: u64 = 0
+    while c < 8u64 {
+        let cv: Vec<f32> = Vec.with_capacity(16u64)
+        let d: u64 = 0
+        while d < 16u64 {
+            seedv = seedv.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            cv.push((((seedv >> 33) % 2001u64).to_f64() / 1000.0 - 1.0).to_f32())
+            d += 1u64
+        }
+        centers.push(move cv)
+        c += 1u64
+    }
+    let i: u64 = 0
+    while i < 480u64 {
+        let cv = centers[i % 8u64]
+        let v: Vec<f32> = Vec.with_capacity(16u64)
+        let d: u64 = 0
+        while d < 16u64 {
+            seedv = seedv.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let n = ((seedv >> 33) % 2001u64).to_f64() / 1000.0 - 1.0
+            v.push((cv[d].to_f64() + n * 0.15).to_f32())
+            d += 1u64
+        }
+        let name = pulse.num.format_i64(i.to_i64())
+        let _ = add(mut vs, std.bytes.of_str(name), b"", false, v.view_of(), 64u64)
+        i += 1u64
+    }
+    assert graph_invariants(vs)
+    let total: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < 24u64 {
+        let cv = centers[qi % 8u64]
+        let v: Vec<f32> = Vec.with_capacity(16u64)
+        let d: u64 = 0
+        while d < 16u64 {
+            seedv = seedv.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let n = ((seedv >> 33) % 2001u64).to_f64() / 1000.0 - 1.0
+            v.push((cv[d].to_f64() + n * 0.15).to_f32())
+            d += 1u64
+        }
+        let q = make_query_for(vs, v.view_of())
+        let exact = search_exact(vs, q, 10u64, -1.0, pulse.vfilter.Program { ok: false }, false)
+        let approx = search_approx(mut vs, q, 10u64, -1.0, 32u64, pulse.vfilter.Program { ok: false }, false, 0u64)
+        let a: u64 = 0u64
+        while a < approx.len() {
+            let b: u64 = 0u64
+            while b < exact.len() {
+                if approx[a] == exact[b] { total += 1u64; break }
+                b += 1u64
+            }
+            a += 1u64
+        }
+        qi += 1u64
+    }
+    // 240 target neighbours in all; the graph must find almost all of them.
+    assert total >= 225u64
 }

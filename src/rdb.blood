@@ -4,7 +4,8 @@
 namespace pulse.rdb
 
 pub const RDB_VERSION: u32 = 17u32
-const MAX_BLOB: u64 = 536_870_912u64
+/// Most bytes of a compressed string. `Rd.room` is what limits memory.
+const MAX_BLOB: u64 = 4_294_967_295u64
 const MAX_LZF_RATIO: u64 = 300u64
 /// The last moment a field can expire.
 const MAX_EXPIRE: u64 = 0xffff_ffff_ffffu64
@@ -215,7 +216,10 @@ priv fn int_bytes(v: i64) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
-pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
+pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } { rd_string_max(mut r, MAX_BLOB)? }
+
+/// Like `rd_string`, but refuses any string longer than `most` before taking memory for it.
+pub fn rd_string_max(mut r: Rd, most: u64) -> Vec<u8> fails { Bad } {
     if rd_remaining(r) == 0u64 { fail Bad {} }
     let b = r.d[r.i]
     if (b >> 6u8) == 3u8 {
@@ -245,7 +249,7 @@ pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
                 let _ = r.take(clen)?
                 return Vec.with_capacity(0u64)
             }
-            if ulen > MAX_BLOB { fail Bad {} }
+            if ulen > MAX_BLOB || ulen > most { fail Bad {} }
             let ratio_cap = clen.saturating_mul(MAX_LZF_RATIO).saturating_add(64u64)
             if ulen > ratio_cap { fail Bad {} }
             r.spend(ulen)?
@@ -260,9 +264,11 @@ pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
         fail Bad {}
     }
     let n = rd_len(mut r)?
-    if n > MAX_BLOB { fail Bad {} }
+    if n > most { fail Bad {} }
     let s = r.take(n)?
-    s.to_vec()
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    out.push_bytes(s)
+    out
 }
 
 /// Parses an RDB encoded string into a decimal integer (for old zset scores).
@@ -768,7 +774,7 @@ pub fn rd_id16(mut r: Rd) -> (u64, u64) fails { Bad } {
 }
 
 /// Reads a value. A stream gets `key` for its own lookups.
-priv fn read_value(mut r: Rd, typ: u8, key: std.crypto.SipKey) -> Value fails { Bad } {
+pub fn read_value(mut r: Rd, typ: u8, key: std.crypto.SipKey) -> Value fails { Bad } {
     if typ == 0u8 { return Value.Str(rd_string(mut r)?) }
     if typ == 1u8 {
         let n = rd_len(mut r)?
@@ -985,8 +991,9 @@ priv fn read_value(mut r: Rd, typ: u8, key: std.crypto.SipKey) -> Value fails { 
 // ---------------------------------------------------------------------------
 // Writers
 
-/// Writes a string: as a number when it reads as a small one, or compressed when that saves enough.
-pub fn write_string(mut out: Vec<u8>, s: [u8]) {
+/// Writes a string: as a number when it reads as a small one, or compressed when that saves enough and
+/// `pack` allows it.
+pub fn write_string(mut out: Vec<u8>, s: [u8], pack: bool) {
     if s.len() <= 11u64 && pulse.num.parse_i64(s) is .Some(v) {
         if v >= -128i64 && v <= 127i64 {
             out.push_byte(0xc0u8)
@@ -1004,7 +1011,7 @@ pub fn write_string(mut out: Vec<u8>, s: [u8]) {
             return
         }
     }
-    if s.len() > 20u64 {
+    if pack && s.len() > 20u64 {
         let small = pulse.lzf.compress(s)
         if small.len() + 4u64 <= s.len() {
             out.push_byte(0xc3u8)
@@ -1026,14 +1033,16 @@ pub struct ListWriter {
     nodes: u64 = 0u64
     done: Vec<u8> = []
     lp: LpBuilder
+    /// Whether to compress.
+    pack: bool
 }
 
-pub fn ListWriter.new() -> ListWriter { ListWriter { lp: lp_new() } }
+pub fn ListWriter.new(pack: bool) -> ListWriter { ListWriter { lp: lp_new(), pack } }
 
 priv fn ListWriter.close(mut w: ListWriter) {
     if w.lp.items == 0u64 { return }
     push_len(mut w.done, 2u64)
-    write_string(mut w.done, lp_finish(mut w.lp))
+    write_string(mut w.done, lp_finish(mut w.lp), w.pack)
     w.nodes += 1u64
     w.lp = lp_new()
 }
@@ -1042,7 +1051,7 @@ pub fn ListWriter.push(mut w: ListWriter, item: [u8]) {
     if item.len() > NODE_MAX {
         w.close()
         push_len(mut w.done, 1u64)
-        write_string(mut w.done, item)
+        write_string(mut w.done, item, w.pack)
         w.nodes += 1u64
         return
     }
@@ -1057,7 +1066,7 @@ pub fn ListWriter.finish(mut w: ListWriter, mut out: Vec<u8>) {
 }
 
 priv fn write_quicklist2_list(mut out: Vec<u8>, items: Vec<Vec<u8>>) {
-    let w = ListWriter.new()
+    let w = ListWriter.new(true)
     for x in items { w.push(x) }
     w.finish(mut out)
 }
@@ -1069,31 +1078,31 @@ priv fn first_expiry(hs: Vec<HashField>) -> i64 {
     first
 }
 
-pub fn write_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool) {
+pub fn write_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool, pack: bool) {
     let first = first_expiry(hs)
     push_u64_le(mut out, first.to_u64())
     push_len(mut out, hs.len())
     for h in hs {
         push_len(mut out, if h.expire_ms > 0i64 { (h.expire_ms - first + 1i64).to_u64() } else { 0u64 })
-        write_string(mut out, h.field)
-        if values { write_string(mut out, h.value) }
+        write_string(mut out, h.field, pack)
+        if values { write_string(mut out, h.value, pack) }
     }
 }
 
 priv fn write_hash(mut out: Vec<u8>, hs: Vec<HashField>) {
     if first_expiry(hs) != 0i64 {
-        write_timed(mut out, hs, true)
+        write_timed(mut out, hs, true, true)
         return
     }
     push_len(mut out, hs.len())
     for h in hs {
-        write_string(mut out, h.field)
-        write_string(mut out, h.value)
+        write_string(mut out, h.field, true)
+        write_string(mut out, h.value, true)
     }
 }
 
 /// Fields with an expiry in one listpack, the first to expire in front.
-pub fn write_compact_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool) {
+pub fn write_compact_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool, pack: bool) {
     push_u64_le(mut out, first_expiry(hs).to_u64())
     let order: Vec<(i64, u64)> = []
     for i in 0u64..hs.len() {
@@ -1108,11 +1117,11 @@ pub fn write_compact_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool) {
         if values { lp_push_bytes(mut lb, h.value) }
         lp_push_int(mut lb, h.expire_ms)
     }
-    write_string(mut out, lp_finish(mut lb))
+    write_string(mut out, lp_finish(mut lb), pack)
 }
 
 /// A set of integers, which must be in order.
-pub fn write_intset(mut out: Vec<u8>, xs: Vec<i64>) {
+pub fn write_intset(mut out: Vec<u8>, xs: Vec<i64>, pack: bool) {
     let size: u64 = 2u64
     for x in xs {
         if x < -2_147_483_648i64 || x > 2_147_483_647i64 { size = 8u64 }
@@ -1122,7 +1131,7 @@ pub fn write_intset(mut out: Vec<u8>, xs: Vec<i64>) {
     push_le(mut b, size.to_i64(), 4u64)
     push_le(mut b, xs.len().to_i64(), 4u64)
     for x in xs { push_le(mut b, x, size) }
-    write_string(mut out, b)
+    write_string(mut out, b, pack)
 }
 
 /// Ends a DUMP payload with the version and the checksum.
@@ -1155,28 +1164,28 @@ pub fn value_type(v: Value) -> u8 {
 @overflow(wrap)
 pub fn write_value_body(mut out: Vec<u8>, v: Value) {
     match v {
-        .Str(s) => write_string(mut out, s),
+        .Str(s) => write_string(mut out, s, true),
         .List(items) => write_quicklist2_list(mut out, items),
         .Set(items) => {
             push_len(mut out, items.len())
             let i: u64 = 0u64
             while i < items.len() {
-                write_string(mut out, items[i])
+                write_string(mut out, items[i], true)
                 i += 1u64
             }
         },
-        .TimedSet(fields) => write_timed(mut out, fields, false),
+        .TimedSet(fields) => write_timed(mut out, fields, false, true),
         .Hash(fields) => write_hash(mut out, fields),
         .ZSet(entries) => {
             push_len(mut out, entries.len())
             let i: u64 = 0u64
             while i < entries.len() {
-                write_string(mut out, entries[i].member)
+                write_string(mut out, entries[i].member, true)
                 push_u64_le(mut out, entries[i].score.to_bits())
                 i += 1u64
             }
         },
-        .Stream(s) => s.write(mut out),
+        .Stream(s) => s.write(mut out, true),
     }
 }
 
@@ -1239,7 +1248,7 @@ pub fn encode_rdb(entries: [RdbEntry]) -> Vec<u8> {
             push_u64_le(mut out, e.expire_ms.to_u64())
         }
         out.push_byte(value_type(e.value))
-        write_string(mut out, e.key)
+        write_string(mut out, e.key, true)
         write_value_body(mut out, e.value)
         i += 1u64
     }

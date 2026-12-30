@@ -101,10 +101,9 @@ priv fn free_one(mut w: Waste, most: u64) -> u64 {
     if w.lists.len() > 0 { return shorten(mut w.lists, most) }
     if w.vectors.len() > 0 {
         let i = w.vectors.len() - 1
-        let n = w.vectors[i].count()
-        pulse.vector.clear(mut w.vectors[i])
-        w.vectors.truncate(i)
-        return if n + 1u64 < most { n + 1u64 } else { most }
+        let (done, gone) = pulse.vector.clear_some(mut w.vectors[i], most)
+        if gone { w.vectors.truncate(i) }
+        return done
     }
     shorten(mut w.streams, 1)
 }

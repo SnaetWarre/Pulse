@@ -135,7 +135,7 @@ fn vadd(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
             let .Some(x) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
                 return pulse.cmd.fail_with(mut out, "ERR invalid EF")
             }
-            if x <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid EF") }
+            if x <= 0i64 || x.to_u64() > 1000000u64 { return pulse.cmd.fail_with(mut out, "ERR invalid EF") }
             ef = x.to_u64()
             idx += 2u64
         } else if pulse.ctx.eq_ci(w, "m") {
@@ -224,8 +224,7 @@ fn vrem(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
     let element = p.arg(buf, 2)
     let removed = pulse.vector.remove(mut ctx.db.vectors.at[f.id], element)
     if removed {
-        if ctx.db.vectors.at[f.id].count == 0 { ctx.db.drop_found(f) }
-        ctx.db.watch_size(.Vector, f.id)
+        if ctx.db.vectors.at[f.id].count == 0 { ctx.db.drop_found(f) } else { ctx.db.watch_size(.Vector, f.id) }
         ctx.changed(k)
     } else {
         // Redis still counts a write attempt on an existing key for WATCH.
@@ -648,7 +647,7 @@ fn vsim(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
             let .Some(n) = pulse.cmd.parse_int(p.arg(buf, idx + 1u64)) else {
                 return pulse.cmd.fail_with(mut out, "ERR invalid EF")
             }
-            if n <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid EF") }
+            if n <= 0i64 || n.to_u64() > 1000000u64 { return pulse.cmd.fail_with(mut out, "ERR invalid EF") }
             ef = n.to_u64()
             idx += 2u64
         } else if pulse.ctx.eq_ci(w, "filter-ef") {
