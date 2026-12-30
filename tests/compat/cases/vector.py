@@ -240,6 +240,16 @@ def build():
         cmd("VREM", "r", "a"),
         cmd("VRANGE", "r", "-", "+"),
     ]))
+    # Redis opens the key for writing first, so these abort a transaction even when they fail or change nothing.
+    for name, setup, args in (
+            ("missing-attr", None, ("VSETATTR", "w", "a", "{}")),
+            ("missing-rem", None, ("VREM", "w", "a")),
+            ("no-element", ("VADD", "w", "VALUES", "1", "1", "b"), ("VREM", "w", "a")),
+            ("wrong-type", ("SET", "w", "v"), ("VSETATTR", "w", "a", "{}")),
+            ("wrong-dim", ("VADD", "w", "VALUES", "1", "1", "b"), ("VADD", "w", "VALUES", "2", "1", "1", "a")),
+            ("read", ("VADD", "w", "VALUES", "1", "1", "b"), ("VCARD", "w"))):
+        cases.append(C(f"watch-{name}", "vsetattr", ([cmd(*setup)] if setup else []) + [
+            cmd("WATCH", "w"), cmd(*args), cmd("MULTI"), cmd("EXEC")]))
     return cases
 
 

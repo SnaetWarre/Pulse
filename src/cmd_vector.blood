@@ -20,6 +20,12 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     })
 }
 
+/// VADD, VREM and VSETATTR count as a change for WATCH and client tracking as soon as they look at
+/// their key, also when they then fail or change nothing. Redis does the same.
+fn opened(mut ctx: pulse.ctx.Ctx, key: [u8]) {
+    if ctx.db.hooked { ctx.wake(ctx.db.active, key) }
+}
+
 fn found(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
     ctx.db.look(k, .Vector, now)?
 }
@@ -161,6 +167,7 @@ fn vadd(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
     if have_reduce && reduce_dim > src_dim {
         return pulse.cmd.fail_with(mut out, "ERR invalid vector specification")
     }
+    opened(mut ctx, k)
     let maybe = found(mut ctx, k, now)?
     if maybe is .Some(f) {
         let vs = ctx.db.vectors.at[f.id]
@@ -217,6 +224,7 @@ fn vadd(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
 
 fn vrem(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
+    opened(mut ctx, k)
     let .Some(f) = found(mut ctx, k, now)? else {
         pulse.resp.boolean(mut out, ses.resp, false)
         return .Continue
@@ -225,9 +233,6 @@ fn vrem(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, bu
     let removed = pulse.vector.remove(mut ctx.db.vectors.at[f.id], element)
     if removed {
         if ctx.db.vectors.at[f.id].count == 0 { ctx.db.drop_found(f) } else { ctx.db.watch_size(.Vector, f.id) }
-        ctx.changed(k)
-    } else {
-        // Redis still counts a write attempt on an existing key for WATCH.
         ctx.changed(k)
     }
     pulse.resp.boolean(mut out, ses.resp, removed)
@@ -523,6 +528,7 @@ fn vrandmember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Par
 
 fn vsetattr(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
+    opened(mut ctx, k)
     let .Some(f) = found(mut ctx, k, now)? else {
         pulse.resp.boolean(mut out, ses.resp, false)
         return .Continue
@@ -530,8 +536,6 @@ fn vsetattr(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
     let ok = pulse.vector.set_attrs(mut ctx.db.vectors.at[f.id], p.arg(buf, 2), p.arg(buf, 3))
     if ok {
         ctx.db.watch_size(.Vector, f.id)
-        ctx.changed(k)
-    } else {
         ctx.changed(k)
     }
     pulse.resp.boolean(mut out, ses.resp, ok)
