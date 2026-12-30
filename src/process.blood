@@ -171,6 +171,8 @@ pub fn split(top: i32) -> Side needs { Sys, std.os.Libc, std.sys.Fs } {
         }
         let _ = Sys.close(ends.read)
         drop_ring()
+        let ready = [0u8; 16]
+        let _ = try { std.os.Libc.write(ends.write, ready[..])? } catch { std.os.Errno { .. } => 0i64 }
         return .Child(ends.write)
     }
     let _ = Sys.close(ends.write)
@@ -178,6 +180,18 @@ pub fn split(top: i32) -> Side needs { Sys, std.os.Libc, std.sys.Fs } {
         let _ = Sys.close(ends.read)
         return .Failed
     }
+    // Wait until the child has closed its copies of our descriptors, so a crash right after
+    // forking cannot leave the log locked by a child that has not run yet.
+    let flags = try { std.os.Libc.fcntl(ends.read, std.os.F_GETFL, 0)? } catch { std.os.Errno { .. } => -1i32 }
+    if flags >= 0 { let _ = try { std.os.Libc.fcntl(ends.read, std.os.F_SETFL, flags & ~std.os.O_NONBLOCK)? } catch { std.os.Errno { .. } => 0i32 } }
+    let ready = [0u8; 16]
+    let got: u64 = 0
+    while got < 16 {
+        let n = try { std.os.Libc.read(ends.read, mut ready[..])? } catch { std.os.Errno { .. } => 0i64 }
+        if n <= 0 { break }
+        got += n.to_u64()
+    }
+    if flags >= 0 { let _ = try { std.os.Libc.fcntl(ends.read, std.os.F_SETFL, flags)? } catch { std.os.Errno { .. } => 0i32 } }
     .Parent(Child { pid, pipe: ends.read })
 }
 

@@ -62,7 +62,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll
         },
         .Run(given, lines) => {
             try {
-                let cfg = settle(given.clone(), lines)?
+                let start = given.clone()
+                if std.sys.Env.var("PULSE_LUA_GC_STRESS") is .Some(v) {
+                    if v.len > 0 && v != "0" { start.gc_stress = true }
+                }
+                let cfg = settle(start, lines)?
                 provide { pulse.process.Sys, pulse.ears.Host } { pulse.server.run(cfg)? }
                 0
             } catch {

@@ -1,0 +1,5 @@
+Package {
+    name: "luacli"
+    entry: "luacli.main"
+    deps: [Dep { name: "pulse", source: .Path { path: "../.." } }]
+}

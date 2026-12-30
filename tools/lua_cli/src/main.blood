@@ -1,0 +1,111 @@
+/// Runs a Lua script from standard input, for `tests/lua_diff.py` and for measuring.
+///
+/// With the argument `--many`, the input is a list of scripts separated by lines of `---`, and each
+/// result is followed by such a line.
+namespace luacli
+
+fn put(mut out: std.bytes.Bytes, vm: pulse.lua.Vm, v: pulse.lua.Value) {
+    match v {
+        .Nil | .Cell(_) => out.push_str("nil"),
+        .Bool(b) => out.push_str(if b { ":1" } else { "nil" }),
+        .Num(x) => out.push_str(":${pulse.lua.to_int(x)}"),
+        .Str(s) => out.push_bytes(vm.heap.bytes(s)),
+        .Table(t) => {
+            let e = vm.heap.get(t, vm.heap.lookup("err"))
+            if e is .Str(s) {
+                out.push_str("-")
+                out.push_bytes(vm.heap.bytes(s))
+                return
+            }
+            let o = vm.heap.get(t, vm.heap.lookup("ok"))
+            if o is .Str(s) {
+                out.push_str("+")
+                out.push_bytes(vm.heap.bytes(s))
+                return
+            }
+            out.push_str("[")
+            let i: u64 = 1
+            loop {
+                let x = vm.heap.get_int(t, i)
+                if x is .Nil { break }
+                if i > 1 { out.push_str(", ") }
+                put(mut out, vm, x)
+                i += 1
+            }
+            out.push_str("]")
+        },
+        _ => out.push_str("nil"),
+    }
+}
+
+fn run(mut vm: pulse.lua.Vm, src: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let ready = try {
+        let f = vm.load(src, "user_script")?
+        vm.start(f, [])?
+        true
+    } catch { pulse.lua.Raise {} => false }
+    if !ready {
+        out.push_str("-ERR ")
+        if vm.heap.err is .Str(s) { out.push_bytes(vm.heap.bytes(s)) }
+        return out
+    }
+    let steps: u64 = 0
+    loop {
+        match vm.run() {
+            .Done(n) => {
+                if n == 0 { out.push_str("nil") } else { put(mut out, vm, vm.stack[0]) }
+                break
+            },
+            .Tick => {
+                steps += 1
+                if steps > 200_000 {
+                    out.push_str("TIMEOUT")
+                    break
+                }
+            },
+            .Failed => {
+                out.push_str("-ERR ")
+                match vm.heap.err {
+                    .Str(s) => out.push_bytes(vm.heap.bytes(s)),
+                    .Table(_) => {
+                        out.clear()
+                        put(mut out, vm, vm.heap.err)
+                    },
+                    v => put(mut out, vm, v),
+                }
+                break
+            },
+            .Host { .. } => break,
+        }
+    }
+    vm.stop()
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let buf = std.bytes.Bytes.new()
+    try { while std.sys.Stdio.read_in(mut buf)? > 0 {} } catch { std.sys.IoError { .. } => return 1 }
+    let vm = try { pulse.lua.Vm.new(5)? } catch { pulse.lua.Raise {} => return 1 }
+    if std.sys.Env.var("PULSE_LUA_GC_STRESS") is .Some(v) {
+        if v.len > 0 && v != "0" { vm.gc_stress = true }
+    }
+    vm.seal()
+    let many = false
+    for a in std.os.args() { if a == "--many" { many = true } }
+    let all: [u8] = buf
+    let from: u64 = 0
+    let i: u64 = 0
+    while many && i < all.len() {
+        if all.len() - i >= 5 && all[i..i + 5].eq("\n---\n") {
+            let text = run(mut vm, all[from..i])
+            text.push_str("\n---\n")
+            try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
+            i += 5
+            from = i
+        } else { i += 1 }
+    }
+    let text = run(mut vm, all[from..all.len()])
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}

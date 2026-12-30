@@ -1,0 +1,410 @@
+/// `table`, `math` and `bit`.
+namespace pulse.lua
+
+fn Vm.table_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    match id {
+        0 => vm.table_concat(c)?,
+        // foreach, foreachi
+        1 | 2 => {
+            let t = vm.table_arg(c, 1)?
+            if !(vm.arg(c, 2) is .Func(_)) { fail vm.wrong_type(c, 2, "function") }
+            vm.stack[c.at + 3] = .Nil
+            let f = vm.push_job(.Each, c, Job { end: vm.heap.length(t) }, id - 1)?
+            vm.after_first(vm.each_step(f, .Nil)?)
+        },
+        // getn
+        3 => {
+            let t = vm.table_arg(c, 1)?
+            vm.ret(c, .Num(vm.heap.length(t).to_f64()))
+        },
+        4 => vm.table_insert(c)?,
+        // maxn
+        5 => {
+            let t = vm.table_arg(c, 1)?
+            let most: f64 = 0.0
+            let at: u64 = 0
+            while vm.heap.entry_from(t, at) is .Some((next, k, _)) {
+                if k is .Num(x) && x > most { most = x }
+                at = next
+            }
+            vm.heap.work(at / 8)
+            vm.ret(c, .Num(most))
+        },
+        6 => vm.table_remove(c)?,
+        // setn
+        7 => {
+            let _ = vm.table_arg(c, 1)?
+            fail vm.heap.fail("'setn' is obsolete")
+        },
+        _ => {
+            let t = vm.table_arg(c, 1)?
+            if vm.arg(c, 2) is .Nil { vm.stack[c.at + 2] = .Nil }
+            else if !(vm.arg(c, 2) is .Func(_)) { fail vm.wrong_type(c, 2, "function") }
+            vm.writable(t)?
+            let active: u64 = 0
+            for frame in vm.frames { if frame.kind == .Sort { active += 1 } }
+            if active >= 197 { fail vm.heap.fail_plain("C stack overflow") }
+            let f = vm.push_job(.Sort, c, Job {}, t)?
+            vm.after_first(vm.sort_step(f, .Nil)?)
+        },
+    }
+}
+
+fn Vm.table_concat(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let t = vm.table_arg(c, 1)?
+    let sep = if vm.arg(c, 2) is .Nil { vm.heap.intern("") } else { vm.str_arg(c, 2)? }
+    let i = vm.opt_int(c, 3, 1)?.to_i32().to_i64()
+    let last = if vm.arg(c, 4) is .Nil { vm.heap.length(t).to_i64() } else { vm.int_arg(c, 4)?.to_i32().to_i64() }
+    let out: Vec<u8> = []
+    while i <= last {
+        let v = vm.heap.get_num(t, i.to_f64())
+        match v {
+            .Str(s) => {
+                vm.heap.reserve(out.len() + vm.heap.bytes(s).len())?
+                out.push_bytes(vm.heap.bytes(s))
+            },
+            .Num(x) => push_number(mut out, x),
+            _ => {
+                let kind = type_name(v)
+                fail vm.heap.fail("invalid value ($kind) at index $i in table for 'concat'")
+            },
+        }
+        if i == last { break }
+        out.push_bytes(vm.heap.bytes(sep))
+        i += 1
+    }
+    vm.heap.reserve(out.len())?
+    vm.heap.work(out.len() / 64)
+    vm.ret(c, vm.heap.str_move(move out)?)
+}
+
+fn Vm.table_insert(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let t = vm.table_arg(c, 1)?
+    let n = vm.heap.length(t)
+    if c.n == 2 {
+        vm.writable(t)?
+        vm.heap.set_int(t, n + 1, vm.arg(c, 2))?
+        return .Ret(0)
+    }
+    if c.n != 3 { fail vm.heap.fail("wrong number of arguments to 'insert'") }
+    let pos = vm.int_arg(c, 2)?.to_i32().to_i64()
+    // Redis would move every index down to a negative position, which can take forever.
+    if pos < -1_000_000 { fail vm.bad_arg(c, 2, "position out of bounds") }
+    vm.writable(t)?
+    let i = std.num.max(n.to_i64() + 1, pos)
+    vm.heap.work((i - pos).to_u64() / 8)
+    while i > pos {
+        vm.heap.set(t, .Num(i.to_f64()), vm.heap.get_num(t, (i - 1).to_f64()))?
+        i -= 1
+    }
+    vm.heap.set(t, .Num(pos.to_f64()), vm.arg(c, 3))?
+    .Ret(0)
+}
+
+fn Vm.table_remove(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let t = vm.table_arg(c, 1)?
+    let n = vm.heap.length(t)
+    let pos = vm.opt_int(c, 2, n.to_i64())?.to_i32().to_i64()
+    if pos < 1 || pos > n.to_i64() { return .Ret(0) }
+    vm.writable(t)?
+    let i = pos.to_u64()
+    let gone = vm.heap.get_int(t, i)
+    vm.heap.work((n - i) / 8)
+    while i < n {
+        vm.heap.set_int(t, i, vm.heap.get_int(t, i + 1))?
+        i += 1
+    }
+    vm.heap.set_int(t, n, .Nil)?
+    vm.ret(c, gone)
+}
+
+@derive(Copy)
+enum SortDo { Done(bool), Ask { func: Value, a: Value, b: Value } }
+
+/// How `table.sort` compares two values: directly for numbers and strings, or through the
+/// comparator or `__lt` metamethod. Direct comparisons keep going; the others wait for the VM.
+fn Vm.sort_compare(mut vm: Vm, order: Value, a: Value, b: Value) -> SortDo fails { Raise } {
+    if !(order is .Nil) { return .Ask { func: order, a: a, b: b } }
+    if vm.heap.less(a, b, false) is .Some(yes) { return .Done(yes) }
+    if type_name(a) == type_name(b) {
+        let f = vm.shared_meta(a, b, vm.names.lt)
+        if !(f is .Nil) { return .Ask { func: f, a: a, b: b } }
+    }
+    let msg = vm.compare_error(a, b)
+    fail vm.heap.fail_plain(msg)
+}
+
+/// An in-place heap sort that can wait for each comparison. No copy of the table is kept, so
+/// nested sorts use no extra memory and reach the same C stack limit as the reference.
+fn Vm.sort_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
+    let t = f.x
+    let base = f.base.to_u64()
+    let order = vm.stack[base + 2]
+    let j = vm.jobs.len() - 1
+    let result = v
+    let refreshed = false
+    if !vm.jobs[j].begun {
+        vm.jobs[j].begun = true
+        let n = vm.heap.length(t)
+        if n <= 1 { return .Ret(0) }
+        vm.jobs[j].sort_size = n
+        vm.jobs[j].sort_build = n / 2
+        vm.jobs[j].sort_i = n / 2
+        vm.jobs[j].sort_end = n
+        vm.jobs[j].sort_phase = 0
+        vm.jobs[j].sort_stage = 0
+    } else if vm.jobs[j].sort_yield {
+        vm.jobs[j].sort_yield = false
+    } else {
+        refreshed = true
+    }
+    loop {
+        if refreshed {
+            refreshed = false
+            if vm.jobs[j].sort_stage == 1 {
+                let left = vm.jobs[j].sort_child
+                let child = if truthy(result) { left + 1 } else { left }
+                vm.jobs[j].sort_child = child
+                vm.jobs[j].sort_stage = 2
+            } else if vm.jobs[j].sort_stage == 2 {
+                if truthy(result) {
+                    let i = vm.jobs[j].sort_i
+                    let child = vm.jobs[j].sort_child
+                    let a = vm.heap.get_int(t, i)
+                    let b = vm.heap.get_int(t, child)
+                    vm.heap.set_int(t, i, b)?
+                    vm.heap.set_int(t, child, a)?
+                    vm.jobs[j].sort_i = child
+                    vm.jobs[j].sort_stage = 0
+                } else {
+                    vm.jobs[j].sort_stage = 3
+                }
+            }
+        }
+        if vm.heap.fuel <= 0 {
+            vm.jobs[j].sort_yield = true
+            vm.stack[base + 3] = vm.yield_fn
+            return .Call(Args { at: base + 3, n: 0, want: 0 })
+        }
+        vm.heap.fuel -= 1
+        let stage = vm.jobs[j].sort_stage
+        if stage == 1 || stage == 2 {
+            let i = vm.jobs[j].sort_i
+            let child = vm.jobs[j].sort_child
+            let ai = if stage == 1 { child } else { i }
+            let bi = if stage == 1 { child + 1 } else { child }
+            let a = vm.heap.get_int(t, ai)
+            let b = vm.heap.get_int(t, bi)
+            match vm.sort_compare(order, a, b)? {
+                .Ask { func, a, b } => {
+                    vm.stack[base + 3] = func
+                    vm.stack[base + 4] = a
+                    vm.stack[base + 5] = b
+                    return .Call(Args { at: base + 3, n: 2, want: 2 })
+                },
+                .Done(yes) => {
+                    result = .Bool(yes)
+                    refreshed = true
+                    continue
+                },
+            }
+        } else if stage == 0 {
+            let i = vm.jobs[j].sort_i
+            let size = vm.jobs[j].sort_size
+            let child = i * 2
+            if child > size {
+                vm.jobs[j].sort_stage = 3
+                continue
+            }
+            vm.jobs[j].sort_child = child
+            vm.jobs[j].sort_stage = if child + 1 <= size { 1u8 } else { 2u8 }
+            continue
+        } else if stage == 3 {
+            if vm.jobs[j].sort_phase == 0 && vm.jobs[j].sort_build > 1 {
+                vm.jobs[j].sort_build -= 1
+                vm.jobs[j].sort_i = vm.jobs[j].sort_build
+                vm.jobs[j].sort_stage = 0
+                continue
+            }
+            if vm.jobs[j].sort_phase == 0 {
+                vm.jobs[j].sort_phase = 1
+                vm.jobs[j].sort_end = vm.jobs[j].sort_size
+            }
+            let end = vm.jobs[j].sort_end
+            if end <= 1 { return .Ret(0) }
+            let a = vm.heap.get_int(t, 1)
+            let b = vm.heap.get_int(t, end)
+            vm.heap.set_int(t, 1, b)?
+            vm.heap.set_int(t, end, a)?
+            vm.jobs[j].sort_end = end - 1
+            vm.jobs[j].sort_size = end - 1
+            vm.jobs[j].sort_i = 1
+            vm.jobs[j].sort_stage = 0
+            continue
+        } else {
+            return .Ret(0)
+        }
+    }
+}
+
+/// The generator behind `math.random`: the 48-bit one of POSIX.
+fn Vm.random_unit(mut vm: Vm) -> f64 {
+    vm.random = vm.random.wrapping_mul(0x5_deec_e66d).wrapping_add(11) & 0xffff_ffff_ffff
+    ((vm.random >> 17) % 2_147_483_647).to_f64() / 2_147_483_647.0
+}
+
+fn Vm.math_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    // random
+    if id == 22 {
+        let r = vm.random_unit()
+        if c.n == 0 { return vm.ret(c, .Num(r)) }
+        if c.n > 2 { fail vm.heap.fail("wrong number of arguments") }
+        let low: f64 = 1.0
+        let high = vm.int_arg(c, 1)?.to_i32().to_f64()
+        if c.n == 2 {
+            low = high
+            high = vm.int_arg(c, 2)?.to_i32().to_f64()
+        }
+        if low > high { fail vm.bad_arg(c, c.n, "interval is empty") }
+        return vm.ret(c, .Num(std.f64.floor(r * (high - low + 1.0)) + low))
+    }
+    let x = vm.num_arg(c, 1)?
+    let r: f64 = match id {
+        0 => x.abs(),
+        1 => std.f64.acos(x),
+        2 => std.f64.asin(x),
+        3 => std.f64.atan2(x, vm.num_arg(c, 2)?),
+        4 => std.f64.atan(x),
+        5 => std.f64.ceil(x),
+        6 => std.f64.cosh(x),
+        7 => std.f64.cos(x),
+        8 => x / (std.f64.PI / 180.0),
+        9 => std.f64.exp(x),
+        10 => std.f64.floor(x),
+        11 | 18 => remainder(x, vm.num_arg(c, 2)?),
+        12 => {
+            let (m, e) = split_exponent(x)
+            vm.stack[c.at] = .Num(m)
+            vm.stack[c.at + 1] = .Num(e.to_f64())
+            return .Ret(2)
+        },
+        13 => scale(x, vm.int_arg(c, 2)?.to_i32().to_i64()),
+        14 => std.f64.log10(x),
+        15 => std.f64.ln(x),
+        16 | 17 => {
+            let best = x
+            for i in 2..c.n + 1 {
+                let y = vm.num_arg(c, i)?
+                if id == 16 && y > best || id == 17 && y < best { best = y }
+            }
+            best
+        },
+        19 => {
+            let whole = std.f64.trunc(x)
+            vm.stack[c.at] = .Num(whole)
+            vm.stack[c.at + 1] = .Num(if x.abs() == std.f64.INFINITY { std.f64.copysign(0.0, x) } else { x - whole })
+            return .Ret(2)
+        },
+        20 => power(x, vm.num_arg(c, 2)?),
+        21 => x * (std.f64.PI / 180.0),
+        23 => {
+            let seed = to_int(x).to_i32().to_u32().to_u64()
+            vm.random = (seed << 16) + 0x330e
+            return .Ret(0)
+        },
+        24 => std.f64.sinh(x),
+        25 => std.f64.sin(x),
+        26 => std.f64.sqrt(x),
+        27 => std.f64.tanh(x),
+        _ => std.f64.tan(x),
+    }
+    vm.ret(c, .Num(r))
+}
+
+/// What is left of a after taking b away a whole number of times, exactly. The sign is that of a.
+fn remainder(a: f64, b: f64) -> f64 {
+    let x = a.abs()
+    let y = b.abs()
+    if !(x < std.f64.INFINITY) || !(y > 0.0) { return std.f64.copysign(std.f64.NAN, -1.0) }
+    if x < y { return a }
+    // Take away y times a power of two, the largest that fits, until it's less than y.
+    while x >= y {
+        let (_, ex) = split_exponent(x)
+        let (_, ey) = split_exponent(y)
+        let part = scale(y, ex - ey)
+        if part > x { part = part / 2.0 }
+        x = x - part
+    }
+    std.f64.copysign(x, a)
+}
+
+/// x = m * 2^e with 0.5 <= |m| < 1.
+fn split_exponent(x: f64) -> (f64, i64) {
+    if x == 0.0 || x - x != 0.0 { return (x, 0) }
+    let bits = x.to_bits()
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    if e == 0 {
+        let (m, f) = split_exponent(x * 18014398509481984.0)
+        return (m, f - 54)
+    }
+    (std.f64.from_bits((bits & 0x800f_ffff_ffff_ffff) | 0x3fe0_0000_0000_0000), e - 1022)
+}
+
+/// x * 2^e
+fn scale(x: f64, e: i64) -> f64 {
+    let n = std.num.clamp(e, -2200, 2200)
+    let v = x
+    while n > 1000 {
+        v = v * std.f64.pow(2.0, 1000.0)
+        n -= 1000
+    }
+    while n < -1000 {
+        v = v * std.f64.pow(2.0, -1000.0)
+        n += 1000
+    }
+    v * std.f64.pow(2.0, n.to_f64())
+}
+
+/// A number as 32 bits, rounded and wrapped as the BitOp library does.
+fn to_bits(x: f64) -> u32 { (x + 6755399441055744.0).to_bits().to_u32() }
+
+fn Vm.bits_arg(mut vm: Vm, c: Args, i: u64) -> u32 fails { Raise } { to_bits(vm.num_arg(c, i)?) }
+
+fn Vm.bit_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    let x = vm.bits_arg(c, 1)?
+    let r: u32 = match id {
+        1 | 3 | 5 => {
+            let all = x
+            for i in 2..c.n + 1 {
+                let y = vm.bits_arg(c, i)?
+                all = match id { 1 => all & y, 3 => all | y, _ => all ^ y }
+            }
+            all
+        },
+        2 => ~x,
+        4 => (x << 24) | ((x & 0xff00) << 8) | ((x >> 8) & 0xff00) | (x >> 24),
+        10 => x,
+        11 => {
+            let n: i64 = if c.n < 2 { 8 } else { vm.bits_arg(c, 2)?.to_i32().to_i64() }
+            let upper = n < 0
+            let digits = std.num.min(if upper { -n } else { n }, 8).to_u64()
+            let out: Vec<u8> = []
+            for i in 0..digits {
+                let d = ((x >> ((digits - 1 - i) * 4).to_u32()) & 15).to_u8()
+                out.push(if d < 10 { '0' + d } else if upper { 'A' + (d - 10) } else { 'a' + (d - 10) })
+            }
+            return vm.ret(c, .Str(vm.heap.intern(out)))
+        },
+        _ => {
+            let n = vm.bits_arg(c, 2)? & 31
+            match id {
+                0 => (x.to_i32() >> n.to_i32()).to_u32(),
+                6 => x << n,
+                7 => x.rotate_left(n),
+                8 => x.rotate_right(n),
+                _ => x >> n,
+            }
+        },
+    }
+    vm.ret(c, .Num(r.to_i32().to_f64()))
+}

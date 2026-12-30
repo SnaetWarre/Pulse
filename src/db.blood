@@ -298,6 +298,8 @@ pub struct Db {
     /// Scratch for `warm`.
     peek: pulse.resp.Parser = pulse.resp.Parser.new()
     ahead: Vec<u64> = []
+    /// The scripts and libraries that loading the log made, for the server to take over.
+    pub loaded: Vec<pulse.script.Scripts> = []
     /// The keys of the last `seen` requests that `warm` looked at, if `knows`. `after` is how many of
     /// those come after the request that runs, plus one.
     known: [Known; 16] = [Known {}; 16]

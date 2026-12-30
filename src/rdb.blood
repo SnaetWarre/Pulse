@@ -216,7 +216,10 @@ priv fn int_bytes(v: i64) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
-pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
+pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } { rd_string_max(mut r, MAX_BLOB)? }
+
+/// Like `rd_string`, but refuses any string longer than `most` before taking memory for it.
+pub fn rd_string_max(mut r: Rd, most: u64) -> Vec<u8> fails { Bad } {
     if rd_remaining(r) == 0u64 { fail Bad {} }
     let b = r.d[r.i]
     if (b >> 6u8) == 3u8 {
@@ -246,7 +249,7 @@ pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
                 let _ = r.take(clen)?
                 return Vec.with_capacity(0u64)
             }
-            if ulen > MAX_BLOB { fail Bad {} }
+            if ulen > MAX_BLOB || ulen > most { fail Bad {} }
             let ratio_cap = clen.saturating_mul(MAX_LZF_RATIO).saturating_add(64u64)
             if ulen > ratio_cap { fail Bad {} }
             r.spend(ulen)?
@@ -260,7 +263,9 @@ pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
         }
         fail Bad {}
     }
-    let s = r.take(rd_len(mut r)?)?
+    let n = rd_len(mut r)?
+    if n > most { fail Bad {} }
+    let s = r.take(n)?
     let out: Vec<u8> = Vec.with_capacity(s.len())
     out.push_bytes(s)
     out

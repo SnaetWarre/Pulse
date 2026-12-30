@@ -1,0 +1,945 @@
+/// Runs Lua scripts: the `redis` table that they see, how values go from Lua to a reply and back,
+/// and scripts that take so long that other clients must get an answer meanwhile.
+///
+/// A script runs until it is done or longer than `busy-reply-threshold`. Then its client waits like
+/// one that BLPOP blocks, and the event loop lets the script go on for a few milliseconds per turn.
+/// All other clients get BUSY until it ends. See `Scripts.busy`.
+namespace pulse.script
+
+/// What a script may do, from its first line or from `redis.register_function`.
+pub const NO_WRITES: u32 = 1
+pub const ALLOW_OOM: u32 = 2
+pub const ALLOW_STALE: u32 = 4
+pub const NO_CLUSTER: u32 = 8
+pub const CROSS_SLOT: u32 = 16
+pub const FLAG_NAMES: [str; 5] = ["no-writes", "allow-oom", "allow-stale", "no-cluster", "allow-cross-slot-keys"]
+/// It has no first line with flags. Then only what its commands do counts.
+pub const PLAIN: u32 = 32
+
+// The functions of `redis`, by their id in the VM. Its own functions are below `pulse.lua.HOST`.
+const CALL: u32 = 1000
+const PCALL: u32 = 1001
+const ERROR_REPLY: u32 = 1002
+const STATUS_REPLY: u32 = 1003
+const SHA1HEX: u32 = 1004
+const LOG: u32 = 1005
+const SETRESP: u32 = 1006
+const SET_REPL: u32 = 1007
+const REPLICATE_COMMANDS: u32 = 1008
+const BREAKPOINT: u32 = 1009
+const DEBUG: u32 = 1010
+const ACL_CHECK_CMD: u32 = 1011
+const REGISTER_FUNCTION: u32 = 1012
+
+/// How long a script runs per turn of the event loop once other clients get BUSY, in nanoseconds.
+const TURN_NS: u64 = 5_000_000
+/// How long FUNCTION LOAD may take.
+const LOAD_NS: u64 = 500_000_000
+/// The longest reply of a script. A small table can stand for an endless one.
+const MAX_REPLY: u64 = 536_870_912
+/// How deep a reply can be nested.
+const MAX_DEPTH: u64 = 7995
+/// Lines that scripts can add to the server's log before it is written.
+const MAX_LOG: u64 = 1000
+const MAX_LOG_LINE: u64 = 1024
+/// How much a call of a command counts as steps of the VM, so that a script that only does that is
+/// asked now and then how long it runs.
+const CALL_STEPS: u64 = 50
+
+const OOM: str = "OOM command not allowed when used memory > 'maxmemory'."
+
+/// The fields that tell which kind of reply a table is.
+@derive(Copy)
+struct Words {
+    err: u32
+    ok: u32
+    double: u32
+    map: u32
+    set: u32
+    big_number: u32
+    verbatim: u32
+    text: u32
+    format: u32
+    known: u32
+    keys: u32
+    argv: u32
+}
+
+/// The script that runs, or ran last.
+@derive(Copy)
+struct Run {
+    flags: u32 = 0
+    /// There was no room for more data when it began.
+    oom: bool = false
+    /// It ran a command that writes, so it can't be stopped halfway.
+    wrote: bool = false
+    /// CPU seconds before this running part, for os.clock.
+    cpu_base: f64 = 0.0
+    /// Its writes go to the append-only file.
+    logged: bool = true
+    function: bool = false
+    began_ns: u64 = 0
+    /// The time as the script sees it: it stands still.
+    now: i64 = 0
+    now_us: i64 = 0
+    /// `Db.limit`, which is 0 while other clients get BUSY.
+    limit: u64 = 0
+    /// `Db.journaling`, which is off meanwhile.
+    journaling: bool = false
+    /// Where the writes of this script begin in the log, or `std.u64.MAX` for none.
+    journal: u64 = std.u64.MAX
+}
+
+/// A function of a library.
+pub struct Function {
+    pub name: Vec<u8>
+    /// What keeps it alive in the VM.
+    pub handle: u32
+    pub flags: u32
+    pub about: Option<Vec<u8>>
+}
+
+pub struct Library {
+    pub name: Vec<u8>
+    pub code: Vec<u8>
+    pub functions: Vec<Function>
+}
+
+/// The VM and what a run needs.
+pub struct Engine {
+    pub vm: pulse.lua.Vm
+    /// What scripts see, functions of a library, and a library while it loads.
+    globals: u32
+    lib_globals: u32
+    load_globals: u32
+    words: Words
+    /// The client as its script is one.
+    ses: pulse.ctx.Session
+    /// The command that the script runs, and its reply.
+    p: pulse.resp.Parser
+    args: std.bytes.Bytes
+    reply: std.bytes.Bytes
+    pub run: Run
+    /// The SHA1 of the script or the name of the function.
+    pub name: Vec<u8>
+    /// The functions that a library registered so far.
+    found: Vec<Function>
+}
+
+/// A script in the cache.
+struct Cached {
+    sha: Vec<u8>
+    body: Vec<u8>
+    handle: u32
+    flags: u32
+    /// Counts up with every use.
+    used: u64
+}
+
+/// The most scripts that EVAL leaves in the cache.
+const MAX_CACHED: u64 = 500
+/// How many places `Scripts.recent` has.
+const RECENT: u64 = 256
+
+pub struct Scripts {
+    /// The engine, unless a script runs at this moment. Made for the first script.
+    pub engine: Vec<Engine> = []
+    cached: Vec<Cached> = []
+    by_sha: Vec<std.SecureMap<Vec<u8>, u64>> = []
+    /// Finds a script by a few bytes of it, which costs less than its SHA1. One more than its place.
+    recent: Vec<u32> = []
+    /// The places of those that came with EVAL. When there are too many, one goes. The others stay
+    /// until SCRIPT FLUSH.
+    fleeting: Vec<u64> = []
+    uses: u64 = 0
+    pub evicted: u64 = 0
+    /// How long the text of all scripts and libraries is.
+    pub text: u64 = 0
+    pub libs: Vec<Library> = []
+    /// The library and place of each function, by its name in lower case.
+    by_name: Vec<std.SecureMap<Vec<u8>, (u64, u64)>> = []
+    /// A script waits for its next turn, and all other clients get BUSY.
+    pub busy: bool = false
+    /// SCRIPT KILL or FUNCTION KILL.
+    pub kill: bool = false
+    /// Who runs the script, while `busy`.
+    pub owner: u64 = 0
+    pub owner_fd: i32 = -1
+    /// The session of that client when it hung up.
+    pub orphan: Option<pulse.ctx.Session> = .None
+    /// The command of that client, for FUNCTION STATS.
+    pub command: Vec<Vec<u8>> = []
+    /// The rest of the EXEC that runs the script.
+    pub exec: Option<pulse.cmd_tx.Rest> = .None
+    /// Where in the journal the writes begin that belong together: those of a script or an EXEC.
+    pub mark: u64 = 0
+    /// They wait here while the script does.
+    pub held: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How long the script ran so far, for the statistics of a script in an EXEC.
+    pub spent: u64 = 0
+    /// The error reply of the script comes from a command, which counted it.
+    pub counted: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// The engine
+
+fn redis_table(mut vm: pulse.lua.Vm, functions: [(str, u32)], numbers: [(str, u32)]) -> u32 fails { pulse.lua.Raise } {
+    let t = vm.heap.table(0, 0)?
+    for f in functions { vm.add_native(t, f.0, f.1)? }
+    for n in numbers { vm.heap.set_str(t, n.0, .Num(n.1.to_f64()))? }
+    vm.heap.set_str(t, "REDIS_VERSION", vm.heap.str("8.12.2")?)?
+    vm.heap.set_str(t, "REDIS_VERSION_NUM", .Num(527362.0))?
+    vm.seal_table(t)
+    t
+}
+
+const LEVELS: [(str, u32); 4] = [("LOG_DEBUG", 0), ("LOG_VERBOSE", 1), ("LOG_NOTICE", 2), ("LOG_WARNING", 3)]
+const ALL_NUMBERS: [(str, u32); 9] = [("LOG_DEBUG", 0), ("LOG_VERBOSE", 1), ("LOG_NOTICE", 2), ("LOG_WARNING", 3),
+    ("REPL_NONE", 0), ("REPL_AOF", 1), ("REPL_REPLICA", 2), ("REPL_SLAVE", 2), ("REPL_ALL", 3)]
+
+fn Engine.new(seed: u64) -> Engine fails { pulse.lua.Raise } {
+    let vm = pulse.lua.Vm.new(seed)?
+    let common: Vec<(str, u32)> = [("call", CALL), ("pcall", PCALL), ("error_reply", ERROR_REPLY), ("status_reply", STATUS_REPLY),
+        ("sha1hex", SHA1HEX), ("log", LOG), ("setresp", SETRESP), ("set_repl", SET_REPL), ("acl_check_cmd", ACL_CHECK_CMD)]
+    let redis = redis_table(mut vm, common, ALL_NUMBERS)?
+    let lib_globals = vm.new_globals(redis, false)?
+    // Redis functions don't see the script error handler, only EVAL scripts do.
+    if vm.heap.lookup("__redis__err__handler") is .Str(key) {
+        let _ = vm.heap.replace(lib_globals, .Str(key), .Nil)
+    }
+    let _ = vm.pin(.Table(lib_globals))
+    let early = redis_table(mut vm, [("log", LOG), ("register_function", REGISTER_FUNCTION)], LEVELS)?
+    vm.strict(early)
+    let load_globals = vm.new_globals(early, true)?
+    let _ = vm.pin(.Table(load_globals))
+    common.push(("replicate_commands", REPLICATE_COMMANDS))
+    common.push(("breakpoint", BREAKPOINT))
+    common.push(("debug", DEBUG))
+    let redis2 = redis_table(mut vm, common, ALL_NUMBERS)?
+    let globals = vm.new_globals(redis2, false)?
+    vm.err = vm.keep("err")
+    let _ = vm.pin(.Table(globals))
+    vm.seal()
+    for t in [lib_globals, load_globals, globals] { vm.seal_table(t) }
+    let words = Words {
+        err: vm.keep("err"), ok: vm.keep("ok"), double: vm.keep("double"), map: vm.keep("map"), set: vm.keep("set"),
+        big_number: vm.keep("big_number"), verbatim: vm.keep("verbatim_string"), text: vm.keep("string"), format: vm.keep("format"),
+        known: vm.keep("ignore_error_stats_update"), keys: vm.keep("KEYS"), argv: vm.keep("ARGV"),
+    }
+    Engine {
+        vm: move vm, globals, lib_globals, load_globals, words, ses: pulse.ctx.Session.new(), p: pulse.resp.Parser.new(),
+        args: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new(), run: Run {}, name: [], found: [],
+    }
+}
+
+/// Takes the engine out of `ctx`, which a script also needs. `put` gives it back.
+pub fn take(mut ctx: pulse.ctx.Ctx) -> Option<Engine> {
+    if ctx.scripts.engine.len() == 0 {
+        let seed = ctx.rand()
+        let made: Option<Engine> = try { .Some(Engine.new(seed)?) } catch { pulse.lua.Raise {} => .None }
+        if made is .Some(e) {
+            let eng = e
+            eng.vm.gc_stress = ctx.lua_gc_stress
+            return .Some(eng)
+        }
+        return .None
+    }
+    ctx.scripts.engine.try_remove(0)
+}
+
+pub fn put(mut ctx: pulse.ctx.Ctx, move e: Engine) { ctx.scripts.engine.push(move e) }
+
+/// The text of the error that the VM raised, for a script that didn't compile.
+fn why(e: Engine) -> Vec<u8> {
+    if e.vm.heap.err is .Str(s) { e.vm.heap.bytes(s).to_vec() } else { b"unknown error".to_vec() }
+}
+
+// ---------------------------------------------------------------------------
+// Running
+
+/// Gets ready to run something for the client `ses`.
+fn begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut e: Engine, flags: u32, function: bool, now: i64) {
+    let oom = ctx.db.over() && !ctx.make_room(ses.id)
+    e.run = Run { flags, oom, function, began_ns: std.perf.now_ns(), now, now_us: ctx.now_us }
+    if !ses.in_exec { ctx.scripts.mark = ctx.db.journal.len() }
+    e.ses.id = ses.id
+    e.ses.user = ses.user
+    e.ses.slot = ses.slot
+    e.ses.fd = ses.fd
+    e.ses.db = ses.db
+    e.ses.resp = 2
+    e.ses.no_touch = ses.no_touch
+    e.ses.tracking = ses.tracking
+    e.ses.in_exec = true
+    e.ses.script = true
+    e.vm.clock = (ctx.process.main.user + ctx.process.main.sys).to_f64() / 1_000_000.0
+    e.run.cpu_base = e.vm.clock
+    e.run.began_ns = std.perf.now_ns()
+    e.vm.heap.fuel = if e.vm.gc_stress { 200 } else { pulse.lua.SLICE }
+}
+
+/// Whether there is no room for the data that a script with these flags may add.
+fn Run.stuck(run: Run) -> bool { run.oom && run.flags & (ALLOW_OOM | NO_WRITES | PLAIN) == 0 }
+
+fn text_table(mut vm: pulse.lua.Vm, p: pulse.resp.Parser, buf: [u8], from: u64, to: u64) -> u32 fails { pulse.lua.Raise } {
+    let t = vm.heap.table(to - from, 0)?
+    for i in from..to { vm.heap.set_int(t, i - from + 1, vm.heap.str(p.arg(buf, i))?)? }
+    t
+}
+
+/// What to run: a script of the cache, or a function of a library.
+@derive(Copy)
+pub struct Job { pub handle: u32, pub flags: u32, pub function: bool }
+
+/// Runs a script or function for the client `ses`. The keys start at argument 3.
+pub fn run(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move e: Engine, job: Job, keys: u64, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let eng = move e
+    begin(mut ctx, ses, mut eng, job.flags, job.function, now)
+    if eng.run.stuck() {
+        put(mut ctx, move eng)
+        return pulse.cmd.fail_with(mut out, OOM)
+    }
+    let ready = try {
+        let k = text_table(mut eng.vm, p, buf, 3, 3 + keys)?
+        let a = text_table(mut eng.vm, p, buf, 3 + keys, p.argc())?
+        let func = eng.vm.root(job.handle)
+        if job.function {
+            eng.vm.globals = eng.lib_globals
+            eng.vm.start(func, [.Table(k), .Table(a)])?
+        } else {
+            eng.vm.globals = eng.globals
+            eng.vm.heap.set(eng.globals, .Str(eng.words.keys), .Table(k))?
+            eng.vm.heap.set(eng.globals, .Str(eng.words.argv), .Table(a))?
+            eng.vm.start(func, [])?
+        }
+        true
+    } catch { pulse.lua.Raise {} => false }
+    if !ready {
+        eng.vm.failed = pulse.lua.Place { chunk: pulse.lua.NONE, line: 0 }
+        fail_reply(mut ctx, mut eng, mut out)
+        end(mut ctx, ses, move eng)
+        return .Continue
+    }
+    if !ses.in_exec { eng.run.journal = pulse.cmd.journal_begin(ctx) ?? std.u64.MAX }
+    let until = if ctx.busy_ns == 0 { std.u64.MAX } else { eng.run.began_ns.saturating_add(ctx.busy_ns) }
+    if go(mut ctx, ses, move eng, until, mut out) { return .Continue }
+    if job.function { for i in 0..p.argc() { ctx.scripts.command.push(p.arg(buf, i).to_vec()) } }
+    // An EXEC waits for all of its commands together.
+    if !ses.in_exec { ctx.block(mut ses, [], .None, 0) }
+    .Continue
+}
+
+/// Lets the script that keeps everyone waiting go on for a moment. Returns whether it is done, and
+/// then its reply is in `out`.
+pub fn go_on(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> bool {
+    let .Some(e) = take(mut ctx) else { return true }
+    let eng = move e
+    ctx.scripts.busy = false
+    ctx.db.limit = eng.run.limit
+    ctx.db.journaling = eng.run.journaling
+    ctx.scripts.mark = ctx.db.journal.len()
+    if ctx.scripts.mark == 0 { std.mem.swap(mut ctx.db.journal, mut ctx.scripts.held) } else { ctx.db.journal.push_bytes(ctx.scripts.held.view_of()) }
+    ctx.scripts.held.clear()
+    // The bytes before the script may have gone to the log meanwhile; its writes start here now.
+    if eng.run.journal != std.u64.MAX { eng.run.journal = ctx.scripts.mark }
+    if ctx.scripts.kill {
+        eng.vm.failed = eng.vm.place()
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Script killed by user with SCRIPT KILL...")
+        push_place(mut b, eng)
+        pulse.resp.error(mut out, b.view_of())
+        end(mut ctx, ses, move eng)
+        return true
+    }
+    // The time stands still for the script, but not for the server.
+    let (ms, us) = (ctx.now_ms, ctx.now_us)
+    ctx.now_ms = eng.run.now
+    ctx.now_us = eng.run.now_us
+    ctx.db.set_clock(eng.run.now)
+    let done = go(mut ctx, ses, move eng, std.perf.now_ns() + TURN_NS, mut out)
+    ctx.now_ms = ms
+    ctx.now_us = us
+    ctx.db.set_clock(ms)
+    done
+}
+
+/// Runs until the script ends, and returns true, or until its time is up. Then everyone gets BUSY.
+fn go(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine, until: u64, mut out: std.bytes.Bytes) -> bool {
+    let eng = move e
+    let next: Option<pulse.lua.Exit> = .None
+    loop {
+        let x = next ?? eng.vm.run()
+        next = .None
+        match x {
+            .Host { id, args } => next = host(mut ctx, mut eng, id, args),
+            .Tick => {
+                let now = std.perf.now_ns()
+                eng.vm.clock = eng.run.cpu_base + now.saturating_sub(eng.run.began_ns).to_f64() / 1_000_000_000.0
+                if now >= until {
+                    suspend(mut ctx, ses, move eng)
+                    return false
+                }
+            },
+            .Done(n) => {
+                let v: pulse.lua.Value = if n == 0 { .Nil } else { eng.vm.stack[0] }
+                write_value(mut ctx, eng, v, mut out, ses.resp)
+                break
+            },
+            .Failed => {
+                fail_reply(mut ctx, mut eng, mut out)
+                break
+            },
+        }
+    }
+    end(mut ctx, ses, move eng)
+    true
+}
+
+/// Makes everyone else get BUSY.
+fn suspend(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
+    let eng = move e
+    ctx.scripts.busy = true
+    ctx.scripts.owner = ses.id
+    ctx.scripts.owner_fd = ses.fd
+    // What it wrote so far goes to the append-only file together with the rest.
+    let mark = ctx.scripts.mark
+    if mark == 0 { std.mem.swap(mut ctx.db.journal, mut ctx.scripts.held) } else {
+        ctx.scripts.held.push_bytes(ctx.db.journal.view_of()[mark..ctx.db.journal.len()])
+        ctx.db.journal.truncate(mark)
+    }
+    eng.run.journaling = ctx.db.journaling
+    ctx.db.journaling = false
+    // With no memory left, no command takes the short path that doesn't look at `busy`.
+    eng.run.limit = ctx.db.limit
+    ctx.db.limit = 0
+    put(mut ctx, move eng)
+}
+
+/// Cleans up after a script.
+fn end(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
+    let eng = move e
+    pulse.cmd.journal_end(mut ctx, if eng.run.journal == std.u64.MAX { .None } else { .Some(eng.run.journal) })
+    if !eng.run.function {
+        // Setting a field that exists needs no memory.
+        let _ = eng.vm.heap.replace(eng.globals, .Str(eng.words.keys), .Nil)
+        let _ = eng.vm.heap.replace(eng.globals, .Str(eng.words.argv), .Nil)
+    }
+    let big = eng.vm.heap.short || eng.vm.heap.used > 16 * KEEP || eng.reply.cap() > 16 * KEEP
+    eng.vm.stop()
+    // Don't keep much garbage until the next script.
+    let much = std.num.max(eng.vm.heap.kept * 2, 16 * KEEP)
+    if eng.vm.heap.short || eng.vm.heap.used > much { eng.vm.clean() }
+    if eng.args.cap() > KEEP { eng.args = std.bytes.Bytes.new() }
+    if eng.reply.cap() > KEEP { eng.reply = std.bytes.Bytes.new() }
+    if big { let _ = std.mem.trim_heap() }
+    ctx.scripts.kill = false
+    if ctx.scripts.command.len() > 0 { ctx.scripts.command = [] }
+    put(mut ctx, move eng)
+}
+
+const KEEP: u64 = 1_048_576
+
+/// The client that waits for its script is gone. The script goes on.
+pub fn disown(mut ctx: pulse.ctx.Ctx) {
+    if ctx.scripts.engine.len() > 0 {
+        ctx.scripts.engine[0].ses.slot = 0
+        ctx.scripts.engine[0].ses.tracking = false
+    }
+}
+
+/// Whether the script that keeps everyone waiting is a function of a library.
+pub fn runs_function(ctx: pulse.ctx.Ctx) -> bool { ctx.scripts.engine.len() > 0 && ctx.scripts.engine[0].run.function }
+
+/// Why a client can't have what it asks while a script keeps everyone waiting.
+pub fn busy_text(ctx: pulse.ctx.Ctx) -> str {
+    "BUSY Redis is busy running a script. You can only call ${if runs_function(ctx) { "FUNCTION" } else { "SCRIPT" }} KILL or SHUTDOWN NOSAVE."
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+
+/// ` script: <name>, on <chunk>:<line>.`
+fn push_place(mut b: std.bytes.Bytes, e: Engine) {
+    b.push_str(" script: ")
+    b.push_bytes(e.name)
+    let at = e.vm.failed
+    if at.chunk == pulse.lua.NONE { return }
+    b.push_str(", on ")
+    b.push_bytes(e.vm.heap.bytes(at.chunk))
+    b.push_str(":${at.line}.")
+}
+
+/// The reply for the error that ended the script.
+fn fail_reply(mut ctx: pulse.ctx.Ctx, mut e: Engine, mut out: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(error_text(mut ctx, e))
+    push_place(mut b, e)
+    pulse.resp.error(mut out, b.view_of())
+}
+
+/// The error that the VM raised, with its code.
+fn error_text(mut ctx: pulse.ctx.Ctx, e: Engine) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let err = e.vm.heap.err
+    if err is .Table(t) {
+        let v = e.vm.field(t, e.words.err)
+        match v {
+            .Str(_) | .Num(_) => b.push_bytes(e.vm.text_of(v)),
+            _ => b.push_bytes("ERR unknown error"),
+        }
+        ctx.scripts.counted = pulse.lua.truthy(e.vm.field(t, e.words.known))
+    } else {
+        b.push_bytes("ERR ")
+        b.push_bytes(e.vm.text_of(err))
+    }
+    b
+}
+
+/// A table with an error, as `redis.pcall` returns it. `counted` says that INFO errorstats has it.
+fn error_table(mut e: Engine, text: [u8], counted: bool) -> pulse.lua.Value fails { pulse.lua.Raise } {
+    let t = e.vm.heap.table(0, 2)?
+    e.vm.heap.set(t, .Str(e.words.err), e.vm.heap.str(text)?)?
+    if counted { e.vm.heap.set(t, .Str(e.words.known), .Bool(true))? }
+    .Table(t)
+}
+
+// ---------------------------------------------------------------------------
+// The functions of `redis`
+
+fn host(mut ctx: pulse.ctx.Ctx, mut e: Engine, id: u32, c: pulse.lua.Args) -> Option<pulse.lua.Exit> {
+    let n: Option<u64> = try { .Some(call_host(mut ctx, mut e, id, c)?) } catch { pulse.lua.Raise {} => .None }
+    if n is .Some(k) { e.vm.host_done(c, k) } else { e.vm.host_failed() }
+}
+
+/// Returns how many results it left.
+fn call_host(mut ctx: pulse.ctx.Ctx, mut e: Engine, id: u32, c: pulse.lua.Args) -> u64 fails { pulse.lua.Raise } {
+    let r: pulse.lua.Value = match id {
+        CALL | PCALL => {
+            let v = command(mut ctx, mut e, c)?
+            if v.1 {
+                if id == CALL { fail e.vm.heap.throw(v.0) }
+            }
+            v.0
+        },
+        ERROR_REPLY | STATUS_REPLY => {
+            let .Str(s) = e.vm.arg(c, 1) else {
+                e.vm.stack[c.at] = error_table(mut e, "ERR wrong number or type of arguments", false)?
+                return 1
+            }
+            if c.n != 1 {
+                e.vm.stack[c.at] = error_table(mut e, "ERR wrong number or type of arguments", false)?
+                return 1
+            }
+            if id == STATUS_REPLY {
+                let t = e.vm.heap.table(0, 1)?
+                e.vm.heap.set(t, .Str(e.words.ok), .Str(s))?
+                .Table(t)
+            } else {
+                let text: [u8] = e.vm.heap.bytes(s)
+                if text.len() > 0 && text[0] == '-' { text = text[1..text.len()] }
+                let b: Vec<u8> = []
+                if std.bytes.find_byte(text, 0, text.len(), ' ') == text.len() { b.push_bytes("ERR ") }
+                b.push_bytes(text)
+                error_table(mut e, b, false)?
+            }
+        },
+        SHA1HEX => {
+            if c.n != 1 { fail e.raise("wrong number of arguments")? }
+            let digest: Vec<u8> = match e.vm.arg(c, 1) {
+                .Str(s) => std.bytes.of_str(pulse.sha1.hex(e.vm.heap.bytes(s))),
+                .Num(_) => {
+                    let s = e.vm.str_arg(c, 1)?
+                    std.bytes.of_str(pulse.sha1.hex(e.vm.heap.bytes(s)))
+                },
+                _ => std.bytes.of_str(pulse.sha1.hex(b"")),
+            }
+            e.vm.heap.str_move(move digest)?
+        },
+        LOG => {
+            log(mut ctx, mut e, c)?
+            return 0
+        },
+        SETRESP => {
+            if c.n != 1 { fail e.raise("redis.setresp() requires one argument.")? }
+            let x: f64 = match e.vm.arg(c, 1) {
+                .Num(v) => v,
+                .Str(s) => e.vm.heap.number(.Str(s)) ?? 0.0,
+                _ => 0.0,
+            }
+            let v = pulse.lua.to_int(x)
+            if v != 2 && v != 3 { fail e.raise("RESP version must be 2 or 3.")? }
+            e.ses.resp = if v == 3 { 3 } else { 2 }
+            return 0
+        },
+        SET_REPL => {
+            if c.n != 1 { fail e.raise("redis.set_repl() requires one argument.")? }
+            let v: i64 = match e.vm.arg(c, 1) {
+                .Num(x) => pulse.lua.to_int(x),
+                .Str(s) => match e.vm.heap.number(.Str(s)) { .Some(x) => pulse.lua.to_int(x), .None => 0 },
+                _ => 0,
+            }
+            if v < 0 || v > 3 { fail e.raise("Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.")? }
+            e.run.logged = v & 1 != 0
+            return 0
+        },
+        REPLICATE_COMMANDS => .Bool(true),
+        BREAKPOINT => .Bool(false),
+        DEBUG => return 0,
+        ACL_CHECK_CMD => acl_check(ctx, mut e, c)?,
+        _ => {
+            register(mut e, c)?
+            return 0
+        },
+    }
+    e.vm.stack[c.at] = r
+    1
+}
+
+/// Host calls during a library load: only what its early table exposes, so loading stays
+/// apart from command execution.
+fn load_host(mut ctx: pulse.ctx.Ctx, mut e: Engine, id: u32, c: pulse.lua.Args) -> Option<pulse.lua.Exit> {
+    let r: Option<()> = try {
+        if id == LOG { log(mut ctx, mut e, c)? } else { register(mut e, c)? }
+        .Some(())
+    } catch { pulse.lua.Raise {} => .None }
+    if r is .Some(_) { e.vm.host_done(c, 0) } else { e.vm.host_failed() }
+}
+
+/// Raises an error of the `redis` table.
+fn Engine.raise(mut e: Engine, text: str) -> pulse.lua.Raise fails { pulse.lua.Raise } {
+    let t = error_table(mut e, "ERR $text", false)?
+    e.vm.heap.throw(t)
+}
+
+fn log(mut ctx: pulse.ctx.Ctx, mut e: Engine, c: pulse.lua.Args) fails { pulse.lua.Raise } {
+    if c.n < 2 { fail e.raise("redis.log() requires two arguments or more.")? }
+    let level: f64 = match e.vm.arg(c, 1) {
+        .Num(x) => x,
+        .Str(s) => match e.vm.heap.number(.Str(s)) {
+            .Some(x) => x,
+            .None => fail e.raise("First argument must be a number (log level).")?,
+        },
+        _ => fail e.raise("First argument must be a number (log level).")?,
+    }
+    let rank = pulse.lua.to_int(level)
+    if rank < 0 || rank > 3 { fail e.raise("Invalid log level.")? }
+    let least: f64 = match ctx.config_get(b"loglevel") ?? "notice" { "debug" => 0.0, "verbose" => 1.0, "notice" => 2.0, _ => 3.0 }
+    if rank.to_f64() < least || ctx.log.len() >= MAX_LOG { return }
+    let line: Vec<u8> = []
+    for i in 2..c.n + 1 {
+        if i > 2 { line.push(' ') }
+        match e.vm.arg(c, i) {
+            .Str(s) => {
+                let text = e.vm.heap.bytes(s)
+                line.push_bytes(text[0..pulse.cmd.least(text.len(), MAX_LOG_LINE)])
+            },
+            .Num(x) => pulse.lua.push_number(mut line, x),
+            _ => {},
+        }
+        if line.len() > MAX_LOG_LINE { line.truncate(MAX_LOG_LINE); break }
+    }
+    ctx.log.push(move line)
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/// Writes a number as an argument of a command.
+fn push_arg(mut out: std.bytes.Bytes, x: f64) {
+    if x != x {
+        out.push_str(if std.f64.copysign(1.0, x) < 0.0 { "-nan" } else { "nan" })
+        return
+    }
+    if x.abs() <= 4611686018427387904.0 && x == std.f64.trunc(x) {
+        out.push_i64(x.to_i64())
+        return
+    }
+    let text: str = ""
+    pulse.num.push_double(mut text, x)
+    out.push_str(text)
+}
+
+/// Copies the arguments of `redis.call` into a request. Returns what is wrong with them.
+fn collect_args(mut e: Engine, c: pulse.lua.Args) -> Option<str> {
+    e.args.clear()
+    e.p.args.clear()
+    if c.n == 0 { return .Some("ERR Please specify at least one argument for this redis lib call") }
+    for i in 1..c.n + 1 {
+        let from = e.args.len()
+        match e.vm.arg(c, i) {
+            .Str(s) => e.args.push_bytes(e.vm.heap.bytes(s)),
+            .Num(x) => push_arg(mut e.args, x),
+            _ => return .Some("ERR Lua redis lib command arguments must be strings or integers"),
+        }
+        // One string can be there many times.
+        if e.args.len() > MAX_REPLY { return .Some("ERR Lua redis lib command arguments are too large") }
+        e.p.args.push(std.bytes.Span { off: from.to_u32(), len: (e.args.len() - from).to_u32() })
+    }
+    e.p.start = 0
+    e.p.pos = e.args.len()
+    .None
+}
+
+/// The command or subcommand in `args`.
+fn find_command(e: Engine) -> Option<u64> {
+    let buf: [u8] = e.args.view_of()
+    let .Some(top) = pulse.table.lookup(e.p.arg(buf, 0)) else { return .None }
+    if pulse.table.SUBS[top] == 0 || e.p.argc() < 2 { return .Some(top) }
+    pulse.table.lookup_sub(top, e.p.arg(buf, 1))
+}
+
+/// Runs a command for the script. Returns its reply, and whether that is an error.
+fn command(mut ctx: pulse.ctx.Ctx, mut e: Engine, c: pulse.lua.Args) -> (pulse.lua.Value, bool) fails { pulse.lua.Raise } {
+    e.vm.heap.work(CALL_STEPS)
+    if collect_args(mut e, c) is .Some(text) { return (error_table(mut e, std.bytes.of_str(text), false)?, true) }
+    let found = find_command(e)
+    if refusal(mut ctx, mut e, found) is .Some(text) {
+        if found is .Some(id) { ctx.stats.counts[id].rejected += 1 }
+        let line = std.bytes.Bytes.new()
+        pulse.resp.error(mut line, text)
+        pulse.stats.note_error(mut ctx, line.view_of())
+        return (error_table(mut e, text, true)?, true)
+    }
+    let id = found ?? pulse.table.C_PING
+    if pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE != 0 { e.run.wrote = true }
+    e.reply.clear()
+    let logging = ctx.db.journaling
+    if !e.run.logged { ctx.db.journaling = false }
+    let _ = pulse.cmd.run_for_script(mut ctx, mut e.ses, e.p, e.args.view_of(), e.run.now, mut e.reply, id)
+    ctx.db.journaling = logging
+    let reply = std.mem.replace(mut e.reply, std.bytes.Bytes.new())
+    let r: [u8] = reply
+    e.vm.heap.work(r.len() / 16)
+    let failed = r.len() > 0 && r[0] == '-'
+    let at: u64 = 0
+    let v: Option<pulse.lua.Value> = try {
+        .Some(if failed { error_table(mut e, r[1..r.len() - 2], true)? } else { read_value(mut e.vm, e.words, r, mut at)? })
+    } catch { pulse.lua.Raise {} => .None }
+    e.reply = move reply
+    if v is .Some(x) { (x, failed) } else { fail pulse.lua.Raise {} }
+}
+
+/// Why the script may not run command `found`, if so.
+fn refusal(mut ctx: pulse.ctx.Ctx, mut e: Engine, found: Option<u64>) -> Option<Vec<u8>> {
+    let .Some(id) = found else { return .Some(b"ERR Unknown Redis command called from script".to_vec()) }
+    if !pulse.cmd.arity_ok(id, e.p.argc()) { return .Some(b"ERR Wrong number of args calling Redis command from script".to_vec()) }
+    let flags = pulse.table.FLAGS[id]
+    if flags & pulse.table.FLAG_NOSCRIPT != 0 { return .Some(b"ERR This Redis command is not allowed from script".to_vec()) }
+    if e.run.flags & NO_WRITES != 0 && pulse.cmd.writes(id) {
+        return .Some(b"ERR Write commands are not allowed from read-only scripts.".to_vec())
+    }
+    if !ctx.users.is_free(e.ses.user) && pulse.cmd_acl.denied(mut ctx, e.ses, e.p, e.args.view_of(), id) is .Some(r) {
+        let text = pulse.cmd_acl.no_permission(ctx, e.ses, id, r)
+        let b: Vec<u8> = b"ERR ACL failure in script: ".to_vec()
+        b.push_bytes(text.view_of()[7..text.len()])
+        return .Some(move b)
+    }
+    if flags & pulse.table.FLAG_DENYOOM != 0 && e.run.oom && !e.run.wrote && e.run.flags & ALLOW_OOM == 0 {
+        return .Some(std.bytes.of_str(OOM))
+    }
+    .None
+}
+
+fn acl_check(ctx: pulse.ctx.Ctx, mut e: Engine, c: pulse.lua.Args) -> pulse.lua.Value fails { pulse.lua.Raise } {
+    if collect_args(mut e, c) is .Some(text) {
+        let t = error_table(mut e, std.bytes.of_str(text), false)?
+        fail e.vm.heap.throw(t)
+    }
+    let .Some(id) = find_command(e) else { fail e.raise("Invalid command passed to redis.acl_check_cmd()")? }
+    if !pulse.cmd.arity_ok(id, e.p.argc()) { fail e.raise("Wrong number of args for redis.acl_check_cmd()")? }
+    if ctx.users.is_free(e.ses.user) { return .Bool(true) }
+    let .Some(u) = ctx.users.all[e.ses.user] else { return .Bool(false) }
+    .Bool(u.refuses(e.p, e.args.view_of(), 0, id) is .None)
+}
+
+// ---------------------------------------------------------------------------
+// From a reply to a value
+
+/// The line at `at` without its first byte and its end.
+fn line(r: [u8], mut at: u64) -> [u8] from { r } {
+    let from = at + 1
+    let end = std.bytes.find_byte(r, from, r.len(), 13u8)
+    at = end + 2
+    r[from..end]
+}
+
+/// Reads the value at `at`. The reply is one of ours, so it is complete, and never deep.
+fn read_value(mut vm: pulse.lua.Vm, w: Words, r: [u8], mut at: u64) -> pulse.lua.Value fails { pulse.lua.Raise } {
+    if at >= r.len() { return .Nil }
+    let kind = r[at]
+    let text = line(r, mut at)
+    match kind {
+        '$' | '=' => {
+            if text[0] == '-' { return .Bool(false) }
+            let n = (pulse.num.parse_i64(text) ?? 0).to_u64()
+            let from = at
+            at += n + 2
+            if kind == '$' { return vm.heap.str(r[from..from + n])? }
+            let v = vm.heap.table(0, 2)?
+            vm.heap.set(v, .Str(w.format), vm.heap.str(r[from..from + 3])?)?
+            vm.heap.set(v, .Str(w.text), vm.heap.str(r[from + 4..from + n])?)?
+            wrapped(mut vm, w.verbatim, .Table(v))?
+        },
+        ':' => .Num((pulse.num.parse_i64(text) ?? 0).to_f64()),
+        '*' | '~' | '%' | '>' => {
+            if text[0] == '-' { return .Bool(false) }
+            let n = (pulse.num.parse_i64(text) ?? 0).to_u64()
+            if kind == '*' || kind == '>' {
+                let t = vm.heap.table(n, 0)?
+                for i in 0..n { vm.heap.set_int(t, i + 1, read_value(mut vm, w, r, mut at)?)? }
+                return .Table(t)
+            }
+            let t = vm.heap.table(0, n)?
+            for _ in 0..n {
+                let key = read_value(mut vm, w, r, mut at)?
+                let val: pulse.lua.Value = if kind == '%' { read_value(mut vm, w, r, mut at)? } else { .Bool(true) }
+                if key is .Nil { continue }
+                vm.heap.set(t, key, val)?
+            }
+            wrapped(mut vm, if kind == '%' { w.map } else { w.set }, .Table(t))?
+        },
+        '+' => wrapped(mut vm, w.ok, vm.heap.str(text)?)?,
+        '-' => wrapped(mut vm, w.err, vm.heap.str(text)?)?,
+        ',' => {
+            let x = match std.text.from_utf8_lossy(text) { "inf" => std.f64.INFINITY, "-inf" => 0.0 - std.f64.INFINITY, "nan" => std.f64.NAN, _ => pulse.num.parse_double(text) ?? 0.0 }
+            wrapped(mut vm, w.double, .Num(x))?
+        },
+        '#' => .Bool(text[0] == 't'),
+        '(' => wrapped(mut vm, w.big_number, vm.heap.str(text)?)?,
+        _ => .Nil,
+    }
+}
+
+/// A table with one field.
+fn wrapped(mut vm: pulse.lua.Vm, field: u32, v: pulse.lua.Value) -> pulse.lua.Value fails { pulse.lua.Raise } {
+    let t = vm.heap.table(0, 1)?
+    vm.heap.set(t, .Str(field), v)?
+    .Table(t)
+}
+
+// ---------------------------------------------------------------------------
+// From a value to a reply
+
+/// A table that is being written.
+@derive(Copy)
+struct Part {
+    t: u32
+    /// The first items of a list, all fields of a map, or the keys of a set.
+    kind: u8
+    /// The next item, or where the search for the next field goes on.
+    at: u64
+    left: u64
+    /// The value of the field whose key was written.
+    val: Option<pulse.lua.Value>
+}
+
+/// Writes what the script returned.
+fn write_value(mut ctx: pulse.ctx.Ctx, e: Engine, v: pulse.lua.Value, mut out: std.bytes.Bytes, resp: u8) {
+    let before = out.len()
+    let vm = e.vm
+    let stack: Vec<Part> = []
+    if put_value(e, v, mut out, resp) is .Some(part) { stack.push(part) }
+    if stack.len() == 0 {
+        if v is .Table(t) && out.view_of()[before] == '-' { ctx.scripts.counted = pulse.lua.truthy(vm.heap.get_str(t, e.words.known)) }
+        return
+    }
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        if out.len() - before > MAX_REPLY {
+            out.truncate(before)
+            pulse.resp.error(mut out, "ERR the reply of the script is too large")
+            return
+        }
+        let part = stack[top]
+        let next: pulse.lua.Value = .Nil
+        if part.val is .Some(x) {
+            next = x
+            stack[top].val = .None
+        } else if part.left == 0 {
+            stack.truncate(top)
+            continue
+        } else {
+            stack[top].left -= 1
+            if part.kind == '*' {
+                next = vm.heap.get_int(part.t, part.at)
+                stack[top].at += 1
+            } else if vm.heap.entry_from(part.t, part.at) is .Some((at, key, val)) {
+                next = key
+                stack[top].at = at
+                if part.kind == '%' { stack[top].val = .Some(val) }
+            }
+        }
+        if stack.len() >= MAX_DEPTH && next is .Table(_) {
+            pulse.resp.error(mut out, "ERR reached lua stack limit")
+            continue
+        }
+        if put_value(e, next, mut out, resp) is .Some(inner) { stack.push(inner) }
+    }
+}
+
+/// Writes a value, or the beginning of a table. Returns what is left of that.
+fn put_value(e: Engine, v: pulse.lua.Value, mut out: std.bytes.Bytes, resp: u8) -> Option<Part> {
+    match v {
+        .Str(s) => pulse.resp.bulk(mut out, e.vm.heap.bytes(s)),
+        .Num(x) => pulse.resp.integer(mut out, pulse.lua.to_int(x)),
+        .Bool(b) => {
+            if e.ses.resp == 3 { pulse.resp.boolean(mut out, resp, b) }
+            else if b { pulse.resp.integer(mut out, 1) }
+            else { pulse.resp.null(mut out, resp) }
+        },
+        .Table(t) => return put_table(e, t, mut out, resp),
+        _ => pulse.resp.null(mut out, resp),
+    }
+    .None
+}
+
+fn put_table(e: Engine, t: u32, mut out: std.bytes.Bytes, resp: u8) -> Option<Part> {
+    let vm = e.vm
+    if !vm.is_list(t) {
+        let w = e.words
+        if vm.heap.get_str(t, w.err) is .Str(s) { pulse.resp.error(mut out, vm.heap.bytes(s)); return .None }
+        if vm.heap.get_str(t, w.ok) is .Str(s) {
+            let text = vm.heap.bytes(s)
+            // Like an error it is one line.
+            let from = out.len()
+            pulse.resp.error(mut out, text)
+            out.set(from, '+')
+            return .None
+        }
+        if vm.heap.get_str(t, w.double) is .Num(x) {
+            let text = if x != x { "nan" } else { pulse.num.format_double(x) }
+            pulse.resp.double(mut out, resp, text)
+            return .None
+        }
+        if vm.heap.get_str(t, w.big_number) is .Str(s) {
+            let digits = vm.heap.bytes(s).to_vec()
+            for i in 0..digits.len() { if digits[i] == '\r' || digits[i] == '\n' { digits[i] = ' ' } }
+            pulse.resp.big_number(mut out, resp, digits)
+            return .None
+        }
+        if vm.heap.get_str(t, w.verbatim) is .Table(v) && vm.heap.get_str(v, w.text) is .Str(s) && vm.heap.get_str(v, w.format) is .Str(f) {
+            let format: [u8; 3] = [' '; 3]
+            let name = vm.heap.bytes(f)
+            for i in 0..pulse.cmd.least(name.len(), 3) { format[i] = name[i] }
+            pulse.resp.verbatim(mut out, resp, format, vm.heap.bytes(s))
+            return .None
+        }
+        for kind in [37u8, 126u8] {
+            if vm.heap.get_str(t, if kind == '%' { w.map } else { w.set }) is .Table(inner) {
+                let n: u64 = 0
+                let at: u64 = 0
+                while vm.heap.entry_from(inner, at) is .Some((i, _, _)) {
+                    n += 1
+                    at = i
+                }
+                if kind == '%' { pulse.resp.map(mut out, resp, n) } else { pulse.resp.set(mut out, resp, n) }
+                return .Some(Part { t: inner, kind, at: 0, left: n, val: .None })
+            }
+        }
+    }
+    let n: u64 = 0
+    while !(vm.heap.get_int(t, n + 1) is .Nil) { n += 1 }
+    pulse.resp.array(mut out, n)
+    if n == 0 { .None } else { .Some(Part { t, kind: '*', at: 1, left: n, val: .None }) }
+}

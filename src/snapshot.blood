@@ -125,6 +125,10 @@ pub fn write(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, style: Style) -> u64 needs {
         .Evict { order, .. } => if order == .Lru { IDLE } else if order == .Lfu { FREQ } else { 0 },
         .None => 0,
     }
+    for l in ctx.scripts.libs {
+        s.out.push_byte(245u8)
+        pulse.rdb.write_string(mut s.out, l.code, style.pack)
+    }
     let keys: u64 = 0
     for d in 0..ctx.db.databases {
         let n = ctx.db.db_len(d)
@@ -278,6 +282,7 @@ pub fn load(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64, merge: bool) -> Loaded
         version = version * 10 + (c - '0').to_u64()
     }
     if version == 0 || version > pulse.rdb.RDB_VERSION.to_u64() { fail Broken { why: "it has version $version of the format, and Pulse knows up to ${pulse.rdb.RDB_VERSION}" } }
+    pulse.script.clear_libraries(mut ctx)
     let r = pulse.rdb.Rd { d: data, i: 9 }
     let sum = Sum {}
     let done = Loaded {}
@@ -334,7 +339,15 @@ fn load_keys(mut ctx: pulse.ctx.Ctx, data: [u8], mut r: pulse.rdb.Rd, now: i64, 
             FREQ => { freq = .Some(r.u8()?.to_i64()); continue },
             // How many keys a slot of a cluster has.
             SLOT => { for _ in 0..3 { let _ = pulse.rdb.rd_len(mut r)? }; continue },
-            245u8 | 246u8 => fail Broken { why: "it holds functions (FUNCTION LOAD), which Pulse doesn't have yet. Run FUNCTION FLUSH on Redis and save again to leave them out" },
+            245u8 => {
+                r.start()
+                let code = pulse.rdb.rd_string_max(mut r, pulse.script.MAX_LIBRARY)?
+                if pulse.script.load_rdb_library(mut ctx, code) is .Some(why) {
+                    fail Broken { why: "it holds a function library that can't be loaded: $why" }
+                }
+                continue
+            },
+            246u8 => fail Broken { why: "it holds a function library in the format before Redis 7.0, which Pulse can't load" },
             247u8 => fail Broken { why: "it holds data of a module, which Pulse can't keep" },
             242u8 => fail Broken { why: "it holds hash templates, which Pulse can't read yet. Set hash-min-template-entries to 0 on Redis and save again" },
             _ => {},

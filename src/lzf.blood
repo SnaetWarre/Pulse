@@ -99,10 +99,10 @@ pub fn compress(src: [u8]) -> Vec<u8> {
                     out.push_byte((lenfield - 7u64).to_u8())
                 }
                 out.push_byte((off & 255u64).to_u8())
-                // update tables within the match
-                let j: u64 = ip + 1u64
+                // As the reference does: only the last two places of a match go in the table.
                 let stop = ip + mlen
-                while j + 3u64 <= n && j < stop {
+                let j: u64 = stop - 2u64
+                while j < stop && j + 3u64 <= n {
                     let hh = hash3(src[j], src[j + 1u64], src[j + 2u64])
                     table[hh] = (j + 1u64).to_u32()
                     j += 1u64
