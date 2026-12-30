@@ -262,6 +262,8 @@ pub struct Session {
     /// Its place in `Ctx.users`.
     pub user: u64 = 0
     pub restricted_pubsub: bool = false
+    /// SCRIPT DEBUG YES or SYNC on this connection.
+    pub script_debug: bool = false
     /// Blocking state.
     pub blocked: bool = false
     /// The blocked command gets no reply, because of CLIENT REPLY.
@@ -281,6 +283,8 @@ pub struct Session {
     /// Whether a queued command may need more memory.
     pub multi_grows: bool = false
     pub in_exec: bool = false
+    /// It stands for a script of that client. Then `in_exec` is true as well.
+    pub script: bool = false
     /// How many commands EXEC is running.
     pub exec_len: u64 = 0
     pub block_args: Vec<Vec<u8>> = []
@@ -414,19 +418,15 @@ pub struct Ctx {
     /// Whether the append-only file must be on disk before the next replies go out.
     pub sync_first: bool = false
     pub aof_path: str = ""
-    /// The path came from `--aof`, rather than the settings.
-    pub aof_explicit: bool = false
-    /// The open append-only file, when there is one.
-    pub aof: Option<pulse.aof.Aof> = .None
-    /// The state of `BACKUP`.
-    pub backup: pulse.backup.State = pulse.backup.State {}
-    pub migrate: pulse.cmd_migrate.State = pulse.cmd_migrate.State {}
-    /// Replication state: role, offsets, backlog, replicas and the master link.
-    pub repl: pulse.repl.State = pulse.repl.State {}
     pub loading: bool = false
     pub shutdown: bool = false
     pub save: pulse.save.State = pulse.save.State {}
     pub users: pulse.acl.Users = pulse.acl.Users {}
+    pub scripts: pulse.script.Scripts = pulse.script.Scripts {}
+    /// How long a script may run before others get BUSY, 0 for as long as it likes.
+    pub busy_ns: u64 = 5_000_000_000
+    /// Collect Lua garbage before every instruction and native call, for tests.
+    pub lua_gc_stress: bool = false
     /// What ACL GENPASS makes passwords from: random bytes that never leave the server, and a count.
     pub secret: [u8; 32] = [0; 32]
     pub secrets_made: u64 = 0
@@ -444,6 +444,19 @@ pub struct Ctx {
     pub override: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Keyspace events emitted since the last drain.
     pub event_count: u64 = 0
+    /// Cold fields added after the first set stay together at the end, so hot fields keep their places.
+    /// The path came from `--aof`, rather than the settings.
+    pub aof_explicit: bool = false
+    /// The open append-only file, when there is one.
+    pub aof: Option<pulse.aof.Aof> = .None
+    /// The state of `BACKUP`, made on the first BACKUP command so plain commands don't build it.
+    pub backup: Vec<pulse.backup.State> = []
+    /// The `array-` settings.
+    pub shape: pulse.array.Shape = pulse.array.Shape {}
+    /// MIGRATE jobs and cached target sockets.
+    pub migrate: pulse.cmd_migrate.State = pulse.cmd_migrate.State {}
+    /// Replication state: role, offsets, backlog, replicas and the master link.
+    pub repl: pulse.repl.State = pulse.repl.State {}
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
@@ -578,6 +591,10 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
+    if eq_ci(name, "busy-reply-threshold") { ctx.busy_ns = ctx.config_u64(name).saturating_mul(1_000_000) }
+    if eq_ci(name, "array-slice-size") { ctx.shape.slice = ctx.config_u64(name) }
+    if eq_ci(name, "array-sparse-kmin") { ctx.shape.kmin = ctx.config_u64(name) }
+    if eq_ci(name, "array-sparse-kmax") { ctx.shape.kmax = ctx.config_u64(name) }
     if eq_ci(name, "maxmemory-policy") { ctx.db.set_policy(value) }
     if eq_ci(name, "maxmemory") { ctx.db.set_limit(ctx.config_u64(name)); ctx.evicting = true }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
@@ -638,6 +655,7 @@ priv fn Ctx.refresh_notify(mut ctx: Ctx) {
         if c == 'x' { f |= 256u32 }
         if c == 'e' { f |= 512u32 }
         if c == 't' { f |= 1024u32 }
+        if c == 'a' { f |= EV_ARRAY }
         if c == 'm' { f |= EV_MISSED }
         if c == 'n' { f |= EV_NEW }
         if c == 'o' { f |= EV_OVER }
@@ -646,7 +664,7 @@ priv fn Ctx.refresh_notify(mut ctx: Ctx) {
         if c == 'T' { f |= SUB_EVENT }
         if c == 'I' { f |= SUB_ITEM }
         if c == 'V' { f |= SUB_BOTH }
-        if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 }
+        if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 | EV_ARRAY }
         i += 1
     }
     ctx.notify_flags = f
@@ -953,6 +971,7 @@ pub const EV_MISSED: u32 = 2048
 pub const EV_NEW: u32 = 4096
 pub const EV_OVER: u32 = 8192
 pub const EV_RETYPED: u32 = 16384
+pub const EV_ARRAY: u32 = 32768
 /// The four channels that name the fields an event is about.
 priv const SUB_KEY: u32 = 65536
 priv const SUB_EVENT: u32 = 131072

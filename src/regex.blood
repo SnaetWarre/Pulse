@@ -1,0 +1,690 @@
+/// The regular expressions of ARGREP: POSIX extended ones with the additions of Perl that Redis's
+/// have, on bytes. They only tell whether a text contains a match.
+///
+/// A pattern becomes a small program, and running it goes through the text once, whatever the pattern
+/// is: `Regex.find` keeps the set of places that the program could be at, and remembers each set it met
+/// with where every byte leads from there. So no pattern can take more than linear time.
+///
+/// One oddity is Redis's. What can match nothing in several ways does so in only one of them, and
+/// that one can have a condition: `(^)?b` finds a `b` at the start only, since the group can match
+/// nothing by itself. `empty` and `filled` compile those two halves of an expression.
+namespace pulse.regex
+
+/// Why a pattern is refused.
+@derive(Copy)
+pub enum Refused {
+    Paren
+    Bracket
+    Brace
+    Bounds
+    Repeat
+    Escape
+    Class
+    Collating
+    Range
+    TooMany
+    Reference
+    Invalid
+    TooLarge
+}
+
+pub fn Refused.text(r: Refused) -> [u8] {
+    match r {
+        .Paren => b"Missing ')'",
+        .Bracket => b"Missing ']'",
+        .Brace => b"Missing '}'",
+        .Bounds => b"Invalid contents of {}",
+        .Repeat => b"Invalid use of repetition operators",
+        .Escape => b"Trailing backslash",
+        .Class => b"Unknown character class name",
+        .Collating => b"Unknown collating element",
+        .Range => b"Invalid character range",
+        .TooMany => b"Maximum repetition in {} larger than 255",
+        .Reference => b"Invalid back reference",
+        .Invalid => b"Invalid regexp",
+        .TooLarge => b"Out of memory",
+    }
+}
+
+@derive(Copy)
+pub struct Bad { pub why: Refused }
+
+/// The most instructions a program has, and how deep groups go.
+priv const PROGRAM: u64 = 20_000
+priv const DEPTH: u64 = 500
+/// When this many places are remembered, `find` starts to collect them again.
+priv const REMEMBER: u64 = 300_000
+priv const STATES: u64 = 256
+/// Bytes, and the end of the text.
+priv const COLUMNS: u64 = 257
+priv const END: u64 = 256
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+@derive(Copy)
+priv enum Kind {
+    /// Matches nothing, always.
+    Nothing
+    /// One byte of set `lo`.
+    Set
+    /// A condition, `lo`, on the place in the text.
+    Cond
+    /// All of `kids`, one after the other.
+    Chain
+    /// One of `kids`.
+    Either
+    /// The only kid, from `lo` to `hi` times.
+    Repeat
+}
+
+priv struct Node {
+    kind: Kind
+    kids: Vec<u32> = []
+    lo: u32 = 0
+    hi: u32 = 0
+    /// Whether it can match nothing.
+    nullable: bool = false
+}
+
+/// `hi` of a repetition without a limit.
+priv const FOREVER: u32 = 256
+
+/// The conditions: start and end of the text.
+priv const START: u32 = 0
+priv const FINISH: u32 = 1
+/// `\b`, `\B`, `\<` and `\>`.
+priv const EDGE: u32 = 4
+priv const NO_EDGE: u32 = 5
+priv const WORD_START: u32 = 6
+priv const WORD_FINISH: u32 = 7
+
+/// Which bytes are in a set.
+@derive(Copy)
+priv struct Bytes256 { w: [u64; 4] }
+
+priv fn Bytes256.none() -> Bytes256 { Bytes256 { w: [0u64, 0, 0, 0] } }
+priv fn Bytes256.add(mut s: Bytes256, c: u64) { s.w[c >> 6] |= 1u64 << (c & 63) }
+@inline(always)
+priv fn Bytes256.has(s: Bytes256, c: u64) -> bool { s.w[c >> 6] >> (c & 63) & 1 == 1 }
+priv fn Bytes256.flip(mut s: Bytes256) { for i in 0u64..4 { s.w[i] = s.w[i] ^ std.u64.MAX } }
+/// Adds the other case of each letter.
+priv fn Bytes256.fold(mut s: Bytes256) {
+    for low in 97u64..123 {
+        let high = low - 32
+        if s.has(low) || s.has(high) { s.add(low); s.add(high) }
+    }
+}
+
+@derive(Copy)
+priv struct Flags {
+    nocase: bool
+    /// `n`: `.` doesn't match a newline. `^` and `$` stay what they are.
+    lines: bool = false
+}
+
+priv struct Reader {
+    d: Vec<u8>
+    i: u64 = 0
+    nodes: Vec<Node> = []
+    sets: Vec<Bytes256> = []
+    /// How many groups are open, and how many calls of `either`.
+    depth: u64 = 0
+    nested: u64 = 0
+    flags: Flags
+    /// How many groups there are, and the highest number a reference has, plus one.
+    groups: u64 = 0
+    refers: u64 = 0
+}
+
+priv fn Reader.more(r: Reader) -> bool { r.i < r.d.len() }
+/// The byte `k` places on, or 256 behind the end.
+priv fn Reader.peek(r: Reader, k: u64) -> u64 { if r.i + k < r.d.len() { r.d[r.i + k].to_u64() } else { 256 } }
+/// Whether byte `c` is `k` places on.
+priv fn Reader.sees(r: Reader, k: u64, c: u8) -> bool { r.i + k < r.d.len() && r.d[r.i + k] == c }
+priv fn Reader.node(mut r: Reader, move n: Node) -> u32 { r.nodes.push(move n); (r.nodes.len() - 1).to_u32() }
+
+priv fn Reader.set(mut r: Reader, s: Bytes256) -> u32 {
+    let i: u64 = 0
+    // Patterns have few different sets.
+    while i < r.sets.len() && !(r.sets[i].w == s.w) { i += 1 }
+    if i == r.sets.len() { r.sets.push(s) }
+    r.node(Node { kind: .Set, lo: i.to_u32() })
+}
+
+priv fn Reader.byte(mut r: Reader, c: u64) -> u32 {
+    let s = Bytes256.none()
+    s.add(c)
+    if r.flags.nocase { s.fold() }
+    r.set(s)
+}
+
+/// Alternatives up to the end or the `)` that closes the group.
+priv fn Reader.either(mut r: Reader) -> u32 fails { Bad } {
+    let kids: Vec<u32> = [r.chain()?]
+    while r.sees(0, '|') { r.i += 1; kids.push(r.chain()?) }
+    if kids.len() == 1 { return kids[0] }
+    let nullable = false
+    for k in kids { if r.nodes[k].nullable { nullable = true } }
+    r.node(Node { kind: .Either, kids: move kids, nullable })
+}
+
+priv fn Reader.chain(mut r: Reader) -> u32 fails { Bad } {
+    let kids: Vec<u32> = []
+    let nullable = true
+    while r.more() {
+        let c = r.d[r.i]
+        if c == '|' || c == ')' && r.depth > 0 { break }
+        let first = kids.len()
+        r.atom(mut kids)?
+        // Only what comes last is repeated.
+        if kids.len() == first { kids.push(r.node(Node { kind: .Nothing, nullable: true })) }
+        let last = kids.len() - 1
+        let again = r.repeats(kids[last])?
+        kids[last] = again
+        for k in first..kids.len() { if !r.nodes[kids[k]].nullable { nullable = false } }
+    }
+    if kids.len() == 1 { return kids[0] }
+    r.node(Node { kind: if kids.len() == 0 { .Nothing } else { .Chain }, kids: move kids, nullable })
+}
+
+/// The repetitions behind node `x`.
+priv fn Reader.repeats(mut r: Reader, x: u32) -> u32 fails { Bad } {
+    let n = x
+    while r.more() {
+        let c = r.d[r.i]
+        let (lo, hi) = (0u32, FOREVER)
+        if c == '{' {
+            r.i += 1
+            let b = r.bounds()?
+            lo = b.0
+            hi = b.1
+        } else if c == '*' || c == '+' || c == '?' {
+            r.i += 1
+            if c == '+' { lo = 1 }
+            if c == '?' { hi = 1 }
+        } else { break }
+        let nullable = lo == 0 || r.nodes[n].nullable
+        n = r.node(Node { kind: .Repeat, kids: [n], lo, hi, nullable })
+        // One that matches as little as it can finds the same texts.
+        if r.sees(0, '?') { r.i += 1 } else if r.sees(0, '*') || r.sees(0, '+') { fail Bad { why: .Repeat } }
+    }
+    n
+}
+
+/// A number, or `.None` if there is none.
+priv fn Reader.number(mut r: Reader) -> Option<u32> {
+    let from = r.i
+    let n: u32 = 0
+    while r.more() && r.d[r.i] >= '0' && r.d[r.i] <= '9' {
+        n = pulse.cmd.least(n.to_u64() * 10 + (r.d[r.i] - '0').to_u64(), 100_000).to_u32()
+        r.i += 1
+    }
+    if r.i == from { .None } else { .Some(n) }
+}
+
+/// What follows a `{`. Redis also takes the numbers of mistakes that a match may have, which don't
+/// work well there, so they are refused.
+priv fn Reader.bounds(mut r: Reader) -> (u32, u32) fails { Bad } {
+    let min = r.number()
+    let max = min
+    if r.sees(0, ',') { r.i += 1; max = r.number(); if max is .None { max = .Some(FOREVER) } }
+    if !r.more() { fail Bad { why: .Brace } }
+    let (lo, hi) = (min ?? 0, max ?? 0)
+    if hi < lo && max is .Some(_) { fail Bad { why: .Bounds } }
+    if lo > 255 || hi > FOREVER { fail Bad { why: .TooMany } }
+    if min is .None && max is .None { fail Bad { why: .Bounds } }
+    while r.sees(0, ' ') { r.i += 1 }
+    if !r.sees(0, '}') { fail Bad { why: .Bounds } }
+    r.i += 1
+    (lo, hi)
+}
+
+/// Adds the next thing to `kids`, or nothing when a repetition stands there without one.
+priv fn Reader.atom(mut r: Reader, mut kids: Vec<u32>) fails { Bad } {
+    let c = r.d[r.i]
+    if c == '*' || c == '+' || c == '?' || c == '{' { return }
+    r.i += 1
+    let n = match c {
+        '(' => r.group()?,
+        '[' => r.brackets()?,
+        '.' => {
+            let s = Bytes256.none()
+            s.flip()
+            if r.flags.lines { s.w[0] &= std.u64.MAX ^ 1u64 << 10 }
+            r.set(s)
+        },
+        '^' => r.cond(START),
+        '$' => r.cond(FINISH),
+        '\\' => { r.escape(mut kids)?; return },
+        _ => r.byte(c.to_u64()),
+    }
+    kids.push(n)
+}
+
+priv fn Reader.cond(mut r: Reader, which: u32) -> u32 { r.node(Node { kind: .Cond, lo: which, nullable: true }) }
+
+priv fn Reader.nest(mut r: Reader) fails { Bad } {
+    r.nested += 1
+    if r.nested > DEPTH { fail Bad { why: .TooLarge } }
+}
+
+/// What follows a `(`.
+priv fn Reader.group(mut r: Reader) -> u32 fails { Bad } {
+    let before = r.flags
+    if r.sees(0, '?') {
+        r.i += 1
+        let on = true
+        loop {
+            let c = r.peek(0)
+            r.i += 1
+            match c {
+                58 => break,
+                // `)`: the flags hold for the rest of the group around it, which is an expression of
+                // its own: `a(?i)b|c` is `a(?i:b|c)`.
+                41 => {
+                    r.nest()?
+                    let n = r.either()?
+                    r.nested -= 1
+                    return n
+                },
+                105 => r.flags.nocase = on,
+                110 => r.flags.lines = on,
+                // `r` and `U` change which match is found, not whether.
+                114 | 85 => {},
+                45 => on = false,
+                35 => {
+                    while r.more() && r.d[r.i] != ')' { r.i += 1 }
+                    if !r.more() { fail Bad { why: .Invalid } }
+                },
+                _ => fail Bad { why: .Invalid },
+            }
+        }
+    } else { r.groups += 1 }
+    r.nest()?
+    r.depth += 1
+    let n = r.either()?
+    if !r.more() { fail Bad { why: .Paren } }
+    r.i += 1
+    r.depth -= 1
+    r.nested -= 1
+    r.flags = before
+    n
+}
+
+/// The bytes of a class such as `alpha`.
+priv fn class_of(name: [u8]) -> Option<Bytes256> {
+    let s = Bytes256.none()
+    for c in 0u64..128 {
+        let upper = c >= 65 && c <= 90
+        let lower = c >= 97 && c <= 122
+        let digit = c >= 48 && c <= 57
+        let graph = c > 32 && c < 127
+        let yes = if name.eq(b"alnum") { upper || lower || digit } else if name.eq(b"alpha") { upper || lower } else if name.eq(b"cntrl") { c < 32 || c == 127 }
+            else if name.eq(b"digit") { digit } else if name.eq(b"graph") { graph } else if name.eq(b"lower") { lower } else if name.eq(b"print") { graph || c == 32 }
+            else if name.eq(b"punct") { graph && !upper && !lower && !digit } else if name.eq(b"space") { c == 32 || c >= 9 && c <= 13 } else if name.eq(b"upper") { upper }
+            else if name.eq(b"xdigit") { digit || c >= 65 && c <= 70 || c >= 97 && c <= 102 } else { return .None }
+        if yes { s.add(c) }
+    }
+    .Some(s)
+}
+
+/// What follows a `[`.
+priv fn Reader.brackets(mut r: Reader) -> u32 fails { Bad } {
+    let s = Bytes256.none()
+    let not = r.sees(0, '^')
+    if not { r.i += 1 }
+    let first = true
+    loop {
+        if !r.more() { fail Bad { why: .Bracket } }
+        let c = r.d[r.i].to_u64()
+        if r.sees(0, ']') && !first { r.i += 1; break }
+        first = false
+        if r.sees(0, '[') && (r.sees(1, '.') || r.sees(1, '=')) { fail Bad { why: .Collating } }
+        if r.sees(0, '[') && r.sees(1, ':') {
+            let from = r.i + 2
+            let to = from
+            while to < r.d.len() && r.d[to] != ':' { to += 1 }
+            if to == r.d.len() { fail Bad { why: .Class } }
+            let more = class_of(r.d.view_of()[from..to]) ?? fail Bad { why: .Class }
+            for k in 0u64..4 { s.w[k] |= more.w[k] }
+            r.i = to + 1
+            if r.sees(0, ']') { r.i += 1 } else { fail Bad { why: .Class } }
+            if r.sees(0, '-') && !r.sees(1, ']') { fail Bad { why: .Range } }
+            continue
+        }
+        r.i += 1
+        let last = c
+        if r.sees(0, '-') && !r.sees(1, ']') && r.peek(1) != 256 {
+            last = r.peek(1)
+            r.i += 2
+            if last < c { fail Bad { why: .Range } }
+            if r.sees(0, '-') && !r.sees(1, ']') { fail Bad { why: .Range } }
+        }
+        for x in c..last + 1 { s.add(x) }
+    }
+    if r.flags.nocase { s.fold() }
+    if not { s.flip() }
+    r.set(s)
+}
+
+priv fn hex(c: u64) -> Option<u64> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    let low = c | 32
+    if c < 256 && low >= 97 && low <= 102 { .Some(low - 87) } else { .None }
+}
+
+/// What follows a backslash.
+priv fn Reader.escape(mut r: Reader, mut kids: Vec<u32>) fails { Bad } {
+    if !r.more() { fail Bad { why: .Escape } }
+    let c = r.d[r.i]
+    r.i += 1
+    let n = match c {
+        'w' | 'W' | 's' | 'S' | 'd' | 'D' => {
+            let s = class_of(if c | 32 == 'w' { b"alnum" } else if c | 32 == 's' { b"space" } else { b"digit" }) ?? Bytes256.none()
+            if c | 32 == 'w' { s.add(95) }
+            if c < 'a' { s.flip() }
+            r.set(s)
+        },
+        'b' => r.cond(EDGE),
+        'B' => r.cond(NO_EDGE),
+        '<' => r.cond(WORD_START),
+        '>' => r.cond(WORD_FINISH),
+        't' => r.byte(9),
+        'n' => r.byte(10),
+        'r' => r.byte(13),
+        'f' => r.byte(12),
+        'a' => r.byte(7),
+        'e' => r.byte(27),
+        'x' => {
+            let v: u64 = 0
+            if r.sees(0, '{') {
+                r.i += 1
+                while r.more() && r.d[r.i] != '}' {
+                    v = pulse.cmd.least(v * 16 + (hex(r.peek(0)) ?? fail Bad { why: .Brace }), 256)
+                    r.i += 1
+                }
+                if !r.more() { fail Bad { why: .Brace } }
+                r.i += 1
+            } else {
+                for _ in 0u64..2 { if hex(r.peek(0)) is .Some(h) { v = v * 16 + h; r.i += 1 } else { break } }
+            }
+            if v < 256 { r.byte(v) } else { r.set(Bytes256.none()) }
+        },
+        'Q' => {
+            // With nothing behind it, Redis takes the zero byte at the end of the pattern.
+            if !r.more() { kids.push(r.byte(0)); return }
+            while r.more() && !(r.d[r.i] == '\\' && r.sees(1, 'E')) { kids.push(r.byte(r.peek(0))); r.i += 1 }
+            // A repetition behind the `\E` repeats nothing.
+            if r.more() { r.i += 2; kids.push(r.node(Node { kind: .Nothing, nullable: true })) }
+            return
+        },
+        _ if c >= '0' && c <= '9' => { r.refers = pulse.cmd.most(r.refers, (c - '0').to_u64() + 1); r.node(Node { kind: .Nothing, nullable: true }) },
+        _ => r.byte(c.to_u64()),
+    }
+    kids.push(n)
+}
+
+// ---------------------------------------------------------------------------
+// The program
+
+@derive(Copy)
+priv enum Op {
+    Fail
+    Match
+    /// Goes on at both `a` and `b`.
+    Split
+    /// Goes on at `a` if condition `b` holds.
+    Cond
+    /// Goes on at `a` behind a byte of set `b`.
+    Set
+}
+
+@derive(Copy)
+priv struct Inst {
+    op: Op
+    a: u32 = 0
+    b: u32 = 0
+}
+
+/// The place of the instruction that fails.
+priv const DEAD: u32 = 0
+
+/// A set of places the program could be at, each behind a byte that matched, and what that byte was.
+priv struct State {
+    at: Vec<u32>
+    before: u32
+}
+
+/// What came before: nothing, a byte of a word or another byte.
+priv const AT_START: u32 = 0
+priv const WORD: u32 = 1
+priv const OTHER: u32 = 2
+
+pub struct Regex {
+    code: Vec<Inst> = []
+    sets: Vec<Bytes256> = []
+    start: u32 = 0
+    /// Whether the pattern has a reference to a group, which nothing here can match.
+    pub refers: bool = false
+    states: Vec<State> = []
+    /// For each state and byte: 0 for not known yet, 1 for a match, or the state it leads to plus 2.
+    moves: Vec<u32> = []
+    remembered: u64 = 0
+    /// The `round` in which each instruction was last seen behind the byte, and then for before it.
+    seen: Vec<u32> = []
+    round: u32 = 0
+    stack: Vec<u32> = []
+}
+
+pub fn compile(pattern: [u8], nocase: bool) -> Regex fails { Bad } {
+    let d: Vec<u8> = Vec.with_capacity(pattern.len())
+    d.push_bytes(pattern)
+    let r = Reader { d: move d, flags: Flags { nocase } }
+    let top = r.either()?
+    if r.refers > r.groups + 1 { fail Bad { why: .Reference } }
+    let x = Regex { code: [Inst { op: .Fail }, Inst { op: .Match }], refers: r.refers > 0 }
+    x.start = x.whole(r.nodes, top, 1)?
+    x.sets = move r.sets
+    x.seen = Vec.filled(x.code.len() * 2, 0u32)
+    x
+}
+
+priv fn Regex.put(mut x: Regex, i: Inst) -> u32 fails { Bad } {
+    if x.code.len() >= PROGRAM { fail Bad { why: .TooLarge } }
+    x.code.push(i)
+    (x.code.len() - 1).to_u32()
+}
+
+priv fn Regex.split(mut x: Regex, a: u32, b: u32) -> u32 fails { Bad } {
+    if a == DEAD || a == b { return b }
+    if b == DEAD { return a }
+    x.put(Inst { op: .Split, a, b })?
+}
+
+/// Compiles all of node `n`, going on at `next`, and returns where it begins.
+priv fn Regex.whole(mut x: Regex, nodes: Vec<Node>, n: u32, next: u32) -> u32 fails { Bad } {
+    let some = x.filled(nodes, n, next)?
+    if !nodes[n].nullable { return some }
+    let none = x.empty(nodes, n, next)?
+    x.split(some, none)?
+}
+
+/// Compiles the way in which node `n` matches nothing.
+priv fn Regex.empty(mut x: Regex, nodes: Vec<Node>, n: u32, next: u32) -> u32 fails { Bad } {
+    let node = nodes[n]
+    match node.kind {
+        .Nothing => next,
+        .Set => DEAD,
+        .Cond => x.put(Inst { op: .Cond, a: next, b: node.lo })?,
+        .Chain => {
+            let to = next
+            for i in 0..node.kids.len() { to = x.empty(nodes, node.kids[node.kids.len() - 1 - i], to)? }
+            to
+        },
+        .Either => {
+            for k in node.kids { if nodes[k].nullable { return x.empty(nodes, k, next)? } }
+            DEAD
+        },
+        .Repeat => if nodes[node.kids[0]].nullable && node.hi > 0 { x.empty(nodes, node.kids[0], next)? } else { next },
+    }
+}
+
+/// Compiles the ways in which node `n` matches at least one byte.
+priv fn Regex.filled(mut x: Regex, nodes: Vec<Node>, n: u32, next: u32) -> u32 fails { Bad } {
+    let node = nodes[n]
+    match node.kind {
+        .Nothing | .Cond => DEAD,
+        .Set => x.put(Inst { op: .Set, a: next, b: node.lo })?,
+        .Either => {
+            let to = DEAD
+            for i in 0..node.kids.len() {
+                let one = x.filled(nodes, node.kids[node.kids.len() - 1 - i], next)?
+                to = x.split(one, to)?
+            }
+            to
+        },
+        .Chain => {
+            // Where to go on when a byte has matched, and when none has.
+            let after = next
+            let before = DEAD
+            for i in 0..node.kids.len() {
+                let to = x.link(nodes, node.kids[node.kids.len() - 1 - i], after, before)?
+                after = to.0
+                before = to.1
+            }
+            before
+        },
+        .Repeat => {
+            let k = node.kids[0]
+            let after = next
+            let before = DEAD
+            if node.hi == FOREVER {
+                let again = x.put(Inst { op: .Split, a: DEAD, b: next })?
+                before = x.filled(nodes, k, again)?
+                x.code[again].a = before
+                after = again
+            } else {
+                for _ in node.lo..node.hi {
+                    before = x.filled(nodes, k, after)?
+                    after = x.split(before, next)?
+                }
+            }
+            for _ in 0..node.lo {
+                let to = x.link(nodes, k, after, before)?
+                after = to.0
+                before = to.1
+            }
+            before
+        },
+    }
+}
+
+/// Puts node `k` before what begins at `after` and `before`, for the two cases that a byte has matched
+/// and that none has.
+priv fn Regex.link(mut x: Regex, nodes: Vec<Node>, k: u32, after: u32, before: u32) -> (u32, u32) fails { Bad } {
+    let some = x.filled(nodes, k, after)?
+    if !nodes[k].nullable { return (some, some) }
+    let one = x.empty(nodes, k, after)?
+    let other = if before == DEAD { DEAD } else { x.empty(nodes, k, before)? }
+    (x.split(some, one)?, x.split(some, other)?)
+}
+
+// ---------------------------------------------------------------------------
+// Running it
+
+priv fn is_word(c: u64) -> bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c == 95 || c >= 97 && c <= 122 }
+
+/// Whether condition `which` holds between what came before and byte `next`.
+priv fn holds(which: u32, before: u32, next: u64) -> bool {
+    let left = before == WORD
+    let right = is_word(next)
+    // Redis takes the start, the end and a zero byte for edges of a word whatever is beside them.
+    let edge = before == AT_START || next == END || next == 0 || left != right
+    match which {
+        START => before == AT_START,
+        FINISH => next == END,
+        EDGE => edge,
+        NO_EDGE => !edge,
+        WORD_START => !left && right,
+        _ => left && !right,
+    }
+}
+
+/// Whether `text` has a match. `room` is how many steps this may take and goes down by them, though not
+/// for bytes with a known effect. `.None` when it is used up.
+pub fn Regex.find(mut x: Regex, text: [u8], mut room: u64) -> Option<bool> {
+    if x.states.len() == 0 { x.forget() }
+    let s: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let to = x.moves[s * COLUMNS + text[i].to_u64()]
+        if to < 2 {
+            if to == 1 { return .Some(true) }
+            to = x.step(s, text[i].to_u64(), mut room) ?? return .None
+            if to == 1 { return .Some(true) }
+        }
+        s = (to - 2).to_u64()
+        i += 1
+    }
+    let to = x.moves[s * COLUMNS + END]
+    if to == 0 { to = x.step(s, END, mut room) ?? return .None }
+    .Some(to == 1)
+}
+
+/// Starts to collect states again, with the first one.
+priv fn Regex.forget(mut x: Regex) {
+    x.states = [State { at: [x.start], before: AT_START }]
+    x.moves = Vec.filled(COLUMNS, 0u32)
+    x.remembered = 1
+}
+
+/// Finds out where byte `c` leads from state `s`, as `moves` has it.
+@cold
+priv fn Regex.step(mut x: Regex, s: u64, c: u64, mut room: u64) -> Option<u32> {
+    let before = x.states[s].before
+    x.stack.clear()
+    x.stack.append_copy(x.states[s].at)
+    if x.round == std.u32.MAX { x.round = 0; x.seen = Vec.filled(x.code.len() * 2, 0u32) }
+    x.round += 1
+    let next: Vec<u32> = [x.start]
+    x.seen[x.start] = x.round
+    let half = x.code.len()
+    let found = false
+    while x.stack.try_pop() is .Some(p) {
+        if x.seen[half + p.to_u64()] == x.round { continue }
+        x.seen[half + p.to_u64()] = x.round
+        if room == 0 { return .None }
+        room -= 1
+        let i = x.code[p]
+        match i.op {
+            .Fail => {},
+            .Match => { found = true; break },
+            .Split => { x.stack.push(i.b); x.stack.push(i.a) },
+            .Cond => if holds(i.b, before, c) { x.stack.push(i.a) },
+            .Set => if c != END && x.sets[i.b].has(c) && x.seen[i.a] != x.round { x.seen[i.a] = x.round; next.push(i.a) },
+        }
+    }
+    if found || c == END {
+        // At the end there is nowhere to go, so any state will do.
+        let to: u32 = if found { 1 } else { 2 }
+        x.moves[s * COLUMNS + c] = to
+        return .Some(to)
+    }
+    next.sort_unstable()
+    let kind = if is_word(c) { WORD } else { OTHER }
+    let t: u64 = 0
+    while t < x.states.len() && !(x.states[t].before == kind && x.states[t].at.len() == next.len() && x.states[t].at == next) { t += 1 }
+    room = room.saturating_sub(t)
+    if t == x.states.len() {
+        let full = t >= STATES || x.remembered + next.len() > REMEMBER
+        if full { x.forget(); t = 1 }
+        x.remembered += next.len()
+        x.states.push(State { at: move next, before: kind })
+        x.moves.append_move(Vec.filled(COLUMNS, 0u32))
+        if full { return .Some(3) }
+    }
+    x.moves[s * COLUMNS + c] = t.to_u32() + 2
+    .Some(t.to_u32() + 2)
+}

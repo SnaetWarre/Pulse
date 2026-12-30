@@ -24,8 +24,8 @@ const HELP: [str; 17] = [
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> pulse.cmd.Action {
     match id {
         pulse.table.C_BACKUP_HELP => pulse.cmd.reply_lines(mut out, HELP[..]),
-        pulse.table.C_BACKUP_STATUS => status(ctx, ses, mut out),
-        pulse.table.C_BACKUP_LIST => list(ctx, mut out),
+        pulse.table.C_BACKUP_STATUS => status(mut ctx, ses, mut out),
+        pulse.table.C_BACKUP_LIST => list(mut ctx, mut out),
         pulse.table.C_BACKUP_START => { pulse.files.wish(mut ctx, id, .Disk(.BackupStart), mut out); pulse.cmd.Action.Continue },
         pulse.table.C_BACKUP_SEAL => { pulse.files.wish(mut ctx, id, .Disk(.BackupSeal), mut out); pulse.cmd.Action.Continue },
         pulse.table.C_BACKUP_ABORT => { pulse.files.wish(mut ctx, id, .Disk(.BackupAbort), mut out); pulse.cmd.Action.Continue },
@@ -35,8 +35,9 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     .Continue
 }
 
-fn status(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let s = ctx.backup
+fn status(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.backup.ensure(mut ctx)
+    let s = ctx.backup[0]
     pulse.resp.map(mut out, ses.resp, 4)
     pulse.resp.bulk_str(mut out, "state")
     pulse.resp.bulk_str(mut out, s.name())
@@ -49,8 +50,9 @@ fn status(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) 
     .Continue
 }
 
-fn list(ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let paths = ctx.backup.listed()
+fn list(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.backup.ensure(mut ctx)
+    let paths = ctx.backup[0].listed()
     pulse.resp.array(mut out, paths.len())
     for path in paths { pulse.resp.bulk_str(mut out, path) }
     .Continue

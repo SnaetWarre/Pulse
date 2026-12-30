@@ -529,12 +529,10 @@ priv fn prove(w: World, move name: str) needs { std.test.Asserts } {
     spec.liveness(space, .{ name })
 }
 
-@timeout(ms: 60000)
 test "one client connection: safe in every state, and it always settles" {
     prove(World {}, "connection")
 }
 
-@timeout(ms: 60000)
 test "one client connection: the same when one turn runs several commands" {
     prove(World { lim: Limits { output: 6, recv: 16, run: 16, input: 16 }, in_cap: 16 }, "pipeline")
 }

@@ -103,7 +103,7 @@ const REWRITE_RETRY_MS: i64 = 60_000
 pub fn configure(mut ctx: pulse.ctx.Ctx) {
     let numbers: Vec<u64> = []
     for w in (ctx.config_get(b"save") ?? "").split(" ") {
-        if pulse.cmd.parse_int(std.bytes.of_str(w)) is .Some(n) { numbers.push(n.to_u64()) }
+        if pulse.cmd.parse_int(std.bytes.of_str(w)) is .Some(n) && n >= 0 { numbers.push(n.to_u64()) }
     }
     ctx.save.rules = []
     for i in 0..numbers.len() / 2 { ctx.save.rules.push((numbers[i * 2], numbers[i * 2 + 1])) }
@@ -301,8 +301,8 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
         .None => {
             pulse.aof.Aof.close(move a)
             ctx.aof_on = false
-            ctx.db.journaling = ctx.backup.capturing()
-            if ctx.backup.capturing() { ctx.backup.own_journal = true }
+            ctx.db.journaling = pulse.backup.capturing(ctx)
+            if pulse.backup.capturing(ctx) { pulse.backup.adopt_journal(mut ctx) }
             ctx.db.journal.clear(); ctx.db.journal_epoch += 1
             ctx.save.log_whole = false
             ctx.save.log_size = 0
@@ -397,11 +397,7 @@ fn reload(mut ctx: pulse.ctx.Ctx, save: bool, flush: bool, merge: bool) -> Optio
         ctx.db.flush_all()
     }
     // The log doesn't say how the keys came to be what they are now.
-    if logging && !(save && flush) {
-        ctx.db.journal.clear(); ctx.db.journal_epoch += 1
-        if ctx.save.aof_error.len() > 0 { aof_ok(mut ctx) }
-        ctx.save.want_rewrite = true
-    }
+    // DEBUG RELOAD leaves the append-only file as it is, as Redis does.
     try {
         if pulse.snapshot.load_file(mut ctx, path, ctx.now_ms, merge)? is .Some(l) { ctx.save.loaded = l }
     } catch {
@@ -503,9 +499,9 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.proce
 
 /// Whether the `save` rules ask for a snapshot now.
 fn due(ctx: pulse.ctx.Ctx) -> bool {
-    if !ctx.save.saves.ok && ctx.now_ms - ctx.save.saves.tried_ms < RETRY_MS { return false }
+    if !ctx.save.saves.ok && ctx.now_ms.saturating_sub(ctx.save.saves.tried_ms) < RETRY_MS { return false }
     for (seconds, changes) in ctx.save.rules {
-        if ctx.dirty >= changes && ctx.dirty > 0 && (ctx.now_ms - ctx.save.last_ms) / 1000 > seconds.to_i64() { return true }
+        if ctx.dirty >= changes && ctx.dirty > 0 && ctx.now_ms.saturating_sub(ctx.save.last_ms) / 1000 > seconds.to_i64() { return true }
     }
     false
 }
@@ -514,8 +510,8 @@ fn due(ctx: pulse.ctx.Ctx) -> bool {
 fn grown(ctx: pulse.ctx.Ctx) -> bool {
     let s = ctx.save
     if !s.log_whole || s.grow_percent == 0 || s.log_size <= s.grow_min { return false }
-    let waits = REWRITE_RETRY_MS * pulse.cmd.least(s.rewrites.failures, 60).to_i64()
-    if ctx.now_ms - s.rewrites.tried_ms < waits { return false }
+    let waits = REWRITE_RETRY_MS.saturating_mul(pulse.cmd.least(s.rewrites.failures, 60).to_i64())
+    if ctx.now_ms.saturating_sub(s.rewrites.tried_ms) < waits { return false }
     let base = if s.log_base == 0 { 1 } else { s.log_base }
     (s.log_size.saturating_sub(base)).saturating_mul(100) / base >= s.grow_percent
 }
@@ -536,7 +532,7 @@ fn watch(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.
     child.let_go()
     let .Some(w) = std.mem.take(mut ctx.save.work) else { return }
     let r = if job == .Save { ctx.save.saves } else { ctx.save.rewrites }
-    r.seconds = (ctx.now_ms - w.since_ms) / 1000
+    r.seconds = ctx.now_ms.saturating_sub(w.since_ms) / 1000
     r.own = w.own
     if !ok {
         std.sys.Fs.remove(w.temp) ?? ()

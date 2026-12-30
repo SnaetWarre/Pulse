@@ -284,7 +284,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     let db = pulse.db.Db.new(key)
     db.databases = cfg.databases
 
-    let ctx = pulse.ctx.Ctx.new(move db, std.sys.Clock.wall().ns / 1_000_000)
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000
+    let ctx = pulse.ctx.Ctx.new(move db, start_ms)
+    ctx.lua_gc_stress = cfg.gc_stress
     ctx.aof_on = cfg.aof is .Some(_)
     if cfg.aof is .Some(path) {
         ctx.aof_path = path.clone()
@@ -366,7 +368,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
 
     while true {
         if ctx.ears_news { watch_ears(mut poll, mut ctx) }
-        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.save.adding() { .Some(0) } else { next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.save.busy(ctx.dirty) || ctx.backup.busy() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
+        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.save.adding() || ctx.scripts.busy { .Some(0) } else { next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.save.busy(ctx.dirty) || pulse.backup.busy(ctx) { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -381,11 +383,11 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
         send_list.clear()
         closed_batch.clear()
 
-        if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
+        if !ctx.scripts.busy && (ctx.evicting || now_ns >= next_sweep) { ctx.tend_memory() }
         let tick = now_ns >= next_sweep
         if tick {
             ctx.process.refresh()
-            let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
+            let behind = ctx.pause_until_ms == 0 && !ctx.scripts.busy && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
             next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             retry_ears(mut ctx)
             pulse.bounds.tend(mut ctx)
@@ -394,6 +396,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
 
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut send_list, now_ms, lim)
+        keep_on(mut ctx, mut conns, mut send_list, now_ms, lim)
         pulse.repl.tend(mut ctx)
         repl_ensure_link_conn(mut ctx, mut conns)
         for i in 0..ready.len() {
@@ -456,12 +459,13 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
                 if ctx.db.news { settle(mut ctx, mut conns, mut send_list, idx, now_ms, lim) }
                 if !keep {
                     if is_link { pulse.repl.link_closed(mut ctx, now_ms) }
-                    ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
+                    leave(mut ctx, mut conns[idx])
                     close_registered(mut poll, fd)
                     closed_batch.push(fd)
-                    let was_link = conns[idx].link == 1
+                    let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
                     conns[idx] = conn_dead()
-                    if !was_link { client_count -= 1 }
+                    if big { let _ = std.mem.trim_heap() }
+                    if !is_link { client_count -= 1 }
                 } else if is_link {
                     queue_send(mut send_list, mut conns[idx])
                 }
@@ -477,8 +481,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             break
         }
 
-        if ctx.aof.is_some() || ctx.backup.capturing() {
-            append_aof(mut ctx)
+        if ctx.aof.is_some() || pulse.backup.capturing(ctx) {
+            append_aof(mut ctx)?
         }
         let sync_now = ctx.aof.is_some() && (ctx.save.sync_always || ctx.sync_first || !ctx.save.sync_never && now_ns >= next_sync)
         if sync_now {
@@ -503,17 +507,19 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             if !ok {
                 let was_link = conns[idx].link == 1
                 if was_link { pulse.repl.link_closed(mut ctx, now_ms) }
-                ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
+                let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
+                leave(mut ctx, mut conns[idx])
                 close_registered(mut poll, fd)
                 closed_batch.push(fd)
                 conns[idx] = conn_dead()
+                if big { let _ = std.mem.trim_heap() }
                 if !was_link { client_count -= 1 }
             }
         }
     }
 
-    if ctx.aof.is_some() || ctx.backup.capturing() {
-        append_aof(mut ctx)
+    if ctx.aof.is_some() || pulse.backup.capturing(ctx) {
+        append_aof(mut ctx)?
         if ctx.aof.is_some() { sync_aof(mut ctx)? }
     }
     pulse.repl.shutdown(mut ctx)
@@ -539,6 +545,7 @@ priv fn load(cfg: pulse.config.Start, mut ctx: pulse.ctx.Ctx) -> Option<pulse.ao
     ctx.db.loaded_ms = now
     let (a, lost) = pulse.aof.Aof.open(ctx.aof_path, mut ctx.db, cfg.values)?
     errdefer pulse.aof.Aof.close(a)
+    if ctx.db.loaded.try_pop() is .Some(s) { ctx.scripts = move s }
     if lost > 0 { std.sys.Stdio.eprintln("pulse: AOF had a cut-short tail of $lost bytes") }
     if a.end == 0 {
         // Without this the next save would replace the snapshot with nothing.
@@ -1035,7 +1042,7 @@ priv fn close_ctx_aof(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     close_aof(move aof)
 }
 
-priv fn append_aof(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+priv fn append_aof(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } fails { std.sys.IoError } {
     pulse.backup.tap(mut ctx)
     let held = std.mem.take(mut ctx.aof)
     let .Some(a) = held else { return }
@@ -1051,7 +1058,12 @@ priv fn append_aof(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     close_aof(move evicted)
     match outcome {
         .None => if had { pulse.save.aof_ok(mut ctx) },
-        .Some(err) => pulse.save.aof_failed(mut ctx, err),
+        .Some(err) => {
+            // When the reply waits for the log (appendfsync always, WAITAOF), a failed write must
+            // not be confirmed: stop before any reply of this turn goes out, as Redis does.
+            if ctx.save.sync_always || ctx.sync_first { fail err }
+            pulse.save.aof_failed(mut ctx, err)
+        },
     }
 }
 
@@ -1258,9 +1270,57 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
     }
 }
 
+/// Takes a client that is gone out of the registry. A script that it waits for goes on without it.
+priv fn leave(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
+    ctx.remove_client(c.session.slot, c.session.id)
+    if !ctx.scripts.busy || ctx.scripts.owner != c.session.id { return }
+    let ses = std.mem.replace(mut c.session, pulse.ctx.Session.new())
+    ses.slot = 0
+    ses.fd = -1
+    ses.tracking = false
+    ctx.scripts.orphan = .Some(move ses)
+    pulse.script.disown(mut ctx)
+}
+
+/// Lets the script that keeps everyone waiting go on for a moment.
+priv fn keep_on(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels, pulse.repl.Spawn } {
+    if !ctx.scripts.busy { return }
+    ctx.actor = ctx.scripts.owner
+    if std.mem.replace(mut ctx.scripts.orphan, .None) is .Some(s) {
+        let ses = move s
+        let sink = std.bytes.Bytes.new()
+        if !pulse.cmd.go_on(mut ctx, mut ses, now_ms, mut sink) {
+            ctx.scripts.orphan = .Some(move ses)
+            return
+        }
+        let _ = pulse.files.fulfil(mut ctx, 0, mut sink)
+        ctx.db.news = true
+        settle(mut ctx, mut conns, mut list, std.u64.MAX, now_ms, lim)
+        return
+    }
+    // Its connection may be about to close.
+    let .Some(i) = slot_of(conns, ctx.scripts.owner_fd, ctx.scripts.owner) else { return }
+    let before = conns[i].outbox.len()
+    if !pulse.cmd.go_on(mut ctx, mut conns[i].session, now_ms, mut conns[i].outbox) { return }
+    if conns[i].session.silent_wait { conns[i].outbox.truncate(before) }
+    if conns[i].session.loud.len() > 0 {
+        conns[i].outbox.push_bytes(conns[i].session.loud.view_of())
+        conns[i].session.loud = std.bytes.Bytes.new()
+    }
+    if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, conns[i].session.id, mut conns[i].outbox) { conns[i].closing = true }
+    ctx.unblock(mut conns[i].session)
+    queue_send(mut list, mut conns[i])
+    // What the script changed comes before the next command of its client.
+    conns[i].yielded = true
+    ctx.db.news = true
+    settle(mut ctx, mut conns, mut list, i, now_ms, lim)
+}
+
 /// Ends the waits whose time is up.
 priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels, pulse.repl.Spawn } {
     ctx.count_turn()
+    // Nothing happens to anyone while a script runs.
+    if ctx.scripts.busy { return }
     // What expired between two commands is nobody's doing.
     ctx.actor = 0
     ctx.drain_expired()
@@ -1304,7 +1364,7 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             deliver_pushes(mut ctx, mut conns, mut list, lim)
             run_orders(mut ctx, mut conns, mut list, mut served, now_ms)
             ctx.db.news = ctx.db.news || ctx.orders.len() > 0
-            while ctx.pop_ready() is .Some((fd, sid)) {
+            while !ctx.scripts.busy && ctx.pop_ready() is .Some((fd, sid)) {
                 // Nobody would get what a client that hung up is served.
                 let .Some(i) = slot_of(conns, fd, sid) else { continue }
                 if conns[i].eof { continue }
@@ -1318,7 +1378,7 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             if resumed is .Some(i) {
                 at = i
                 resumed = .None
-            } else if ctx.pop_postponed() is .Some((fd, sid)) {
+            } else if !ctx.scripts.busy && ctx.pop_postponed() is .Some((fd, sid)) {
                 // Each client a pause held back runs all it has sent before the next one does.
                 let .Some(i) = slot_of(conns, fd, sid) else { continue }
                 if conns[i].eof { continue }
@@ -1412,6 +1472,8 @@ priv fn drop_client(mut c: Conn) {
     c.dropped = true
     c.closing = true
     c.paused = false
+    let big = c.outbox.cap() > 16 * 1_048_576 || c.inbox.cap() > 16 * 1_048_576
     c.outbox = std.bytes.Bytes.new()
     c.out_at = 0
+    if big { let _ = std.mem.trim_heap() }
 }

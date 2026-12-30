@@ -44,7 +44,7 @@ fn measure(mut ctx: pulse.ctx.Ctx) -> Use {
     let used = held + ctx.db.other + journal
     let overhead = ctx.db.other + tables + journal
     Use {
-        used, peak: pulse.cmd.most(ctx.peak, used), startup: ctx.startup_bytes, clients: ctx.db.other.saturating_sub(ctx.startup_bytes), journal, tables, overhead
+        used, peak: pulse.cmd.most(ctx.peak, used), startup: ctx.startup_bytes, clients: ctx.db.other.saturating_sub(ctx.startup_bytes + ctx.scripts.text), journal, tables, overhead
         dataset: used - overhead, rss: std.perf.rss_bytes() ?? used
     }
 }
@@ -92,8 +92,21 @@ pub fn info(mut b: std.bytes.Bytes, mut ctx: pulse.ctx.Ctx) {
     field(mut b, "allocator_resident", m.rss)
     field(mut b, "allocator_muzzy", 0)
     both(mut b, "total_system_memory", ctx.process.memory)
-    b.push_str("used_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\n")
-    b.push_str("used_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_hash_templates:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\n")
+    // Scripts and functions run in the same VM.
+    let vm = ctx.scripts.vm_size()
+    let (scripts, functions) = ctx.scripts.sizes()
+    field(mut b, "used_memory_lua", vm)
+    field(mut b, "used_memory_vm_eval", vm)
+    b.push_str("used_memory_lua_human:${human(vm)}\r\n")
+    field(mut b, "used_memory_scripts_eval", scripts)
+    field(mut b, "number_of_cached_scripts", ctx.scripts.count())
+    field(mut b, "number_of_functions", ctx.scripts.function_count())
+    field(mut b, "number_of_libraries", ctx.scripts.libs.len())
+    field(mut b, "used_memory_vm_functions", 0)
+    both(mut b, "used_memory_vm_total", vm)
+    field(mut b, "used_memory_functions", functions)
+    field(mut b, "used_memory_hash_templates", 0)
+    both(mut b, "used_memory_scripts", scripts + functions)
     both(mut b, "maxmemory", ctx.config_u64(b"maxmemory"))
     b.push_str("maxmemory_policy:${ctx.config_get(b"maxmemory-policy") ?? "noeviction"}\r\n")
     hundredths(mut b, "allocator_frag_ratio", 100, "")
@@ -174,7 +187,11 @@ fn stats(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Byte
     count(mut out, "clients.normal.unshared", m.clients)
     count(mut out, "cluster.links", 0)
     count(mut out, "aof.buffer", m.journal)
-    for name in ["lua.caches", "functions.caches", "script.VMs", "hash.templates"] { count(mut out, name, 0) }
+    let (scripts, functions) = ctx.scripts.sizes()
+    count(mut out, "lua.caches", scripts)
+    count(mut out, "functions.caches", functions)
+    count(mut out, "script.VMs", ctx.scripts.vm_size())
+    count(mut out, "hash.templates", 0)
     for n in used {
         pulse.resp.bulk_str(mut out, "db.$n")
         pulse.resp.map(mut out, r, 3)

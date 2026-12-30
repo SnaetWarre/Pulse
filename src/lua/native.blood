@@ -1,0 +1,220 @@
+/// The table of native functions, and what they use to read their arguments.
+namespace pulse.lua
+
+/// Host functions have ids from here on.
+pub const HOST: u32 = 1000
+
+const NAT_NEXT: u32 = 1
+const NAT_INEXT: u32 = 2
+const NAT_WRAPPED: u32 = 3
+const NAT_GMATCH_NEXT: u32 = 4
+const NAT_NO_GLOBAL: u32 = 5
+
+/// The first id of each library. A function's id is that plus its place in the list below.
+const BASE: u32 = 10
+const STRING: u32 = 50
+const TABLE: u32 = 80
+const MATH: u32 = 100
+const BIT: u32 = 140
+const COROUTINE: u32 = 160
+const OS: u32 = 170
+const CJSON: u32 = 180
+const CMSGPACK: u32 = 200
+const STRUCT: u32 = 210
+
+const BASE_NAMES: str = "assert collectgarbage error gcinfo getmetatable ipairs load loadstring next pairs pcall rawequal rawget rawset select setmetatable tonumber tostring type unpack xpcall"
+const STRING_NAMES: str = "byte char dump find format gfind gmatch gsub len lower match rep reverse sub upper"
+const TABLE_NAMES: str = "concat foreach foreachi getn insert maxn remove setn sort"
+const MATH_NAMES: str = "abs acos asin atan2 atan ceil cosh cos deg exp floor fmod frexp ldexp log10 log max min mod modf pow rad random randomseed sinh sin sqrt tanh tan"
+const BIT_NAMES: str = "arshift band bnot bor bswap bxor lshift rol ror rshift tobit tohex"
+const COROUTINE_NAMES: str = "create resume running status wrap yield"
+const CJSON_NAMES: str = "encode decode new encode_sparse_array encode_max_depth decode_max_depth encode_number_precision encode_keep_buffer encode_invalid_numbers decode_invalid_numbers decode_array_with_array_mt"
+const CMSGPACK_NAMES: str = "pack unpack unpack_one unpack_limit"
+const STRUCT_NAMES: str = "pack unpack size"
+
+/// Adds one native function to a table.
+pub fn Vm.add_native(mut vm: Vm, table: u32, name: str, id: u32) fails { Raise } {
+    let f = vm.heap.native(id, .Nil)?
+    vm.heap.set_str(table, name, .Func(f))?
+}
+
+fn Vm.add_library(mut vm: Vm, table: u32, names: str, first: u32) fails { Raise } {
+    let id = first
+    for name in names.split(" ") {
+        vm.add_native(table, name, id)?
+        id += 1
+    }
+}
+
+/// Makes a table with native functions and gives it a global name.
+fn Vm.library(mut vm: Vm, name: str, names: str, first: u32) -> u32 fails { Raise } {
+    let t = vm.heap.table(0, 0)?
+    vm.heap.set_str(vm.globals, name, .Table(t))?
+    vm.add_library(t, names, first)?
+    t
+}
+
+fn Vm.open_libs(mut vm: Vm) fails { Raise } {
+    let g = vm.globals
+    vm.heap.set_str(g, "_G", .Table(g))?
+    vm.heap.set_str(g, "_VERSION", vm.heap.str("Lua 5.1")?)?
+    vm.add_library(g, BASE_NAMES, BASE)?
+    // Errors from `redis.pcall` reach a handler of this name in scripts, but not in libraries.
+    let handler = vm.heap.native(BASE + 21, .Nil)?
+    vm.heap.set_str(g, "__redis__err__handler", .Func(handler))?
+    vm.next = vm.heap.get(g, vm.heap.str("next")?)
+    vm.inext = .Func(vm.heap.native(NAT_INEXT, .Nil)?)
+    if vm.next is .Func(f) { vm.heap.funcs[f.to_u64()].native = NAT_NEXT }
+    vm.strings = vm.library("string", STRING_NAMES, STRING)?
+    vm.heap.set_str(vm.string_meta, "__index", .Table(vm.strings))?
+    let _ = vm.library("table", TABLE_NAMES, TABLE)?
+    let math = vm.library("math", MATH_NAMES, MATH)?
+    vm.heap.set_str(math, "pi", .Num(3.141592653589793))?
+    vm.heap.set_str(math, "huge", .Num(std.f64.INFINITY))?
+    let _ = vm.library("bit", BIT_NAMES, BIT)?
+    let _ = vm.library("coroutine", COROUTINE_NAMES, COROUTINE)?
+    let _ = vm.library("os", "clock", OS)?
+    let json = vm.library("cjson", CJSON_NAMES, CJSON)?
+    vm.fill_json(json)?
+    let pack = vm.library("cmsgpack", CMSGPACK_NAMES, CMSGPACK)?
+    vm.heap.set_str(pack, "_NAME", vm.heap.str("cmsgpack")?)?
+    vm.heap.set_str(pack, "_VERSION", vm.heap.str("lua-cmsgpack 0.4.0")?)?
+    vm.heap.set_str(pack, "_COPYRIGHT", vm.heap.str("Copyright (C) 2012, Salvatore Sanfilippo")?)?
+    vm.heap.set_str(pack, "_DESCRIPTION", vm.heap.str("MessagePack C implementation for Lua")?)?
+    let _ = vm.library("struct", STRUCT_NAMES, STRUCT)?
+    let meta = vm.heap.table(0, 0)?
+    vm.add_native(meta, "__index", NAT_NO_GLOBAL)?
+    vm.heap.tables[g.to_u64()].meta = meta
+    vm.no_global = meta
+}
+
+/// Makes the globals and the libraries in them read-only, metatables included.
+pub fn Vm.seal(mut vm: Vm) {
+    let todo: Vec<u32> = [vm.globals, vm.string_meta]
+    while todo.len() > 0 {
+        let t = (todo.pop() ?? NONE).to_u64()
+        if t == 0 || vm.heap.tables[t].readonly { continue }
+        vm.heap.tables[t].readonly = true
+        todo.push(vm.heap.tables[t].meta)
+        for i in 0..vm.heap.tables[t].nodes.len() { if vm.heap.tables[t].nodes[i].val is .Table(x) { todo.push(x) } }
+    }
+}
+
+/// Runs the native function `id`.
+fn Vm.native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    if id >= HOST { return .Host(id) }
+    if id >= STRUCT { return vm.struct_native(id - STRUCT, c)? }
+    if id >= CMSGPACK { return vm.msgpack_native(id - CMSGPACK, c)? }
+    if id >= CJSON { return vm.json_native(id - CJSON, c)? }
+    if id >= OS { return vm.ret(c, .Num(vm.clock)) }
+    if id >= COROUTINE { return vm.coroutine_native(id - COROUTINE, c)? }
+    if id >= BIT { return vm.bit_native(id - BIT, c)? }
+    if id >= MATH { return vm.math_native(id - MATH, c)? }
+    if id >= TABLE { return vm.table_native(id - TABLE, c)? }
+    if id >= STRING { return vm.string_native(id - STRING, c)? }
+    if id >= BASE { return vm.base_native(id - BASE, c)? }
+    match id {
+        1 => vm.next_entry(c)?,
+        2 => {
+            let t = vm.table_arg(c, 1)?
+            let i = vm.int_arg(c, 2)?.saturating_add(1)
+            let v = vm.heap.get_num(t, i.to_f64())
+            if v is .Nil { return vm.ret(c, .Nil) }
+            vm.stack[c.at + 1] = v
+            vm.stack[c.at] = .Num(i.to_f64())
+            .Ret(2)
+        },
+        3 => {
+            let thread = if vm.stack[c.at] is .Func(f) { vm.heap.funcs[f.to_u64()].bound } else { Value.Nil }
+            let .Thread(t) = thread else { return .Ret(0) }
+            vm.resume(t, c, c.at + 1, .Wrap)?
+        },
+        4 => vm.gmatch_next(c)?,
+        _ => {
+            let name = if vm.arg(c, 2) is .Str(s) { std.text.from_utf8_lossy(vm.heap.bytes(s)) } else { "?" }
+            fail vm.heap.fail("Script attempted to access nonexistent global variable '$name'")
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arguments and results
+
+/// Argument `i`, from 1. Nil if there is none.
+@inline(always)
+pub fn Vm.arg(vm: Vm, c: Args, i: u64) -> Value { if i <= c.n { vm.stack[c.at + i] } else { .Nil } }
+
+/// One result.
+@inline(always)
+pub fn Vm.ret(mut vm: Vm, c: Args, v: Value) -> Did {
+    vm.stack[c.at] = v
+    .Ret(1)
+}
+
+@cold
+pub fn Vm.wrong_type(mut vm: Vm, c: Args, i: u64, want: str) -> Raise {
+    let got = if i > c.n { "no value" } else { type_name(vm.arg(c, i)) }
+    vm.bad_arg(c, i, "$want expected, got $got")
+}
+
+/// Fails if argument `i` is missing. Nil is fine.
+pub fn Vm.some_arg(mut vm: Vm, c: Args, i: u64) -> Value fails { Raise } {
+    if i > c.n { fail vm.bad_arg(c, i, "value expected") }
+    vm.arg(c, i)
+}
+
+@inline
+pub fn Vm.table_arg(mut vm: Vm, c: Args, i: u64) -> u32 fails { Raise } {
+    if vm.arg(c, i) is .Table(t) { t } else { fail vm.wrong_type(c, i, "table") }
+}
+
+@inline
+pub fn Vm.num_arg(mut vm: Vm, c: Args, i: u64) -> f64 fails { Raise } {
+    let v = vm.arg(c, i)
+    if v is .Num(x) { return x }
+    if vm.heap.number(v) is .Some(x) { x } else { fail vm.wrong_type(c, i, "number") }
+}
+
+/// A number as a whole one. Out of range becomes the lowest one, as on x86.
+pub fn to_int(x: f64) -> i64 {
+    if x >= -9223372036854775808.0 && x < 9223372036854775808.0 { x.to_i64() } else { std.i64.MIN }
+}
+
+/// A number as C's cast to 32-bit int does, as the reference's Lua runs it.
+pub fn to_i32_c(x: f64) -> i32 {
+    if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32() } else { std.i32.MIN }
+}
+
+/// A number as C's cast to unsigned 64 bits does on x86-64.
+pub fn to_u64_c(x: f64) -> u64 {
+    let half: f64 = 9223372036854775808.0
+    if !(x < half) {
+        let y = x - half
+        let v = if y >= -9223372036854775808.0 && y < half { y.to_i64() } else { std.i64.MIN }
+        return v.to_u64() ^ 0x8000_0000_0000_0000
+    }
+    let v = if x >= -9223372036854775808.0 { x.to_i64() } else { std.i64.MIN }
+    v.to_u64()
+}
+
+pub fn Vm.int_arg(mut vm: Vm, c: Args, i: u64) -> i64 fails { Raise } { to_int(vm.num_arg(c, i)?) }
+
+pub fn Vm.opt_int(mut vm: Vm, c: Args, i: u64, other: i64) -> i64 fails { Raise } {
+    if vm.arg(c, i) is .Nil { other } else { vm.int_arg(c, i)? }
+}
+
+/// A string, or a number as text. The slot then has the text too, which keeps it alive.
+@inline
+pub fn Vm.str_arg(mut vm: Vm, c: Args, i: u64) -> u32 fails { Raise } {
+    match vm.arg(c, i) {
+        .Str(s) => s,
+        .Num(x) => {
+            let out: Vec<u8> = []
+            push_number(mut out, x)
+            let v = vm.heap.str_move(move out)?
+            vm.stack[c.at + i] = v
+            if v is .Str(s) { s } else { NONE }
+        },
+        _ => fail vm.wrong_type(c, i, "string"),
+    }
+}

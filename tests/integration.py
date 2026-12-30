@@ -16,6 +16,7 @@ import os
 import random
 import re
 import resource
+import select
 import shutil
 import signal
 import socket
@@ -402,10 +403,10 @@ class Conn:
         except ConnClosed:
             raise ConnClosed("connection closed before reply")
         raw.extend(first)
-        if first in (b"+", b"-", b":"):
+        if first in (b"+", b"-", b":", b",", b"#", b"("):
             line = self._read_line(raw)
             return bytes(raw), (first, line)
-        if first == b"$":
+        if first in (b"$", b"="):
             line = self._read_line(raw)
             try:
                 n = int(line)
@@ -1967,13 +1968,15 @@ def client_limits(ctx):
             s = client()
             s.sendall(resp("GET", "big"))
             got.append(("hard", wait_closed(s)))
-            config("client-output-buffer-limit", "normal 0 0 0 pubsub 0 1000000 1")
-            for seconds in (0, 3):
+            config("client-output-buffer-limit", "normal 0 0 0 pubsub 0 1000000 3")
+            for seconds in (0, 4):
                 s = client("SUBSCRIBE", "c")
-                for _ in range(20):
-                    admin.command("PUBLISH", "c", b"y" * 900000)
+                # Four big messages fill the socket buffers many times over in a few commands, so the
+                # short soft limit cannot run out while publishing even on a loaded machine.
+                for _ in range(4):
+                    admin.command("PUBLISH", "c", b"y" * 3000000)
                 time.sleep(seconds)
-                # One that reads in time stays.
+                # One that reads in time stays; one that waits past the soft limit is gone.
                 gone = admin.command("PUBSUB", "NUMSUB", "c")[0]
                 got.append(("soft", seconds, gone))
                 s.close()
@@ -3049,6 +3052,573 @@ def unread_replies_with_events(ctx):
         ctx.check("replies", all(c.read_reply_raw()[0] == want for _ in range(n)))
 
 
+# Some answers of scripts are arrays in arrays, 8000 deep.
+sys.setrecursionlimit(50_000)
+
+
+def script_words(text):
+    """The words of a line of scripts.txt, where quotes hold words with spaces together."""
+    escapes = {"n": b"\n", "r": b"\r", "t": b"\t"}
+    out = []
+    for m in re.finditer(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'|(\S+)', text):
+        if m[1] is None:
+            out.append((m[2] if m[2] is not None else m[3]).encode())
+            continue
+        out.append(b"".join(
+            bytes([int(x[1], 16)]) if x[1] else escapes.get(x[2], x[2].encode()) if x[2] else x[0].encode()
+            for x in re.finditer(r"\\x([0-9a-f]{2})|\\(.)|[^\\]+", m[1])))
+    return out
+
+
+def resp_items(raw):
+    """Splits a RESP array reply into the raw bytes of its items."""
+    def span(at):
+        tag = raw[at:at + 1]
+        end = raw.index(b"\r\n", at) + 2
+        if tag in (b"*", b"~", b">", b"%"):
+            n = int(raw[at + 1:end - 2])
+            if n < 0:
+                return end
+            for _ in range(n * (2 if tag == b"%" else 1)):
+                end = span(end)
+            return end
+        if tag in (b"$", b"!", b"="):
+            n = int(raw[at + 1:end - 2])
+            return end if n < 0 else end + n + 2
+        return end
+    if not raw.startswith(b"*"):
+        return None
+    end = raw.index(b"\r\n") + 2
+    n = int(raw[1:end - 2])
+    if n < 0:
+        return None
+    items = []
+    for _ in range(n):
+        nxt = span(end)
+        items.append(raw[end:nxt])
+        end = nxt
+    return items
+
+
+def run_script_lines(ctx, srv, lines):
+    """Runs a block of scripts.txt. Returns each line with its answer."""
+    clients = {}
+    out = []
+    for line in lines:
+        m = re.match(r"(\w+): ?(.*)", line)
+        name, text = m.groups() if m else ("", line)
+        if text.startswith("sleep "):
+            time.sleep(float(text[6:]))
+            continue
+        if name not in clients:
+            clients[name] = Conn(srv.host, srv.port, timeout=10)
+        c = clients[name]
+        if text == "close":
+            clients.pop(name).close()
+        elif text == "??":
+            c.settimeout(0.5)
+            got = b""
+            try:
+                while True:
+                    got += c.read_reply_raw()[0]
+            except TimeoutError:
+                c.settimeout(10)
+            out.append((line, got))
+        else:
+            if text != "?":
+                c.send(resp(*script_words(text.removeprefix("! "))))
+            if text.startswith("! "):
+                time.sleep(0.05)
+            else:
+                try:
+                    raw = c.read_reply_raw()[0]
+                except TimeoutError:
+                    raise AssertionError(f"no answer to {line} on port {srv.port}")
+                # Client numbers differ.
+                raw = re.sub(rb"(\r\nid\r\n):\d+", rb"\1:N", raw)
+                # The order of libraries that FUNCTION LIST returns is unspecified.
+                words = script_words(text)
+                if len(words) >= 2 and words[0].upper() == b"FUNCTION" and words[1].upper() == b"LIST":
+                    items = resp_items(raw)
+                    if items is not None:
+                        head_end = raw.index(b"\r\n") + 2
+                        raw = raw[:head_end] + b"".join(sorted(items))
+                out.append((line, raw))
+    for c in clients.values():
+        c.close()
+    return out
+
+
+@test("script_answers", checks=("same",), timeout=120)
+def script_answers(ctx):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts.txt")) as f:
+        blocks = [[l for l in b.splitlines() if not l.startswith("#")] for b in f.read().split("\n\n")]
+    blocks = list(filter(None, blocks))
+    pairs = [(ctx.start_target(), ctx.start_redis()) for _ in blocks]
+
+    def run(job):
+        pair, lines = job
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            ours, theirs = pool.map(lambda srv: run_script_lines(ctx, srv, lines), pair)
+        for a, b in zip(ours, theirs):
+            ctx.check("same", a == b, f"pulse {a!r} redis {b!r}")
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(run, zip(pairs, blocks)))
+
+
+@test("script_limit_fixes", checks=("clock", "dump", "compile", "sort", "memory"), pulse_only=True, timeout=60)
+def script_limit_fixes(ctx):
+    srv = ctx.start_pulse(extra_args=["--busy-reply-threshold", "50"])
+    base = read_rss_bytes(srv.proc.pid)
+    with ctx.conn(srv, timeout=20) as c:
+        raw = c.command("EVAL", "local a=os.clock() local s=0 for i=1,100000 do s=s+i end return {a>0,a<60,os.clock()>=a}", "0")[0]
+        ctx.check("clock", raw == b"*3\r\n:1\r\n:1\r\n:1\r\n", repr(raw))
+        raw = c.command("EVAL", "local ok,r=pcall(string.dump,function() return 1 end) return {ok,tostring(r)}", "0")[0]
+        ctx.check("dump", b"unable to dump given function" in raw and raw.startswith(b"*2\r\n$-1\r\n"), repr(raw))
+        t0 = time.monotonic()
+        raw = c.command("EVAL", "local s=string.rep('do end ',11000000) local f,e=loadstring(s) return {type(f),tostring(e)}", "0")[0]
+        ctx.check("compile", time.monotonic() - t0 < 3 and b"not enough memory" in raw and raw.startswith(b"*2\r\n$3\r\nnil"), repr(raw))
+        grown = read_rss_bytes(srv.proc.pid) - base
+        ctx.check("memory", grown < 450 << 20, f"grew {grown} bytes")
+        raw = c.command("EVAL", "local t={} for i=1,400000 do t[i]=400000-i end local d=0 local function cmp(a,b) d=d+1 if d<199 then table.sort(t,cmp) else error('stop') end return a<b end local ok,e=pcall(table.sort,t,cmp) return {ok,tostring(e)}", "0")[0]
+        ctx.check("sort", b"C stack overflow" in raw, repr(raw))
+        grown = read_rss_bytes(srv.proc.pid) - base
+        ctx.check("memory", grown < 450 << 20, f"grew {grown} bytes")
+
+
+@test("script_takes_long", checks=("busy", "kill", "orphan", "waits", "stop"), pulse_only=True)
+def script_takes_long(ctx):
+    path = os.path.join(ctx.tmpdir, "long.aof")
+    srv = ctx.start_pulse(aof=path, extra_args=["--busy-reply-threshold", "30"])
+    forever = "redis.call('get','x') while true do end"
+    with ctx.conn(srv) as a, ctx.conn(srv) as b, ctx.conn(srv) as w:
+        # What was sent behind the script waits for it, and the others hear at once that they can't have anything.
+        a.send(resp("EVAL", forever, "0") + resp("PING"))
+        time.sleep(0.15)
+        for _ in range(50):
+            t0 = time.monotonic()
+            raw = b.command("GET", "x")[0]
+            ctx.check("busy", raw.startswith(b"-BUSY ") and time.monotonic() - t0 < 1, repr(raw))
+        ctx.check("kill", b.command("SCRIPT", "KILL")[0] == b"+OK\r\n")
+        raw = a.read_reply_raw()[0]
+        ctx.check("kill", raw.startswith(b"-ERR Script killed by user"), repr(raw))
+        ctx.check("kill", a.read_reply_raw()[0] == b"+PONG\r\n")
+        # A script goes on without its client.
+        gone = Conn(srv.host, srv.port)
+        gone.send(resp("EVAL", forever, "0"))
+        time.sleep(0.15)
+        gone.close()
+        time.sleep(0.1)
+        ctx.check("orphan", b.command("PING")[0].startswith(b"-BUSY "))
+        ctx.check("orphan", b.command("SCRIPT", "KILL")[0] == b"+OK\r\n")
+        wait_until(lambda: b.command("PING")[0] == b"+PONG\r\n")
+        # A client that waits for a key gets it only after the script, and an EXEC goes on behind one.
+        w.send(resp("BLPOP", "list", "0"))
+        time.sleep(0.05)
+        slow = "redis.call('rpush','list','a') for i=1,20000000 do end redis.call('rpush','list','b') return redis.call('llen','list')"
+        a.send(b"".join(resp(*x) for x in (("MULTI",), ("SET", "x", "1"), ("EVAL", slow, "0"), ("INCR", "x"), ("EXEC",))))
+        for _ in range(4):
+            a.read_reply_raw()
+        raw = a.read_reply_raw()[0]
+        ctx.check("waits", raw == b"*3\r\n+OK\r\n:2\r\n:2\r\n", repr(raw))
+        ctx.check("waits", w.read_reply_raw()[1][1][1] == (b"$", b"a"))
+        # What a script did before the server stopped is not in the log, because it was not done.
+        a.send(resp("EVAL", "redis.call('set','half',1) while true do end", "0"))
+        time.sleep(0.15)
+        ctx.check("stop", b.command("SCRIPT", "KILL")[0].startswith(b"-UNKILLABLE "))
+        ctx.check("stop", b.command("SHUTDOWN")[0].startswith(b"-BUSY "))
+        b.send(resp("SHUTDOWN", "NOSAVE"))
+        wait_until(lambda: srv.proc.poll() is not None)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("stop", c.command("MGET", "x", "half")[1][1] == [(b"$", b"2"), (b"$", None)])
+
+
+@test("script_log", checks=("whole", "single", "functions", "cut", "damaged"), pulse_only=True)
+def script_log(ctx):
+    path = os.path.join(ctx.tmpdir, "script.aof")
+    library = "#!lua name=lib\nredis.register_function('both',function(k) redis.call('set',k[1],1) return redis.call('set',k[2],1) end)"
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        c.command("EVAL", "redis.call('set','a',1) redis.call('incr','a')", "0")
+        c.command("EVAL", "redis.call('set','b',1)", "0")
+        c.command("EVAL", "redis.set_repl(redis.REPL_NONE) redis.call('set','quiet',1)", "0")
+        c.command("FUNCTION", "LOAD", library)
+        c.command("FCALL", "both", "2", "c", "d")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    with open(path, "rb") as f:
+        log = f.read()
+    multi, end = resp("MULTI"), resp("EXEC")
+    ctx.check("whole", multi in log and multi + resp("set", "a", "1") not in b"" and resp("set", "a", "1") + resp("incr", "a") + end in log, repr(log))
+    ctx.check("single", end + resp("set", "b", "1") + resp("FUNCTION", "LOAD", library) + multi in log, repr(log))
+    ctx.check("single", b"quiet" not in log and b"EVAL" not in log)
+    ctx.check("whole", log.endswith(resp("set", "c", "1") + resp("set", "d", "1") + end), repr(log))
+
+    def start_with(data):
+        with open(path, "wb") as f:
+            f.write(data)
+        return ctx.start_pulse(aof=path)
+
+    srv = start_with(log)
+    with ctx.conn(srv) as c:
+        ctx.check("functions", c.command("FCALL", "both", "2", "e", "f")[0] == b"+OK\r\n")
+        ctx.check("functions", c.command("DBSIZE")[0] == b":6\r\n")
+    srv.stop()
+    # Without its end nothing of a transaction counts, wherever the file stops.
+    last = log.rindex(multi)
+    for cut in (len(log) - 1, len(log) - len(end), len(log) - len(end) - 5, last + len(multi) + 3, last + len(multi), last + 4):
+        srv = start_with(log[:cut])
+        with ctx.conn(srv) as c:
+            raw = c.command("MGET", "a", "b", "c", "d")[1][1]
+            ctx.check("cut", raw == [(b"$", b"2"), (b"$", b"1"), (b"$", None), (b"$", None)], f"{cut}: {raw!r}")
+            ctx.check("cut", c.command("FCALL", "both", "2", "e", "f")[0] == b"+OK\r\n")
+        srv.stop()
+        with open(path, "rb") as f:
+            ctx.check("cut", f.read() == log[:last] + multi + resp("set", "e", "1") + resp("set", "f", "1") + end)
+    # Damage anywhere else is not something to guess about.
+    for bad in (multi + multi + end, end, log[:last] + multi + multi + end + log):
+        with open(path, "wb") as f:
+            f.write(bad)
+        failed = False
+        try:
+            ctx.start_pulse(aof=path).stop()
+        except RuntimeError as e:
+            failed = "exited" in str(e)
+        ctx.check("damaged", failed, repr(bad[:80]))
+
+
+@test("script_aof_restart", checks=("error", "data", "libs", "gone"), pulse_only=True, timeout=60)
+def script_aof_restart(ctx):
+    """A script that fails keeps its writes, and function changes come back with the log."""
+    path = os.path.join(ctx.tmpdir, "script_restart.aof")
+    lib1 = "#!lua name=one\nredis.register_function('g',function() return 2 end)\nredis.register_function('f',function(k) redis.call('set',k[1],'v') return 1 end)"
+    lib2 = "#!lua name=two\nredis.register_function('h',function() return 3 end)"
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        raw = c.command("EVAL", "redis.call('set','a',1) redis.call('incr','a') error('boom')", "0")[0]
+        ctx.check("error", raw.startswith(b"-ERR ") and b"boom" in raw, repr(raw))
+        c.command("EVAL", "redis.call('select',1) redis.call('set','b',2) redis.call('set','c',3)", "0")
+        c.command("SELECT", "0")
+        c.command("FUNCTION", "LOAD", lib1)
+        c.command("FUNCTION", "LOAD", lib2)
+        payload = c.command("FUNCTION", "DUMP")[1][1]
+        c.command("FCALL", "f", "1", "k1")
+        c.command("FUNCTION", "DELETE", "one")
+        c.command("FUNCTION", "FLUSH")
+        c.command("FUNCTION", "RESTORE", payload)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("data", c.command("GET", "a")[0] == b"$1\r\n2\r\n")
+        ctx.check("data", c.command("SELECT", "1")[0] == b"+OK\r\n" and c.command("GET", "b")[0] == b"$1\r\n2\r\n"
+                  and c.command("GET", "c")[0] == b"$1\r\n3\r\n")
+        c.command("SELECT", "0")
+        ctx.check("libs", c.command("FCALL", "g", "0")[0] == b":2\r\n" and c.command("FCALL", "h", "0")[0] == b":3\r\n")
+        ctx.check("data", c.command("GET", "k1")[0] == b"$1\r\nv\r\n")
+        ctx.check("libs", c.command("FUNCTION", "LIST", "LIBRARYNAME", "missing")[0] == b"*0\r\n")
+        c.command("FUNCTION", "DELETE", "one")
+        c.command("FUNCTION", "DELETE", "two")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("gone", c.command("FCALL", "g", "0")[0].startswith(b"-ERR Function not found"))
+        ctx.check("data", c.command("GET", "a")[0] == b"$1\r\n2\r\n")
+
+
+@test(
+    "journal_markers",
+    checks=("empty", "single", "multi", "select", "exec", "script", "restart"),
+    pulse_only=True,
+    timeout=60,
+)
+def journal_markers(ctx):
+    """Empty groups and one-write scripts add no bytes, and multi-write groups are atomic."""
+    path = os.path.join(ctx.tmpdir, "markers.aof")
+    srv = ctx.start_pulse(aof=path, extra_args=["--appendfsync", "always"])
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "base", "1"), b"+OK\r\n")
+
+        def grown(*args):
+            before = os.path.getsize(path)
+            raw = c.command(*args)[0]
+            with open(path, "rb") as f:
+                f.seek(before)
+                return f.read(), raw
+
+        # Nothing that writes adds a marker around nothing.
+        delta, raw = grown("MULTI")
+        expect_raw(c, ("GET", "base"), b"+QUEUED\r\n")
+        expect_raw(c, ("EXEC",), b"*1\r\n" + reply_bulk(b"1"))
+        ctx.check("empty", raw == b"+OK\r\n" and delta == b"", repr(delta))
+        delta, raw = grown("EVAL", "return redis.call('get',KEYS[1])", "1", "base")
+        ctx.check("empty", raw == reply_bulk(b"1") and delta == b"", repr(delta))
+
+        # One write is logged as just that request, without MULTI or EXEC.
+        direct = resp("set", "same", "1")
+        delta, raw = grown("set", "same", "1")
+        ctx.check("single", raw == b"+OK\r\n" and delta == direct, f"{delta!r} {direct!r}")
+        delta, raw = grown("MULTI")
+        expect_raw(c, ("set", "single", "1"), b"+QUEUED\r\n")
+        expect_raw(c, ("EXEC",), b"*1\r\n+OK\r\n")
+        single = resp("set", "single", "1")
+        with open(path, "rb") as f:
+            data = f.read()
+        ctx.check("single", single in data and data.count(single) == 1, repr(data[-200:]))
+        delta, raw = grown("EVAL", "redis.call('set','s1',1) return 1", "0")
+        ctx.check("script", raw == b":1\r\n" and delta == resp("set", "s1", "1"), repr((raw, delta)))
+
+        # Two or more writes are wrapped once.
+        delta, raw = grown("EVAL", "redis.call('set','m1',1) redis.call('set','m2',2) return 2", "0")
+        want = resp("MULTI") + resp("set", "m1", "1") + resp("set", "m2", "2") + resp("EXEC")
+        ctx.check("multi", raw == b":2\r\n" and delta == want, f"{delta!r} want {want!r}")
+
+        # SELECT stays outside the transaction so replay starts in the selected database.
+        delta, raw = grown("EVAL", "redis.call('select',1) redis.call('set','d1',1) redis.call('set','d2',2) return 3", "0")
+        want = resp("SELECT", "1") + resp("MULTI") + resp("set", "d1", "1") + resp("set", "d2", "2") + resp("EXEC")
+        ctx.check("select", raw == b":3\r\n" and delta == want, f"{delta!r} want {want!r}")
+        c.command("SELECT", "0")
+        grew = grown("set", "back", "0")[0]
+        ctx.check("select", grew == resp("SELECT", "0") + resp("set", "back", "0"), repr(grew))
+        delta, raw = grown("EVAL", "redis.call('select',1) redis.call('set','d3',3) return 4", "0")
+        want = resp("SELECT", "1") + resp("set", "d3", "3")
+        ctx.check("select", raw == b":4\r\n" and delta == want, f"{delta!r} want {want!r}")
+        c.command("SELECT", "0")
+        grown("set", "back0", "0")
+
+        # A script inside MULTI joins the transaction around it rather than nesting markers.
+        before = os.path.getsize(path)
+        expect_raw(c, ("MULTI",), b"+OK\r\n")
+        expect_raw(c, ("set", "tx0", "1"), b"+QUEUED\r\n")
+        expect_raw(c, ("EVAL", "redis.call('set','tx1',1) redis.call('set','tx2',2) return 5", "0"), b"+QUEUED\r\n")
+        expect_raw(c, ("set", "tx3", "3"), b"+QUEUED\r\n")
+        raw = c.command("EXEC")[0]
+        ctx.check("exec", raw == b"*3\r\n+OK\r\n:5\r\n+OK\r\n", repr(raw))
+        with open(path, "rb") as f:
+            f.seek(before)
+            delta = f.read()
+        want = (resp("MULTI") + resp("set", "tx0", "1") + resp("set", "tx1", "1") + resp("set", "tx2", "2")
+                + resp("set", "tx3", "3") + resp("EXEC"))
+        ctx.check("exec", delta == want, f"{delta!r} want {want!r}")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("restart", c.command("MGET", "base", "same", "single", "s1", "m1", "m2", "tx0", "tx1", "tx2", "tx3")[1][1] == [
+            (b"$", b"1"), (b"$", b"1"), (b"$", b"1"), (b"$", b"1"), (b"$", b"1"), (b"$", b"2"),
+            (b"$", b"1"), (b"$", b"1"), (b"$", b"2"), (b"$", b"3")])
+        expect_raw(c, ("SELECT", "1"), b"+OK\r\n")
+        ctx.check("restart", c.command("MGET", "d1", "d2", "d3")[1][1] == [(b"$", b"1"), (b"$", b"2"), (b"$", b"3")])
+
+
+@test(
+    "script_crash_combos",
+    checks=("kill", "multi_crash", "multi_done", "bgsave_busy", "bgsave_child", "rewrite_busy", "rewrite_crash", "shutdown_exec"),
+    pulse_only=True,
+    timeout=150,
+)
+def script_crash_combos(ctx):
+    """Scripts that yield or crash with saves, rewrites, transactions and shutdown stay whole or vanish."""
+    # A crash while a wrote-into script yields keeps none of its writes.
+    d = os.path.join(ctx.tmpdir, "script-crash")
+    os.mkdir(d)
+    aof = os.path.join(d, "crash.aof")
+    flags = in_dir(d, "--busy-reply-threshold", "20", "--appendfsync", "always")
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as a, ctx.conn(srv) as b:
+        expect_raw(a, ("SET", "base", "1"), b"+OK\r\n")
+        with open(aof, "rb") as f:
+            before = f.read()
+        a.send(resp("EVAL", "redis.call('set','a',1) redis.call('set','b',2) while true do end", "0"))
+        ctx.check("kill", wait_until(lambda: b.command("PING")[0].startswith(b"-BUSY "), 5.0))
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+    with open(aof, "rb") as f:
+        ctx.check("kill", f.read() == before)
+    srv = ctx.start_pulse(aof=aof, extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        ctx.check("kill", c.command("MGET", "base", "a", "b")[1][1] == [(b"$", b"1"), (b"$", None), (b"$", None)])
+        expect_raw(c, ("EVAL", "return 7", "0"), b":7\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    # A script that yields inside EXEC loses the whole transaction on a crash, or keeps it all.
+    d2 = os.path.join(ctx.tmpdir, "script-multi-crash")
+    os.mkdir(d2)
+    aof2 = os.path.join(d2, "multi.aof")
+    flags2 = in_dir(d2, "--busy-reply-threshold", "20", "--appendfsync", "always")
+    srv = ctx.start_pulse(aof=aof2, extra_args=flags2)
+    with ctx.conn(srv) as a, ctx.conn(srv) as b:
+        expect_raw(a, ("SET", "base", "0"), b"+OK\r\n")
+        with open(aof2, "rb") as f:
+            before = f.read()
+        a.send(resp("MULTI") + resp("SET", "pre", "1")
+               + resp("EVAL", "redis.call('set','a',1) redis.call('set','b',2) while true do end", "0")
+               + resp("SET", "post", "2") + resp("EXEC"))
+        ctx.check("multi_crash", wait_until(lambda: b.command("PING")[0].startswith(b"-BUSY "), 5.0))
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+    with open(aof2, "rb") as f:
+        ctx.check("multi_crash", f.read() == before)
+    srv = ctx.start_pulse(aof=aof2, extra_args=in_dir(d2))
+    with ctx.conn(srv) as c:
+        ctx.check("multi_crash", c.command("MGET", "base", "pre", "a", "b", "post")[1][1] == [(b"$", b"0"), (b"$", None), (b"$", None), (b"$", None), (b"$", None)])
+        with open(aof2, "rb") as f:
+            before = f.read()
+        expect_raw(c, ("MULTI",), b"+OK\r\n")
+        expect_raw(c, ("SET", "pre", "1"), b"+QUEUED\r\n")
+        expect_raw(c, ("EVAL", "redis.call('set','a',1) redis.call('set','b',2) return 7", "0"), b"+QUEUED\r\n")
+        expect_raw(c, ("SET", "post", "2"), b"+QUEUED\r\n")
+        raw = c.command("EXEC")[0]
+        ctx.check("multi_done", raw == b"*3\r\n+OK\r\n:7\r\n+OK\r\n", repr(raw))
+        with open(aof2, "rb") as f:
+            f.seek(len(before))
+            delta = f.read()
+        want = (resp("MULTI") + resp("SET", "pre", "1") + resp("set", "a", "1") + resp("set", "b", "2")
+                + resp("SET", "post", "2") + resp("EXEC"))
+        ctx.check("multi_done", delta == want, f"{delta!r} want {want!r}")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=aof2, extra_args=in_dir(d2))
+    with ctx.conn(srv) as c:
+        ctx.check("multi_done", c.command("MGET", "base", "pre", "a", "b", "post")[1][1] == [
+            (b"$", b"0"), (b"$", b"1"), (b"$", b"1"), (b"$", b"2"), (b"$", b"2")])
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    # A snapshot child started before a script sees none of its writes, and save commands wait.
+    d3 = os.path.join(ctx.tmpdir, "script-bgsave")
+    os.mkdir(d3)
+    srv = ctx.start_pulse(extra_args=in_dir(d3, "--busy-reply-threshold", "20"))
+    dump = os.path.join(d3, "dump.rdb")
+    with ctx.conn(srv) as a, ctx.conn(srv) as b:
+        expect_raw(a, ("DEBUG", "POPULATE", "30000"), b"+OK\r\n")
+        expect_raw(a, ("SET", "base", "1"), b"+OK\r\n")
+        expect_raw(a, ("BGSAVE",), b"+Background saving started\r\n")
+        a.send(resp("EVAL", "redis.call('set','a',1) redis.call('set','b',2) while true do end", "0"))
+        ctx.check("bgsave_busy", wait_until(lambda: b.command("PING")[0].startswith(b"-BUSY "), 5.0))
+        ctx.check("bgsave_busy", b.command("BGSAVE")[0].startswith(b"-BUSY ") and b.command("SAVE")[0].startswith(b"-BUSY "))
+        ctx.check("bgsave_child", wait_until(lambda: os.path.exists(dump), 10.0))
+        ctx.check("bgsave_child", b.command("PING")[0].startswith(b"-BUSY "))
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(extra_args=in_dir(d3))
+    with ctx.conn(srv) as c:
+        ctx.check("bgsave_child", c.command("MGET", "base", "a", "b")[1][1] == [(b"$", b"1"), (b"$", None), (b"$", None)])
+        ctx.check("bgsave_child", c.command("DBSIZE")[0] == b":30001\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    # A rewrite that ends while a script yields keeps the script's writes for after it finishes.
+    d4 = os.path.join(ctx.tmpdir, "script-rewrite")
+    os.mkdir(d4)
+    aof4 = os.path.join(d4, "rewrite.aof")
+    flags4 = in_dir(d4, "--busy-reply-threshold", "20", "--appendfsync", "always")
+    srv = ctx.start_pulse(aof=aof4, extra_args=flags4)
+    script = "redis.call('set','a',1) redis.call('set','b',2) local x=0 for i=1,30000000 do x=x+i end return 42"
+    with ctx.conn(srv) as a, ctx.conn(srv) as b:
+        expect_raw(a, ("DEBUG", "POPULATE", "30000"), b"+OK\r\n")
+        expect_raw(a, ("BGREWRITEAOF",), b"+Background append only file rewriting started\r\n")
+        a.send(resp("EVAL", script, "0"))
+        ctx.check("rewrite_busy", wait_until(lambda: b.command("PING")[0].startswith(b"-BUSY "), 10.0))
+        ctx.check("rewrite_busy", wait_until(lambda: open(aof4, "rb").read(5) == b"REDIS", 10.0))
+        ctx.check("rewrite_busy", b.command("PING")[0].startswith(b"-BUSY "))
+        a.settimeout(15.0)
+        raw = a.read_reply_raw()[0]
+        ctx.check("rewrite_busy", raw == b":42\r\n", repr(raw))
+        with open(aof4, "rb") as f:
+            data = f.read()
+        tail = resp("MULTI") + resp("set", "a", "1") + resp("set", "b", "2") + resp("EXEC")
+        ctx.check("rewrite_busy", data.startswith(b"REDIS") and data.endswith(tail), repr(data[-120:]))
+        # Another rewrite finishing while a new script yields, and then a crash: its writes vanish.
+        ino = os.stat(aof4).st_ino
+        expect_raw(b, ("BGREWRITEAOF",), b"+Background append only file rewriting started\r\n")
+        a.send(resp("EVAL", "redis.call('set','c',1) redis.call('set','d',2) while true do end", "0"))
+        ctx.check("rewrite_crash", wait_until(lambda: b.command("PING")[0].startswith(b"-BUSY "), 5.0))
+        ctx.check("rewrite_crash", wait_until(lambda: os.stat(aof4).st_ino != ino, 10.0))
+        ctx.check("rewrite_crash", b.command("PING")[0].startswith(b"-BUSY "))
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=aof4, extra_args=in_dir(d4))
+    with ctx.conn(srv) as c:
+        ctx.check("rewrite_crash", c.command("MGET", "a", "b", "c", "d")[1][1] == [
+            (b"$", b"1"), (b"$", b"2"), (b"$", None), (b"$", None)])
+        ctx.check("rewrite_crash", c.command("DBSIZE")[0] == b":30002\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    # SHUTDOWN NOSAVE while a script yields inside EXEC keeps none of the transaction.
+    d5 = os.path.join(ctx.tmpdir, "script-shutdown")
+    os.mkdir(d5)
+    aof5 = os.path.join(d5, "shutdown.aof")
+    srv = ctx.start_pulse(aof=aof5, extra_args=in_dir(d5, "--busy-reply-threshold", "20"))
+    with ctx.conn(srv) as a, ctx.conn(srv) as b:
+        expect_raw(a, ("SET", "base", "1"), b"+OK\r\n")
+        a.send(resp("MULTI") + resp("SET", "pre", "1")
+               + resp("EVAL", "redis.call('set','a',1) redis.call('set','b',2) while true do end", "0")
+               + resp("SET", "post", "2") + resp("EXEC"))
+        ctx.check("shutdown_exec", wait_until(lambda: b.command("PING")[0].startswith(b"-BUSY "), 5.0))
+        b.send(resp("SHUTDOWN", "NOSAVE"))
+        ctx.check("shutdown_exec", wait_until(lambda: srv.proc.poll() is not None, 5.0))
+    srv = ctx.start_pulse(aof=aof5, extra_args=in_dir(d5))
+    with ctx.conn(srv) as c:
+        ctx.check("shutdown_exec", c.command("MGET", "base", "pre", "a", "b", "post")[1][1] == [
+            (b"$", b"1"), (b"$", None), (b"$", None), (b"$", None), (b"$", None)])
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test("script_limits", checks=("answers", "alive", "memory", "hidden"), pulse_only=True, timeout=120)
+def script_limits(ctx):
+    hostile = [
+        "local t={} while true do t[#t+1]=('x'):rep(100000)..#t end",
+        "local s='x' while true do s=s..s end",
+        "local t={} for i=1,1e9 do t[i]={i} end",
+        "local function f() return f()+1 end return f()",
+        "local function f(...) return f(1,...) end return f()",
+        "return ('x'):rep(1e10)",
+        "return ('x'):rep(1000):rep(1000):rep(1000)",
+        "local s=('x'):rep(1e6) local t={} for i=1,1000 do t[i]=s end return t",
+        "local s=('x'):rep(1e6) local t={} for i=1,1000 do t[i]=s end return #table.concat(t)",
+        "local s=('x'):rep(1e8) return redis.call('mset',s,s,s,s,s,s,s,s)",
+        "local t={} t[1]=t return t",
+        "local t={} for i=1,1e5 do t={t} end return t",
+        "local t={} for i=1,1e5 do t={t} end return cjson.encode(t)",
+        "return cjson.decode(('['):rep(1e6))",
+        "return cmsgpack.unpack(('\\145'):rep(1e6))",
+        "return string.format('%'..('0'):rep(1000)..'d',1)",
+        "return table.concat({},'x',1,1e9)",
+        "return {unpack({},1,1e8)}",
+        "return loadstring(('('):rep(1e5)..'1'..(')'):rep(1e5))()",
+        "return loadstring('return '..('-'):rep(1e5)..'1')",
+        "local c c=coroutine.wrap(function() return coroutine.wrap(c)() end) return c()",
+        "local t=setmetatable({},{__index=function(t,k) return t[k] end}) return t.x",
+        "local t={} setmetatable(t,{__index=t}) return t.x",
+        "return string.rep('a',1e6):find(('a*'):rep(100)..'b')",
+    ]
+
+    def end(srv, src):
+        with Conn(srv.host, srv.port, timeout=60) as c, Conn(srv.host, srv.port, timeout=60) as other:
+            c.send(resp("EVAL", src, "0"))
+            # Anything that takes long can be ended.
+            if not select.select([c.sock], [], [], 3)[0]:
+                other.command("SCRIPT", "KILL")
+            return c.read_reply_raw()[0]
+
+    def run(part):
+        srv = ctx.start_pulse(extra_args=["--busy-reply-threshold", "100"])
+        before = read_rss_bytes(srv.proc.pid)
+        for src in hostile[part::4]:
+            raw = end(srv, src)
+            ctx.check("answers", raw[:1] in (b"-", b"$", b":", b"*"), f"{src}: {raw[:200]!r}")
+            with ctx.conn(srv) as c:
+                raw = c.command("EVAL", "return 1", "0")[0]
+                ctx.check("alive", raw == b":1\r\n", f"{src}: {raw!r}")
+        after = read_rss_bytes(srv.proc.pid)
+        ctx.check("memory", after < before + 200_000_000, f"{before} {after}")
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(run, range(4)))
+    srv = ctx.start_pulse()
+    # A script keeps nothing for the next one, and reaches nothing outside.
+    with ctx.conn(srv) as c:
+        for src in ("x=1", "string.x=1", "redis.call=nil", "_G.x=1", "getmetatable('').__index=nil", "setmetatable(_G,{})", "rawset(_G,'x',1)", "rawset(string,'x',1)", "table.insert(redis,1)"):
+            raw = c.command("EVAL", src, "0")[0]
+            ctx.check("hidden", raw.startswith(b"-ERR "), f"{src}: {raw!r}")
+        for name in ("io", "require", "dofile", "loadfile", "package", "debug", "print", "os.execute", "os.getenv", "getfenv", "setfenv", "newproxy", "module"):
+            raw = c.command("EVAL", f"return type({name})", "0")[0]
+            ctx.check("hidden", raw.startswith(b"-ERR ") or raw == b"$3\r\nnil\r\n", f"{name}: {raw!r}")
+
+
 @test("aof_wait_for_disk", checks=("reply", "timeout", "synced"), pulse_only=True, timeout=60)
 def aof_wait_for_disk(ctx):
     srv = ctx.start_pulse(aof=os.path.join(ctx.tmpdir, "wait.aof"))
@@ -3112,6 +3682,64 @@ def aof_databases_and_fields(ctx):
         ctx.check("expiry", log.count(b"RESTORE") == log.count(b"ABSTTL") == 2)
         raw, _ = c.command("HGETALL", "h")
         ctx.check("fields", raw == b"*2\r\n$5\r\nstays\r\n$1\r\n1\r\n", repr(raw[:200]))
+
+
+@test("arrays", checks=("restart", "restore", "memory", "gaps"), pulse_only=True)
+def arrays(ctx):
+    """Arrays after a restart, damaged payloads, and the memory of large and of sparse ones."""
+    path = os.path.join(ctx.tmpdir, "arrays.aof")
+    srv = ctx.start_pulse(aof=path)
+    rng = random.Random(7)
+    top = 2 ** 64 - 2
+
+    def used(c):
+        return int(re.search(rb"used_memory:(\d+)", c.command("INFO", "memory")[1][1])[1])
+
+    def state(c):
+        return [c.command(*q)[0] for k in "abc" for q in (("DUMP", k), ("ARINFO", k, "FULL"), ("ARNEXT", k))]
+
+    with ctx.conn(srv) as c:
+        for _ in range(3000):
+            k = rng.choice("abc")
+            i = rng.choice([rng.randrange(3000), rng.randrange(10 ** 6), rng.randrange(top)])
+            values = [rng.choice(["1", "-2.5", "text", "x" * 300, str(rng.randrange(10 ** 18))]) for _ in range(rng.randint(1, 9))]
+            c.command(*rng.choice([("ARSET", k, i, *values), ("ARINSERT", k, *values), ("ARRING", k, 500, *values), ("ARDEL", k, rng.randrange(3000)),
+                                   ("ARDELRANGE", k, i, i + 500), ("ARSEEK", k, rng.randrange(5000))]))
+        before = state(c)
+        payload = c.command("DUMP", "c")[1][1]
+        # Whatever is cut off or changed, the server answers and goes on.
+        for _ in range(2000):
+            bad = bytearray(payload)
+            if rng.random() < 0.3:
+                del bad[rng.randrange(len(bad)):]
+            else:
+                bad[rng.randrange(len(bad))] ^= 1 << rng.randrange(8)
+            raw = c.command("RESTORE", "z", "0", bytes(bad), "REPLACE")[0]
+            ctx.check("restore", raw.startswith(b"-ERR"), repr(raw))
+    srv.signal_and_wait(signal.SIGINT, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("restart", state(c) == before, "the arrays differ after a restart")
+        c.command("FLUSHALL")
+        start = used(c)
+        for _ in range(200):
+            c.command("ARINSERT", "big", *("value %d" % i for i in range(1000)))
+        full = used(c)
+        size = int(c.command("MEMORY", "USAGE", "big")[1][1])
+        ctx.check("memory", 200_000 * 8 < size < 200_000 * 40 and abs(full - start - size) < 200_000, f"{start} {full} {size}")
+        c.command("UNLINK", "big")
+        wait_until(lambda: used(c) < start + 100_000)
+        ctx.check("memory", used(c) < start + 100_000, f"{start} {used(c)}")
+        # One value in every slice, and none of the places between them take memory.
+        c.command("ARMSET", "gaps", *(x for i in range(1000) for x in (i * 2 ** 50, "v")))
+        size = int(c.command("MEMORY", "USAGE", "gaps")[1][1])
+        ctx.check("gaps", size < 1000 * 400, f"{size}")
+        for q, want in ((("ARDELRANGE", "gaps", "1", str(top)), b":999\r\n"), (("ARCOUNT", "gaps"), b":1\r\n"),
+                        (("ARSET", "gaps", str(top), "v"), b":1\r\n"), (("AROP", "gaps", "0", str(top), "USED"), b":2\r\n"),
+                        (("ARLASTITEMS", "gaps", "9000000000"), b"-ERR count exceeds maximum of 1000000 items\r\n"),
+                        (("ARGETRANGE", "gaps", "0", "1000000"), b"-ERR range exceeds maximum of 1000000 items\r\n")):
+            raw = c.command(*q)[0]
+            ctx.check("gaps", raw == want, f"{q}: {raw}")
 
 
 @test("time_is_wall_clock", checks=("close",))
@@ -4445,7 +5073,7 @@ def aof_transaction_atomic(ctx):
 
 @test(
     "backup_online",
-    checks=("idle", "incrementing", "sealed", "restore", "cleanup", "aborted", "ttl", "errors"),
+    checks=("idle", "incrementing", "sealed", "restore", "redis_reads", "redis_makes", "cleanup", "aborted", "ttl", "errors"),
     pulse_only=True,
     timeout=90,
 )
@@ -4468,6 +5096,7 @@ def backup_online(ctx):
     srv = ctx.start_pulse(extra_args=in_dir(d))
     with ctx.conn(srv) as c:
         expect_raw(c, ("SET", "k0", "v0"), b"+OK\r\n")
+        expect_raw(c, ("ARSET", "arr", "0", "one", "two", "3.5"), b":3\r\n")
         ctx.check("idle", state_of(c) == "idle" and paths_of(c) == [])
         ctx.check("errors", c.command("BACKUP", "SEAL")[0] == b"-ERR No backup ready to seal (must be in the incrementing state)\r\n")
         ctx.check("errors", c.command("BACKUP", "ABORT")[0] == b"-ERR No backup in progress\r\n")
@@ -4479,6 +5108,7 @@ def backup_online(ctx):
         ctx.check("incrementing", len(base_paths) == 1 and os.path.isabs(base_paths[0]) and os.path.isfile(base_paths[0]), repr(base_paths))
         ctx.check("errors", c.command("BACKUP", "CLEANUP")[0] == b"-ERR Backup is in progress\r\n")
         expect_raw(c, ("SET", "k1", "v1"), b"+OK\r\n")
+        expect_raw(c, ("ARMSET", "arr", "10", "ten"), b":1\r\n")
         expect_raw(c, ("MULTI",), b"+OK\r\n")
         expect_raw(c, ("SET", "k2", "v2"), b"+QUEUED\r\n")
         expect_raw(c, ("INCR", "n"), b"+QUEUED\r\n")
@@ -4507,8 +5137,51 @@ def backup_online(ctx):
         expect_raw(c, ("GET", "k1"), reply_bulk(b"v1"))
         expect_raw(c, ("GET", "k2"), reply_bulk(b"v2"))
         expect_raw(c, ("GET", "n"), reply_bulk(b"1"))
+        expect_raw(c, ("ARGET", "arr", "0"), reply_bulk(b"one"))
+        expect_raw(c, ("ARGET", "arr", "2"), reply_bulk(b"3.5"))
+        expect_raw(c, ("ARGET", "arr", "10"), reply_bulk(b"ten"))
+        expect_raw(c, ("ARCOUNT", "arr"), b":4\r\n")
         ctx.check("restore", True)
     srv2.signal_and_wait(signal.SIGTERM, 3.0)
+    # Redis loads the sealed Pulse manifest, arrays included.
+    rdir = os.path.join(ctx.tmpdir, "redis-preload")
+    os.mkdir(rdir)
+    rsrv = ctx.start_redis(["--dir", rdir, "--preload-file", "aof:" + sealed[2]])
+    with ctx.conn(rsrv) as c:
+        expect_raw(c, ("GET", "k0"), reply_bulk(b"v0"))
+        expect_raw(c, ("GET", "n"), reply_bulk(b"1"))
+        expect_raw(c, ("ARGET", "arr", "2"), reply_bulk(b"3.5"))
+        expect_raw(c, ("ARGET", "arr", "10"), reply_bulk(b"ten"))
+        ctx.check("redis_reads", True)
+    rsrv.stop(timeout=3)
+    # Redis's own BACKUP, with an array in its base and increment, loads in Pulse.
+    rdir2 = os.path.join(ctx.tmpdir, "redis-backup")
+    os.mkdir(rdir2)
+    rsrv = ctx.start_redis(["--dir", rdir2])
+    with ctx.conn(rsrv) as c:
+        expect_raw(c, ("ARSET", "arr", "0", "a", "b"), b":2\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("redis_makes", wait_until(lambda: b"incrementing" in c.command("BACKUP", "STATUS")[0], 10.0))
+        expect_raw(c, ("ARMSET", "arr", "5", "five"), b":1\r\n")
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+    rsrv.stop(timeout=3)
+    rbdir = os.path.join(rdir2, "backupdir")
+    rb = next(os.path.join(rbdir, f) for f in os.listdir(rbdir) if f.endswith(".base.rdb"))
+    ri = next(os.path.join(rbdir, f) for f in os.listdir(rbdir) if f.endswith(".incr.aof"))
+    combined2 = os.path.join(ctx.tmpdir, "restored-redis.aof")
+    with open(combined2, "wb") as f:
+        for part in (rb, ri):
+            with open(part, "rb") as g:
+                f.write(g.read())
+    d2 = os.path.join(ctx.tmpdir, "redis-backup-restore")
+    os.mkdir(d2)
+    srv3 = ctx.start_pulse(aof=combined2, extra_args=in_dir(d2))
+    with ctx.conn(srv3) as c:
+        expect_raw(c, ("ARGET", "arr", "0"), reply_bulk(b"a"))
+        expect_raw(c, ("ARGET", "arr", "5"), reply_bulk(b"five"))
+        expect_raw(c, ("ARCOUNT", "arr"), b":3\r\n")
+        ctx.check("redis_makes", True)
+    srv3.signal_and_wait(signal.SIGTERM, 3.0)
     with ctx.conn(srv) as c:
         expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
         ctx.check("cleanup", state_of(c) == "idle" and paths_of(c) == [] and not any(os.path.exists(p) for p in sealed))
@@ -4535,8 +5208,254 @@ def backup_online(ctx):
         raw, _ = c.command("BACKUP", "START")
         ctx.check("errors", raw == b"-ERR Backup directory backupdir is not empty, CLEANUP it first\r\n", repr(raw))
         expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
-        ctx.check("errors", not os.path.exists(os.path.join(bdir, "junk")))
+        ctx.check("errors", os.path.exists(os.path.join(bdir, "junk")))
     srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "backup_hardening",
+    checks=("names", "cleanup", "custom", "temps", "ttl"),
+    pulse_only=True,
+    timeout=90,
+)
+def backup_hardening(ctx):
+    """Backup names are validated, cleanup only removes Pulse's own files and huge ttls are safe."""
+    d0 = os.path.join(ctx.tmpdir, "backup-names")
+    os.mkdir(d0)
+    for value, why in (("", "backupdirname can't be empty"), ("a/b", "backupdirname can't be a path, just a dirname")):
+        rc, out, err = pulse_expect_exit(
+            ctx,
+            ["--host", "127.0.0.1", "--port", str(free_port()), "--save", "", "--dir", d0, "--backupdirname", value],
+            timeout=5.0,
+        )
+        text = (out + err).decode("utf-8", "replace")
+        ctx.check("names", rc != 0 and why in text, f"{value!r}: rc={rc} {text[-300:]!r}")
+
+    d = os.path.join(ctx.tmpdir, "backup-safety")
+    os.mkdir(d)
+    bdir = os.path.join(d, "backupdir")
+    os.mkdir(bdir)
+    keep = os.path.join(bdir, "keep.txt")
+    with open(keep, "w") as f:
+        f.write("mine")
+    victim = os.path.join(ctx.tmpdir, "symlink-victim")
+    with open(victim, "w") as f:
+        f.write("safe")
+    os.symlink(victim, os.path.join(bdir, "appendonly.aof.1.base.rdb"))
+    stale = os.path.join(bdir, "appendonly.aof.1.base.rdb.tmp")
+    stale2 = os.path.join(bdir, "appendonly.aof.manifest.tmp")
+    for path in (stale, stale2):
+        with open(path, "w") as f:
+            f.write("temp")
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+    ctx.check("cleanup", os.path.exists(keep) and os.path.exists(victim)
+              and os.path.islink(os.path.join(bdir, "appendonly.aof.1.base.rdb"))
+              and not os.path.exists(stale) and not os.path.exists(stale2), repr(os.listdir(bdir)))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    d2 = os.path.join(ctx.tmpdir, "backup-custom")
+    os.mkdir(d2)
+    cdir = os.path.join(d2, "mybacks")
+    os.mkdir(cdir)
+    with open(os.path.join(cdir, "appendonly.aof.1.base.rdb.tmp"), "w") as f:
+        f.write("stale")
+    srv = ctx.start_pulse(extra_args=in_dir(d2, "--backupdirname", "mybacks"))
+    ctx.check("custom", "no effect yet" not in srv.stderr_text(), srv.stderr_text())
+
+    def state(name):
+        raw, _ = c.command("BACKUP", "STATUS")
+        return b"$%d\r\n%s\r\n" % (len(name), name) in raw
+
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("temps", wait_until(lambda: state(b"incrementing"), 10.0)
+                  and not os.path.exists(os.path.join(cdir, "appendonly.aof.1.base.rdb.tmp")))
+        ctx.check("custom", os.path.isfile(os.path.join(cdir, "appendonly.aof.1.base.rdb")))
+        expect_raw(c, ("BACKUP", "ABORT"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+        expect_raw(c, ("CONFIG", "SET", "backup-sealed-ttl", "9223372036854775807"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("ttl", wait_until(lambda: state(b"incrementing"), 10.0))
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        time.sleep(0.35)
+        ctx.check("ttl", ping_ok("127.0.0.1", srv.port) and state(b"sealed"))
+        expect_raw(c, ("CONFIG", "SET", "backup-sealed-ttl", "0"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "debug_reload_leaves_aof",
+    checks=("reloaded", "failed_load", "restarted"),
+    pulse_only=True,
+    timeout=60,
+)
+def debug_reload_leaves_aof(ctx):
+    """DEBUG RELOAD NOSAVE changes memory but leaves the append-only file alone."""
+    d = os.path.join(ctx.tmpdir, "reload-aof")
+    os.mkdir(d)
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "old", "1"), b"+OK\r\n")
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    aof = os.path.join(d, "a.aof")
+    flags = in_dir(d, "--enable-debug-command", "yes", "--appendfsync", "always")
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k", "1"), b"+OK\r\n")
+        expect_raw(c, ("GET", "k"), reply_bulk(b"1"))
+        expect_raw(c, ("DEBUG", "RELOAD", "NOSAVE"), b"+OK\r\n")
+        expect_raw(c, ("GET", "k"), b"$-1\r\n")
+        expect_raw(c, ("GET", "old"), reply_bulk(b"1"))
+        expect_raw(c, ("SET", "last", "yes"), b"+OK\r\n")
+        with open(os.path.join(d, "dump.rdb"), "wb") as f:
+            f.write(b"broken")
+        raw = c.command("DEBUG", "RELOAD", "NOSAVE")[0]
+        ctx.check("failed_load", raw.startswith(b"-ERR Error trying to load"), repr(raw))
+        time.sleep(0.35)
+        with open(aof, "rb") as f:
+            data = f.read()
+        ctx.check("failed_load", b"last" in data and b"yes" in data, repr(data[-200:]))
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "old"), reply_bulk(b"1"))
+        expect_raw(c, ("GET", "k"), reply_bulk(b"1"))
+        expect_raw(c, ("GET", "last"), reply_bulk(b"yes"))
+        ctx.check("restarted", c.command("DBSIZE")[0] == b":3\r\n")
+        ctx.check("reloaded", True)
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "config_set_atomic_effects",
+    checks=("aof_failure", "port_failure"),
+    pulse_only=True,
+    timeout=60,
+)
+def config_set_atomic_effects(ctx):
+    """A failed CONFIG SET puts listeners and append-only mode back as they were."""
+    d = os.path.join(ctx.tmpdir, "config-rollback")
+    os.mkdir(d)
+    with open(os.path.join(d, "appendonlydir"), "w") as f:
+        f.write("not a dir")
+    srv = ctx.start_pulse(extra_args=in_dir(d, "--enable-protected-configs", "yes"))
+    oldport = srv.port
+    newport = free_port()
+    with ctx.conn(srv) as c:
+        raw, _ = c.command("CONFIG", "SET", "bind", "127.0.0.1", "port", str(newport), "appendonly", "yes")
+        ctx.check("aof_failure", b"appendonly" in raw and raw.startswith(b"-ERR"), repr(raw))
+        ctx.check("aof_failure", persistence_info(c)["aof_enabled"] == "0")
+        expect_raw(c, ("PING",), b"+PONG\r\n")
+    ctx.check("aof_failure", ping_ok("127.0.0.1", oldport))
+    try:
+        with socket.create_connection(("127.0.0.1", newport), timeout=0.5):
+            moved = True
+    except OSError:
+        moved = False
+    ctx.check("aof_failure", not moved, f"old listener still moved to {newport}")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    d2 = os.path.join(ctx.tmpdir, "config-rollback-port")
+    os.mkdir(d2)
+    srv = ctx.start_pulse(extra_args=in_dir(d2, "--enable-protected-configs", "yes"))
+    oldport = srv.port
+    hold, taken = socket.socket(), free_port()
+    try:
+        hold.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        hold.bind(("127.0.0.1", taken))
+        hold.listen(1)
+        with ctx.conn(srv) as c:
+            raw, _ = c.command("CONFIG", "SET", "port", str(taken), "appendonly", "yes")
+            ctx.check("port_failure", raw.startswith(b"-ERR CONFIG SET failed"), repr(raw))
+            ctx.check("port_failure", persistence_info(c)["aof_enabled"] == "0")
+            expect_raw(c, ("PING",), b"+PONG\r\n")
+        ctx.check("port_failure", ping_ok("127.0.0.1", oldport))
+    finally:
+        hold.close()
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "persistence_file_modes",
+    checks=("save", "appendonly", "backup"),
+    pulse_only=True,
+    timeout=60,
+)
+def persistence_file_modes(ctx):
+    """New RDB and backup base files follow the umask, like Redis."""
+    d = os.path.join(ctx.tmpdir, "file-modes")
+    os.mkdir(d)
+    port = free_port()
+    script = 'umask 0002; exec "$0" --host 127.0.0.1 --port "$1" --dir "$2" --save "" --enable-protected-configs yes --enable-debug-command yes'
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d], cwd=d,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        with Conn("127.0.0.1", port, timeout=5.0) as c:
+            c.command("SET", "a", "b")
+            c.command("SAVE")
+            ctx.check("save", os.stat(os.path.join(d, "dump.rdb")).st_mode & 0o777 == 0o664)
+            expect_raw(c, ("CONFIG", "SET", "appendonly", "yes"), b"+OK\r\n")
+            ctx.check("appendonly", os.stat(os.path.join(d, "appendonlydir", "appendonly.aof")).st_mode & 0o777 == 0o664)
+            expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+            ctx.check("backup", wait_until(lambda: b"incrementing" in c.command("BACKUP", "STATUS")[0], 10.0))
+            expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+            rb = os.path.join(d, "backupdir")
+            mode = lambda suffix: os.stat(next(os.path.join(rb, f) for f in os.listdir(rb) if f.endswith(suffix))).st_mode & 0o777
+            ctx.check("backup", mode(".base.rdb") == 0o664 and mode(".incr.aof") == 0o644 and mode(".manifest") == 0o644,
+                      f"{mode('.base.rdb'):o} {mode('.incr.aof'):o} {mode('.manifest'):o}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+@test(
+    "aof_always_write_error",
+    checks=("closed", "exited", "not_confirmed"),
+    pulse_only=True,
+    timeout=30,
+)
+def aof_always_write_error(ctx):
+    """With appendfsync always a command whose log write fails is never confirmed."""
+    d = os.path.join(ctx.tmpdir, "always-error")
+    os.mkdir(d)
+    aof = os.path.join(d, "a.aof")
+    port = free_port()
+    script = "trap '' XFSZ; ulimit -f 1; exec \"$0\" --host 127.0.0.1 --port \"$1\" --dir \"$2\" --save '' --aof \"$3\" --appendfsync always"
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d, aof],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        c = Conn("127.0.0.1", port, timeout=5.0)
+        closed = False
+        error = None
+        try:
+            for i in range(200):
+                raw, _ = c.command("SET", f"k{i}", "x" * 100)
+                if raw != b"+OK\r\n":
+                    error = raw
+                    break
+        except (ConnClosed, OSError, socket.timeout):
+            closed = True
+        finally:
+            c.close()
+        ctx.check("not_confirmed", error is None, repr(error))
+        ctx.check("closed", closed or proc.poll() is not None)
+        wait_until(lambda: proc.poll() is not None, 5.0)
+        ctx.check("exited", proc.returncode != 0, f"rc={proc.returncode}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -4566,7 +5485,7 @@ def snapshot_fill(rng, count):
             yield ("SELECT", i * 12 // count)
         key = "k%d" % i
         many = rng.choice([1, 3, 20, 130, 600]) if rng.random() < 0.3 else rng.randrange(1, 12)
-        kind = i % 7
+        kind = i % 8
         if kind == 0:
             yield ("SET", key, text())
         elif kind == 1:
@@ -4581,12 +5500,15 @@ def snapshot_fill(rng, count):
             yield ("HSET", key, "f", "v", *(x for _ in range(many) for x in (text(), text())))
             if rng.random() < 0.5:
                 yield ("HPEXPIREAT", key, now + rng.randrange(10**6, 10**9), "FIELDS", 1, "f")
-        else:
+        elif kind == 6:
             for j in range(min(many, 140)):
                 yield ("XADD", key, f"{j + 1}-{rng.randrange(9)}", rng.choice("abc"), text(), "n", text())
             yield ("XGROUP", "CREATE", key, "g", 0)
             yield ("XREADGROUP", "GROUP", "g", "c", "COUNT", 4, "STREAMS", key, ">")
             yield ("XDEL", key, "2-1")
+        else:
+            yield ("ARSET", key, "0", *(text() for _ in range(min(many, 24))))
+            yield ("ARMSET", key, str(rng.randrange(30, 900)), text())
         if rng.random() < 0.3:
             yield ("PEXPIREAT", key, now + rng.randrange(10**6, 10**10))
 
@@ -4613,6 +5535,7 @@ def everything(conn, encodings=True):
             asks = {
                 "string": [("GET", key)], "list": [("LRANGE", key, 0, -1)], "set": [("SMEMBERS", key)], "hash": [("HGETALL", key)],
                 "zset": [("ZRANGE", key, 0, -1, "WITHSCORES")], "stream": [("XRANGE", key, "-", "+"), ("XINFO", "GROUPS", key), ("XPENDING", key, "g")],
+                "array": [("ARINFO", key), ("ARNEXT", key), ("ARGETRANGE", key, 0, 1000)],
             }[kind]
             got = [conn.command(*a)[1][1] for a in asks]
             if kind == "set":
@@ -4678,6 +5601,237 @@ def snapshot_both_ways(ctx):
         with ctx.conn(redis) as c:
             check_same(ctx, name, everything(c), want)
         redis.signal_and_wait(signal.SIGKILL, 3.0)
+
+
+@test(
+    "rdb_functions",
+    checks=("redis_to_pulse", "pulse_to_redis", "reload", "old_functions_cleared", "hostile", "oversized", "old_format", "startup"),
+    pulse_only=True,
+    timeout=120,
+)
+def rdb_functions(ctx):
+    """Libraries travel in RDB files both ways, and damaged ones fail cleanly."""
+    lib1 = "#!lua name=alpha\nredis.register_function{function_name='add', callback=function(keys,args) return tonumber(args[1])+tonumber(args[2]) end, flags={'no-writes'}, description='adds'}\n"
+    lib2 = "#!lua name=beta\nredis.register_function('put', function(keys,args) redis.call('set', keys[1], args[1]) return redis.call('get', keys[1]) end)\n"
+    d = os.path.join(ctx.tmpdir, "function-rdb")
+    os.mkdir(d)
+    redis = ctx.start_redis(in_dir(d))
+    with ctx.conn(redis) as c:
+        expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", lib1), b"$5\r\nalpha\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", lib2), b"$4\r\nbeta\r\n")
+        expect_raw(c, ("FCALL", "add", "0", "2", "3"), b":5\r\n")
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+    redis.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
+        expect_raw(c, ("FCALL", "add", "0", "4", "5"), b":9\r\n")
+        expect_raw(c, ("FCALL", "put", "1", "p", "x"), reply_bulk(b"x"))
+        listing = c.command("FUNCTION", "LIST")[0]
+        ctx.check("redis_to_pulse", b"alpha" in listing and b"beta" in listing and b"no-writes" in listing and b"adds" in listing, repr(listing))
+        expect_raw(c, ("DEBUG", "RELOAD"), b"+OK\r\n")
+        expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
+        expect_raw(c, ("FCALL", "add", "0", "1", "1"), b":2\r\n")
+        listing = c.command("FUNCTION", "LIST")[0]
+        ctx.check("reload", b"alpha" in listing and b"beta" in listing and listing.count(b"library_name") == 2, repr(listing))
+        # Reloading a file without libraries forgets the old ones, as Redis does.
+        expect_raw(c, ("FUNCTION", "FLUSH"), b"+OK\r\n")
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", lib1), b"$5\r\nalpha\r\n")
+        expect_raw(c, ("DEBUG", "RELOAD", "NOSAVE"), b"+OK\r\n")
+        ctx.check("old_functions_cleared", c.command("FUNCTION", "LIST")[0] == b"*0\r\n", repr(c.command("FUNCTION", "LIST")[0]))
+        expect_raw(c, ("FUNCTION", "LOAD", lib1), b"$5\r\nalpha\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", lib2), b"$4\r\nbeta\r\n")
+        expect_raw(c, ("FCALL", "put", "1", "q", "y"), reply_bulk(b"y"))
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    redis = ctx.start_redis(in_dir(d))
+    with ctx.conn(redis) as c:
+        expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
+        expect_raw(c, ("GET", "p"), reply_bulk(b"x"))
+        expect_raw(c, ("GET", "q"), reply_bulk(b"y"))
+        expect_raw(c, ("FCALL", "add", "0", "6", "7"), b":13\r\n")
+        listing = c.command("FUNCTION", "LIST")[0]
+        ctx.check("pulse_to_redis", b"alpha" in listing and b"beta" in listing and b"adds" in listing, repr(listing))
+    redis.signal_and_wait(signal.SIGKILL, 3.0)
+
+    # Damaged, hostile and oversized libraries are refused without taking the server down.
+    d2 = os.path.join(ctx.tmpdir, "bad-function-rdb")
+    os.mkdir(d2)
+    srv = ctx.start_pulse(extra_args=in_dir(d2))
+
+    def sized(v):
+        if v < 64:
+            return bytes([v])
+        if v < 16384:
+            return bytes([0x40 | (v >> 8), v & 255])
+        return b"\x81" + struct.pack(">Q", v)
+
+    def rdb(body):
+        head = b"REDIS0017" + body + b"\xff"
+        return head + crc64_jones(head).to_bytes(8, "little")
+
+    def lib(code):
+        return b"\xf5" + sized(len(code)) + code
+
+    hostile = {
+        "no_name": lib(b"#!lua\nredis.register_function('f', function() return 1 end)"),
+        "bad_head": lib(b"#!\nredis.register_function('f', function() return 1 end)"),
+        "bad_engine": lib(b"#!python name=x\nreturn 1"),
+        "compile": lib(b"#!lua name=bad\nthis is not lua !!"),
+        "runtime": lib(b"#!lua name=bad\nerror('boom')"),
+        "loop": lib(b"#!lua name=bad\nwhile true do end"),
+        "empty": lib(b""),
+    }
+    with ctx.conn(srv) as c:
+        for name, body in hostile.items():
+            with open(os.path.join(d2, "dump.rdb"), "wb") as f:
+                f.write(rdb(body))
+            raw, _ = c.command("DEBUG", "RELOAD", "NOSAVE")
+            ctx.check("hostile", raw.startswith(b"-ERR Error trying to load"), f"{name}: {raw!r}")
+            ctx.check("hostile", c.command("PING")[0] == b"+PONG\r\n", name)
+            ctx.check("hostile", c.command("FUNCTION", "LIST")[0] == b"*0\r\n", name)
+        for name, body in (
+            ("declared_huge", b"\xf5\x81" + struct.pack(">Q", 67_108_865)),
+            ("compressed_huge", b"\xf5\xc3" + sized(0) + sized(67_108_865)),
+            ("bad_lzf", b"\xf5\xc3" + sized(4) + sized(16) + b"nope"),
+        ):
+            with open(os.path.join(d2, "dump.rdb"), "wb") as f:
+                f.write(rdb(body))
+            raw, _ = c.command("DEBUG", "RELOAD", "NOSAVE")
+            ctx.check("oversized", raw.startswith(b"-ERR Error trying to load"), f"{name}: {raw!r}")
+            ctx.check("oversized", c.command("PING")[0] == b"+PONG\r\n", name)
+        with open(os.path.join(d2, "dump.rdb"), "wb") as f:
+            f.write(rdb(b"\xf6" + sized(4) + b"x\ny\n"))
+        raw, _ = c.command("DEBUG", "RELOAD", "NOSAVE")
+        ctx.check("old_format", raw.startswith(b"-ERR Error trying to load"), repr(raw))
+        ctx.check("old_format", c.command("PING")[0] == b"+PONG\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    # Startup also refuses one cleanly rather than trapping.
+    with open(os.path.join(d2, "dump.rdb"), "wb") as f:
+        f.write(rdb(lib(b"#!lua name=bad\nwhile true do end")))
+    rc, out, err = pulse_expect_exit(ctx, ["--host", "127.0.0.1", "--port", str(free_port()), "--dir", d2, "--save", ""], timeout=10.0)
+    ctx.check("startup", rc == 1 and b"function library" in err, f"rc={rc} {err!r}")
+
+
+@test(
+    "script_functions_rewrite_backup",
+    checks=("rewrite", "rewrite_redis", "backup_restore", "backup_redis", "redis_backup"),
+    pulse_only=True,
+    timeout=150,
+)
+def script_functions_rewrite_backup(ctx):
+    """Functions stay through a log rewrite and through backups, in both directions."""
+    one = "#!lua name=one\nredis.register_function('g', function() return 'g' end)\nredis.register_function('f', function(keys,args) redis.call('set',keys[1],args[1]) return 1 end)"
+    two = "#!lua name=two\nredis.register_function('h', function() return 42 end)"
+    aof = os.path.join(ctx.tmpdir, "functions-rewrite.aof")
+    flags = ["--enable-debug-command", "yes", "--appendfsync", "always"]
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "base", "1"), b"+OK\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", one), b"$3\r\none\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", two), b"$3\r\ntwo\r\n")
+        expect_raw(c, ("FCALL", "f", "1", "k", "v"), b":1\r\n")
+        expect_raw(c, ("BGREWRITEAOF",), b"+Background append only file rewriting started\r\n")
+        ctx.check("rewrite", wait_until(lambda: persistence_info(c)["aof_rewrite_in_progress"] == "0", 20.0))
+        c.command("SAVE")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    with open(aof, "rb") as f:
+        data = f.read()
+    ctx.check("rewrite", data.startswith(b"REDIS0017") and b"#!lua name=one" in data and b"#!lua name=two" in data, repr(data[:120]))
+    # Redis reads the rewritten log as an RDB file.
+    rd = os.path.join(ctx.tmpdir, "redis-reads-rewrite")
+    os.mkdir(rd)
+    with open(aof, "rb") as f, open(os.path.join(rd, "dump.rdb"), "wb") as g:
+        g.write(f.read())
+    redis = ctx.start_redis(in_dir(rd))
+    with ctx.conn(redis) as c:
+        expect_raw(c, ("GET", "base"), reply_bulk(b"1"))
+        expect_raw(c, ("FCALL", "g", "0"), reply_bulk(b"g"))
+        expect_raw(c, ("FCALL", "f", "1", "rk", "rv"), b":1\r\n")
+        ctx.check("rewrite_redis", True)
+    redis.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "base"), reply_bulk(b"1"))
+        expect_raw(c, ("GET", "k"), reply_bulk(b"v"))
+        expect_raw(c, ("FCALL", "g", "0"), reply_bulk(b"g"))
+        expect_raw(c, ("FCALL", "h", "0"), b":42\r\n")
+        expect_raw(c, ("FCALL", "f", "1", "k2", "v2"), b":1\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    # A sealed Pulse backup keeps functions in its base and increment.
+    d = os.path.join(ctx.tmpdir, "functions-backup")
+    os.mkdir(d)
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "b0", "0"), b"+OK\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", one), b"$3\r\none\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        raw, _ = c.command("BACKUP", "STATUS")
+        ctx.check("backup_restore", wait_until(lambda: b"$12\r\nincrementing\r\n" in c.command("BACKUP", "STATUS")[0], 10.0))
+        expect_raw(c, ("FUNCTION", "LOAD", two), b"$3\r\ntwo\r\n")
+        expect_raw(c, ("FCALL", "f", "1", "bk", "bv"), b":1\r\n")
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        raw, _ = c.command("BACKUP", "LIST")
+        sealed = [p.decode() for p in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
+        ctx.check("backup_restore", len(sealed) == 3, repr(sealed))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    combined = os.path.join(ctx.tmpdir, "functions-restored.aof")
+    with open(combined, "wb") as f:
+        for p in (sealed[0], sealed[1]):
+            with open(p, "rb") as g:
+                f.write(g.read())
+    srv = ctx.start_pulse(aof=combined, extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "b0"), reply_bulk(b"0"))
+        expect_raw(c, ("GET", "bk"), reply_bulk(b"bv"))
+        expect_raw(c, ("FCALL", "g", "0"), reply_bulk(b"g"))
+        expect_raw(c, ("FCALL", "h", "0"), b":42\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    # Redis preloads the sealed manifest with its functions.
+    rd2 = os.path.join(ctx.tmpdir, "redis-preload-functions")
+    os.mkdir(rd2)
+    redis = ctx.start_redis(["--dir", rd2, "--preload-file", "aof:" + sealed[2]])
+    with ctx.conn(redis) as c:
+        expect_raw(c, ("GET", "b0"), reply_bulk(b"0"))
+        expect_raw(c, ("GET", "bk"), reply_bulk(b"bv"))
+        expect_raw(c, ("FCALL", "g", "0"), reply_bulk(b"g"))
+        expect_raw(c, ("FCALL", "h", "0"), b":42\r\n")
+        ctx.check("backup_redis", True)
+    redis.signal_and_wait(signal.SIGKILL, 3.0)
+
+    # Redis's own backup with functions loads in Pulse.
+    rd3 = os.path.join(ctx.tmpdir, "redis-backup-functions")
+    os.mkdir(rd3)
+    redis = ctx.start_redis(in_dir(rd3))
+    with ctx.conn(redis) as c:
+        expect_raw(c, ("SET", "r0", "0"), b"+OK\r\n")
+        expect_raw(c, ("FUNCTION", "LOAD", one), b"$3\r\none\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("redis_backup", wait_until(lambda: b"$12\r\nincrementing\r\n" in c.command("BACKUP", "STATUS")[0], 10.0))
+        expect_raw(c, ("FUNCTION", "LOAD", two), b"$3\r\ntwo\r\n")
+        expect_raw(c, ("FCALL", "f", "1", "rk2", "rv2"), b":1\r\n")
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        raw, _ = c.command("BACKUP", "LIST")
+        rsealed = [p.decode() for p in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
+        ctx.check("redis_backup", len(rsealed) == 3, repr(rsealed))
+    redis.signal_and_wait(signal.SIGKILL, 3.0)
+    combined2 = os.path.join(ctx.tmpdir, "redis-functions-restored.aof")
+    with open(combined2, "wb") as f:
+        for p in (rsealed[0], rsealed[1]):
+            with open(p, "rb") as g:
+                f.write(g.read())
+    d3 = os.path.join(ctx.tmpdir, "redis-functions-restore")
+    os.mkdir(d3)
+    srv = ctx.start_pulse(aof=combined2, extra_args=in_dir(d3))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "r0"), reply_bulk(b"0"))
+        expect_raw(c, ("GET", "rk2"), reply_bulk(b"rv2"))
+        expect_raw(c, ("FCALL", "g", "0"), reply_bulk(b"g"))
+        expect_raw(c, ("FCALL", "h", "0"), b":42\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
 
 
 @test("snapshot_background", checks=("replies", "saved", "rule", "clients", "schedule", "flushall", "restart"), pulse_only=True, timeout=60)
@@ -4808,7 +5962,6 @@ def snapshot_refused(ctx):
     refused("damaged", good[:-12], b"cut short")
     refused("damaged", good[:-1] + bytes([good[-1] ^ 1]), b"checksum")
     refused("unsupported", from_redis(("SELECT", 18), ("SET", "a", 1)), b"--databases")
-    refused("unsupported", from_redis(("FUNCTION", "LOAD", "#!lua name=l\nredis.register_function('f', function() return 1 end)")), b"FUNCTION FLUSH")
     refused("unsupported", from_redis(("VADD", "vec", "VALUES", 2, 1, 2, "e")), b'"vec"')
 
 

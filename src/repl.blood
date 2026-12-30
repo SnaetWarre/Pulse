@@ -257,7 +257,7 @@ pub fn wants_journal(ctx: pulse.ctx.Ctx) -> bool {
 }
 
 pub fn refresh_journaling(mut ctx: pulse.ctx.Ctx) {
-    ctx.db.journaling = ctx.aof.is_some() || ctx.backup.capturing() || wants_journal(ctx)
+    ctx.db.journaling = ctx.aof.is_some() || pulse.backup.capturing(ctx) || wants_journal(ctx)
 }
 
 fn backlog_cap(ctx: pulse.ctx.Ctx) -> u64 {
@@ -395,7 +395,7 @@ pub fn pump_journal(mut ctx: pulse.ctx.Ctx) {
         ctx.repl.journal_at = len
         if ctx.repl.role == ROLE_MASTER { master_stream(mut ctx, bytes.view_of()) }
     }
-    if ctx.aof.is_none() && !ctx.backup.capturing() && ctx.db.journal.len() > 0 {
+    if ctx.aof.is_none() && !pulse.backup.capturing(ctx) && ctx.db.journal.len() > 0 {
         ctx.db.journal.clear()
         ctx.db.journal_epoch += 1
         ctx.repl.journal_epoch = ctx.db.journal_epoch
@@ -1307,6 +1307,7 @@ fn rdb_begin(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs } {
 fn rdb_load_bytes(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64) -> bool {
     let fresh = ctx.db.shell()
     let old = std.mem.replace(mut ctx.db, fresh)
+    let old_scripts = std.mem.replace(mut ctx.scripts, pulse.script.Scripts {})
     let ok = try {
         let _ = pulse.snapshot.load(mut ctx, data, now, false)?
         true
@@ -1316,6 +1317,7 @@ fn rdb_load_bytes(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64) -> bool {
     if !ok {
         let bad = std.mem.replace(mut ctx.db, old)
         let _ = bad
+        let _ = std.mem.replace(mut ctx.scripts, old_scripts)
         return false
     }
     true
@@ -1324,6 +1326,7 @@ fn rdb_load_bytes(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64) -> bool {
 fn rdb_load_file(mut ctx: pulse.ctx.Ctx, path: str, now: i64, keep_on_fail: bool) -> bool needs { std.sys.Fs } {
     let fresh = ctx.db.shell()
     let old = std.mem.replace(mut ctx.db, fresh)
+    let old_scripts = std.mem.replace(mut ctx.scripts, pulse.script.Scripts {})
     let ok = try {
         if pulse.snapshot.load_file(mut ctx, path, now, false)? is .Some(_) { true } else { false }
     } catch {
@@ -1333,6 +1336,7 @@ fn rdb_load_file(mut ctx: pulse.ctx.Ctx, path: str, now: i64, keep_on_fail: bool
     if !ok {
         let bad = std.mem.replace(mut ctx.db, old)
         let _ = bad
+        let _ = std.mem.replace(mut ctx.scripts, old_scripts)
         if !keep_on_fail { std.sys.Fs.remove(path) ?? () }
         return false
     }
@@ -1402,7 +1406,7 @@ fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox:
                     sink.clear()
                 }
                 parser.finish()
-                if (ctx.aof.is_some() || ctx.backup.capturing()) && !is_getack && !is_ping {
+                if (ctx.aof.is_some() || pulse.backup.capturing(ctx)) && !is_getack && !is_ping {
                     ctx.db.journal.push_bytes(raw.view_of())
                 }
                 ctx.repl.link.last_io_ms = now

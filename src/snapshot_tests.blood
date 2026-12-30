@@ -33,15 +33,50 @@ fn file(body: [u8]) -> Vec<u8> {
     b
 }
 
-const LINES: [str; 12] = [
+const LINES: [str; 14] = [
     "SET s 12345", "SET text hello-hello-hello-hello-hello-hello-hello", "RPUSH l a b 3", "SADD ints 1 2 70000", "SADD names x y",
     "ZADD z 1.5 a -inf b", "HSET h f v g w", "HSET t f v g w", "HPEXPIREAT t 5000000 FIELDS 1 f", "XADD x 1-1 a b",
-    "XGROUP CREATE x g 0", "PEXPIREAT s 9000000",
+    "XGROUP CREATE x g 0", "PEXPIREAT s 9000000", "ARSET ar 0 1 two 3.5 four", "ARMSET ar 10 gap",
 ]
-const ASKS: [str; 12] = [
+const ASKS: [str; 16] = [
     "GET s", "GET text", "LRANGE l 0 -1", "SMEMBERS ints", "SMEMBERS names", "ZRANGE z 0 -1 WITHSCORES", "HGETALL h", "HPEXPIRETIME t FIELDS 2 f g",
-    "XRANGE x - +", "XINFO GROUPS x", "PEXPIRETIME s", "DBSIZE",
+    "XRANGE x - +", "XINFO GROUPS x", "PEXPIRETIME s", "ARGETRANGE ar 0 12", "ARINFO ar", "ARNEXT ar", "ARCOUNT ar", "DBSIZE",
 ]
+
+/// A command that creates a key of each kind. Adding a kind to `pulse.db.Kind` breaks this match,
+/// so the new kind must also be added to the snapshot round-trip below.
+fn sample_of(kind: pulse.db.Kind) -> str {
+    match kind {
+        .Str => "SET probe str",
+        .List => "RPUSH probe a b",
+        .Hash => "HSET probe f v",
+        .Set => "SADD probe x y",
+        .ZSet => "ZADD probe 1 a",
+        .Stream => "XADD probe 1-1 a b",
+        .Array => "ARSET probe 0 a 2 b",
+        .Json => "",
+    }
+}
+
+test "every kind with a value has a snapshot and DUMP form" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, pulse.process.Sys } {
+        let td = std.r#test.TempDir.with_prefix("kind")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "dump.rdb")?
+        let temp = std.r#test.TempDir.join(td, "temp.rdb")?
+        for kind in pulse.db.Kind.values() {
+            let line = sample_of(kind)
+            if kind == pulse.db.Kind.Json { assert line.len == 0; continue }
+            assert line.len > 0
+            let ctx = context()
+            assert !say(mut ctx, line).starts_with("-")
+            save(mut ctx, path, temp, Style {})?
+            let back = context()
+            assert load_file(mut back, path, 1_000_000, false)? is .Some(_)
+            assert say(mut back, "DUMP probe") == say(mut ctx, "DUMP probe")
+        }
+    }
+}
 
 test "a snapshot holds every type in every database, with and without compression and checksum" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, pulse.process.Sys } {
@@ -59,7 +94,7 @@ test "a snapshot holds every type in every database, with and without compressio
             assert !std.sys.Fs.exists(temp)?
             let back = context()
             let got = load_file(mut back, path, 1_000_000, false)?
-            assert got is .Some(l) && l.keys == 10 && l.expired == 0 && l.end == std.sys.Fs.stat(path)?.len
+            assert got is .Some(l) && l.keys == 11 && l.expired == 0 && l.end == std.sys.Fs.stat(path)?.len
             assert ctx.db.use_db(0)
             for ask in ASKS { assert say(mut back, ask) == say(mut ctx, ask) }
             assert back.db.use_db(9)
@@ -92,9 +127,10 @@ test "a file that can't be loaded says why" {
     assert why(b"REDIS00x7") == "it is not an RDB file"
     assert why(b"REDIS0099\xff").starts_with("it has version 99")
     assert why(file(b"\xfe\x14\xff")).starts_with("it uses database 20, and there are 16")
-    assert why(file(b"\xf5\x01a\xff")).starts_with("it holds functions")
+    assert why(file(b"\xf5\x01a\xff")).starts_with("it holds a function library")
+    assert why(file(b"\xf5\x81\xff\xff\xff\xff\xff\xff\xff\xff\xff")).starts_with("it is damaged or cut short")
     assert why(file(b"\x07\x01a\xff")).starts_with("its key \"a\" in database 0 is a value of a module")
-    assert why(file(b"\x1c\x01a\xff")).starts_with("its key \"a\" in database 0 is an array")
+    assert why(file(b"\x1c\x01a\xff")).starts_with("it is damaged or cut short")
     assert why(file(b"\xc8\xff")).starts_with("it has a part of unknown kind 200")
     assert why(file(b"\x00\x01a\x01b\x00\x01a\x01c\xff")).starts_with("it has the key \"a\" twice")
     let good = file(b"\x00\x01a\x01b\xff")
@@ -104,6 +140,32 @@ test "a file that can't be loaded says why" {
     assert why(good) == "its checksum is wrong, so it is damaged"
     for i in good.len() - 8..good.len() { good[i] = 0 }
     assert why(good) == ""
+}
+
+test "a snapshot writes and loads function libraries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, pulse.process.Sys } {
+        let td = std.r#test.TempDir.with_prefix("funcs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "dump.rdb")?
+        let temp = std.r#test.TempDir.join(td, "temp.rdb")?
+        let code = "#!lua name=one\nredis.register_function('f',function() return 21 end)"
+        let body: Vec<u8> = []
+        body.push(0xf5u8)
+        pulse.rdb.write_string(mut body, std.bytes.of_str(code), true)
+        body.push(0xffu8)
+        let data = file(body.view_of())
+        let ctx = context()
+        let got = load(mut ctx, data, 1_000_000, false)?
+        assert got.keys == 0
+        assert say(mut ctx, "FCALL f 0") == ":21\r\n"
+        save(mut ctx, path, temp, Style {})?
+        let saved = std.sys.Fs.read(path)?
+        assert std.bytes.find_byte(saved.view_of(), 0, saved.len(), 0xf5u8) < saved.len()
+        let back = context()
+        assert load_file(mut back, path, 1_000_000, false)? is .Some(_)
+        assert say(mut back, "FCALL f 0") == ":21\r\n"
+        assert say(mut back, "FUNCTION LIST") .len() > 0
+    }
 }
 
 test "a snapshot that names many keys can't make the keyspace reserve much" {
@@ -200,5 +262,24 @@ test "a rewritten log has the same keys and the changes since" {
             pulse.aof.Corrupt { .. } | std.sys.IoError { .. } => false,
         }
         assert refused
+    }
+}
+
+test "a snapshot child with no parent fails and removes its temporary file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, pulse.process.Sys } {
+        let td = std.r#test.TempDir.with_prefix("orphan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "temp.rdb")?
+        let ctx = context()
+        let _ = say(mut ctx, "SET a b")
+        let style = Style { pipe: 999_999, parent: 0 }
+        let failed = try {
+            write_file(mut ctx, path, style)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed
+        assert !std.sys.Fs.exists(path)?
     }
 }

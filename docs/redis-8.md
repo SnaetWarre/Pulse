@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG` and `ACL` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, array, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG`, `ACL`, scripting and function commands.
 
 - Replication works in both roles with Redis 8.12.2 and Pulse: `PSYNC`, `SYNC`, `REPLCONF`, `REPLICAOF`/`SLAVEOF`, chained replicas, partial resync, `WAIT`, `WAITAOF`, `FAILOVER`, `ROLE` and the `INFO` fields. These differ:
   - Redis 8's dual-channel RDB transfer (`RDBCHANNELSYNC` and `rdb-channel-repl`) is not implemented. Pulse never offers the capability and ignores it when a replica offers it; it uses the classic single-channel length or `$EOF:` transfer, which Redis 8 replicas and Pulse replicas accept from each other.
@@ -132,7 +132,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
   - Scripts and functions are not supported yet, so their replication behaviour (and RDB function opcodes) is not present.
 - `WAIT` and `WAITAOF` count ACKed replicas, insert `REPLCONF GETACK *`, and work with real Redis replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
 - There is no cluster mode. `CLUSTER`, `ASKING`, `READONLY` and `READWRITE` give the error that Redis gives when it is off.
-- Pulse refuses to start with a `dump.rdb` that holds vector sets, arrays, functions or hash templates, and names what it found. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2.
+- Pulse refuses to start with a `dump.rdb` that holds vector sets, functions or hash templates, and names what it found. Arrays are saved, rewritten and backed up like the other types. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2.
 - `appendonly`, `appendfilename` and `appenddirname` choose the log file (`dir/appenddirname/appendfilename`). `BGREWRITEAOF` without AOF writes a log that the next start only loads with `appendonly yes`.
 - `BACKUP` writes a base RDB, an incremental RESP log and a manifest in `backupdirname`. `backup-sealed-ttl` removes sealed files automatically. Pulse doesn't have Redis's `preload-file` setting to load a manifest.
 - A transaction is marked by `MULTI` and `EXEC` in the log, so a crash that cuts its end off doesn't apply part of it.
@@ -187,6 +187,12 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `RESTORE` of a small hash, set or sorted set takes 3 to 6 times as long as in Redis, about 9 to 24 microseconds for 100 items. Redis stores the packed bytes as they are, and Pulse builds its own tables.
 - `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
 - Set commands may return members in another order, which Redis leaves open. `SMEMBERS` on a small set of integers sorts them, as Redis does.
+- `ARINFO` describes how Redis would arrange the array, not how Pulse does. The numbers are the same as long as `array-sparse-kmin` and `array-sparse-kmax` stay what they were when the array was made. After a change, the ones that `FULL` adds can be a little off.
+- `ARLASTITEMS` refuses to reply with more than 1,000,000 places if some of them are empty, as `ARGETRANGE` does. In Redis two values far apart are enough for a reply without end.
+- `ARGREP` with `RE` finds the same as Redis with these exceptions. In some patterns Redis lets `$` match before a zero byte, and minds the case of `\x41` with `NOCASE`. Redis lets letters through that a set excludes, when a range follows a letter that is in it, as in `[^aa-c]`, or a class does and `NOCASE` is on, as in `[^ab[:alpha:]]`. When a flag such as `(?i)` or a comment stands inside a group, Redis applies a `|` or a repetition behind that group to something else than the group. Pulse has no approximate matching, such as `{~1}`. Redis 8.12.2 accepts it, and can crash on it.
+- A pattern that would take more than 20,000 instructions, such as `((a{0,255}){0,255}){0,255}`, gets `Out of memory`. One `ARGREP` ends with `ERR regular expression takes too long` when its patterns need more than 100 million steps, not counting one per byte. Redis has neither limit, and this pattern stopped it in our test.
+- An array index with a zero byte in it is an error. Redis stops reading there.
+- `RESTORE` of an array keeps every double as it was dumped. Redis drops the last two bits of one that it would not have written.
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
 - An expired hash field or set member that nobody has removed yet still counts in Redis for a moment, for instance in the replies of `HLEN`, `SCARD`, `HDEL` and `SREM`. Pulse removes it before the command runs, and sends the `hexpired` or `sexpired` event then. `ZUNION` and its relatives refuse a set with expiring members, and in that moment only Redis still does.
 - `OBJECT ENCODING` goes by what a value is now. In Redis its history counts too, so the two can differ after:
@@ -215,3 +221,13 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `subexpiry` in `INFO keyspace` counts the hashes with an expiring field at that moment. Redis still counts one after `HPERSIST`.
 - `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
 - `SET` with `GET` and a digest of the wrong length replies with the error only. Redis sends the old value and then the error, which is one reply too many.
+- The Lua debugger is not implemented. `SCRIPT DEBUG YES|SYNC|NO` is remembered per connection, and `EVALSHA`/`EVALSHA_RO` are refused while it is on as Redis does, but `EVAL` runs straight away instead of pausing for debugger commands, and `redis.breakpoint` and `redis.debug` do nothing.
+- `EVAL` keeps at most 500 scripts it compiled and drops the least recently used one. `SCRIPT LOAD` scripts stay until `SCRIPT FLUSH`. Redis keeps every script until it is flushed.
+- Lua `pairs` and `cjson.encode` visit string keys of a table in insertion order, where Redis follows its Lua hash table order. Values agree; the order of named fields in JSON and in `pairs` output can differ. `FUNCTION LIST` and `FUNCTION DUMP` also use the order libraries were loaded.
+- `cjson.encode` fails with `ERR not enough memory` once one call would build more than 64 MiB. This stops a tiny table with a huge sparse array and the sparse check turned off from taking the server for a long time, as it does in Redis.
+- Expressions made only of numeric literals can fold signed zero the other way, for example `(-0.0) + (0)` gives `-0` in Pulse and `0` in Redis. Numbers computed at run time agree.
+- A script's Lua VM has a 512 MiB memory limit, shared by every script the server runs, and functions keep their compiled code in it after loading.
+- Lua's compiler counts its temporary parse and code-generation memory against that 512 MiB limit and stops after 1,000,000 parser steps; `loadstring` or `load` returns nil and `not enough memory` for a chunk above the limit. It also runs as one native call, so a very large chunk may delay other clients until it gives up instead of getting BUSY.
+- `string.dump` always fails with `unable to dump given function`, and `load`/`loadstring` accept source text only, not bytecode. This keeps bytecode from bypassing the parser and the limits above.
+- A plain `string.find` on very long input stops after 60,000,000 matching steps and raises `pattern too complex`; Redis searches until it finishes and returns nil. The same step limit is documented for patterns, and here it also applies to plain searches.
+- `table.sort` sorts in place with a heap sort rather than the reference's quicksort. For an order that is not a strict order the resulting permutation may differ (it is unspecified either way), and a comparator sees a different number of calls. Nested sorts reach `C stack overflow` at the same depth as Redis.

@@ -206,17 +206,43 @@ pub fn emit_override(mut ctx: pulse.ctx.Ctx) {
     ctx.override.clear()
 }
 
-/// Marks the start of a transaction in the log. Commands between it and `journal_end` are replayed
-/// together, or not at all when a crash leaves the end off.
-pub fn journal_begin(mut ctx: pulse.ctx.Ctx) {
-    if !ctx.db.journaling || ctx.replay { return }
-    ctx.db.journal_here()
-    ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
+/// Starts grouping the log's writes from now on. Returns where they begin, to hand to `journal_end`,
+/// or nothing when nothing is logged. Nothing is written yet: a group with fewer than two writes
+/// stays exactly as it was, and two or more get `MULTI` and `EXEC` around them.
+pub fn journal_begin(ctx: pulse.ctx.Ctx) -> Option<u64> {
+    if !ctx.db.journaling || ctx.replay { return .None }
+    .Some(ctx.db.journal.len())
 }
 
-/// Marks the end of a transaction in the log.
-pub fn journal_end(mut ctx: pulse.ctx.Ctx) {
-    if !ctx.db.journaling || ctx.replay { return }
+/// Wraps the writes from `mark` on as one transaction when there are at least two, so a crash that
+/// leaves its end off loses none of them and an empty or one-command group costs nothing extra.
+pub fn journal_end(mut ctx: pulse.ctx.Ctx, mark: Option<u64>) {
+    let .Some(at) = mark else { return }
+    if !ctx.db.journaling || ctx.replay || at >= ctx.db.journal.len() { return }
+    let all = ctx.db.journal.view_of()
+    let tail = all[at..all.len()]
+    let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
+    let wrap_at: u64 = 0
+    let count: u64 = 0
+    loop {
+        match parser.next(tail) {
+            .Ready => {
+                if pulse.cmd.name_is(parser.arg(tail, 0), "SELECT") {
+                    if count == 0 { wrap_at = parser.pos }
+                } else {
+                    count += 1
+                }
+                parser.finish()
+            }
+            _ => break,
+        }
+    }
+    if count < 2 { return }
+    let cut = at + wrap_at
+    let rest = ctx.db.journal.view_of()[cut..ctx.db.journal.len()].to_vec()
+    ctx.db.journal.truncate(cut)
+    ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
+    ctx.db.journal.push_bytes(rest.view_of())
     ctx.db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
 }
 
@@ -293,7 +319,7 @@ fn route(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         pulse.table.F_ARRAY => pulse.cmd_array.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
         pulse.table.F_VECTOR => pulse.cmd_vector.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
         pulse.table.F_PUBSUB => pulse.cmd_pubsub.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
-        pulse.table.F_SCRIPT => pulse.cmd_script.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_SCRIPT => pulse.script.dispatch(mut ctx, mut ses, p, buf, now, mut out, id),
         pulse.table.F_TX => pulse.cmd_tx.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
         pulse.table.F_CONN => pulse.cmd_conn.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
         pulse.table.F_SERVER => pulse.cmd_server.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
@@ -324,24 +350,59 @@ fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 
 /// `run_command` for the callers that are not worth another copy of every handler.
 fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
-    // Each command inside an EXEC sees to this itself.
-    let quiet = ses.no_touch && id != pulse.table.C_TOUCH && id != pulse.table.C_EXEC
+    // Each command of a script or inside an EXEC sees to this itself.
+    let runner = pulse.table.FLAGS[id] & pulse.table.FLAG_SCRIPT_RUNNER != 0
+    let quiet = ses.no_touch && id != pulse.table.C_TOUCH && id != pulse.table.C_EXEC && !runner
     if quiet { ctx.db.set_quiet(true) }
     ctx.db.reads = reads(id)
     let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
     if quiet { ctx.db.set_quiet(false) }
-    if ses.tracking { pulse.track.remember(mut ctx, ses, p, buf, id) }
+    if ses.tracking && !runner { pulse.track.remember(mut ctx, ses, p, buf, id) }
     act
 }
 
 /// `run_apart`, counted in `Ctx.stats`.
 fn timed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
     let before = out.len()
+    // A script comes before its commands.
+    let runner = pulse.table.FLAGS[id] & pulse.table.FLAG_SCRIPT_RUNNER != 0
+    if runner && ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
     let from = std.perf.now_ns()
     let act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
     pulse.stats.ran_alone(mut ctx, ses, p, buf, id, std.perf.now_ns().saturating_sub(from), out.view_of()[before..out.len()])
-    if ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
+    if !runner && ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
     act
+}
+
+/// Runs a command of a script, which checked that it may run.
+pub fn run_for_script(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
+    ctx.commands_processed += 1
+    timed(mut ctx, mut ses, p, buf, now, mut out, id)
+}
+
+/// Lets the script go on that keeps everyone waiting. Its client `ses` waits for it, or for the EXEC
+/// that it is part of. Returns whether that is over.
+pub fn go_on(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, now: i64, mut out: std.bytes.Bytes) -> bool {
+    let before = out.len()
+    let from = std.perf.now_ns()
+    let done = if ctx.scripts.exec is .Some(_) { pulse.cmd_tx.go_on(mut ctx, mut ses, now, mut out) } else { pulse.script.go_on(mut ctx, ses, mut out) }
+    let ns = std.perf.now_ns().saturating_sub(from)
+    if !done {
+        ctx.clients[ses.slot].spent += ns
+        return false
+    }
+    ses.blocked = false
+    count_late(mut ctx, ses, ses.block_args, ses.last_cmd, ns, out.view_of()[before..out.len()])
+    true
+}
+
+/// Counts a command that was not done at once.
+pub fn count_late(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, args: [Vec<u8>], id: u64, ns: u64, reply: [u8]) {
+    let req = std.bytes.Bytes.new()
+    pulse.resp.array(mut req, args.len())
+    for a in args { pulse.resp.bulk(mut req, a) }
+    let p = pulse.resp.Parser.new()
+    if p.next(req.view_of()) is .Ready { pulse.stats.ran_alone(mut ctx, ses, p, req.view_of(), id, ns, reply) }
 }
 
 fn copy_args(p: pulse.resp.Parser, buf: [u8]) -> Vec<Vec<u8>> {
@@ -390,6 +451,15 @@ fn writes(id: u64) -> bool {
             | pulse.table.C_EVALSHA | pulse.table.C_FCALL => true,
         _ => false,
     }
+}
+
+/// Whether a command may run while a script keeps everyone waiting.
+fn while_busy(p: pulse.resp.Parser, buf: [u8], id: u64) -> bool {
+    if id == pulse.table.C_SHUTDOWN {
+        for i in 1..p.argc() { if name_is(p.arg(buf, i), "NOSAVE") { return true } }
+        return false
+    }
+    pulse.table.FLAGS[id] & pulse.table.FLAG_ALLOW_BUSY != 0
 }
 
 /// Replies that a command can't run. An EXEC that can't run ends its transaction.
@@ -464,8 +534,10 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
         return .None
     }
+    if ctx.scripts.busy && !while_busy(p, buf, id) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(pulse.script.busy_text(ctx))) }
     if !ses.from_master {
-        let changes = writes(id) && id != pulse.table.C_PUBLISH && id != pulse.table.C_SPUBLISH || id == pulse.table.C_EXEC && ses.multi_writes
+        let script_cmd = id == pulse.table.C_EVAL || id == pulse.table.C_EVALSHA || id == pulse.table.C_FCALL
+        let changes = writes(id) && id != pulse.table.C_PUBLISH && id != pulse.table.C_SPUBLISH && !script_cmd || id == pulse.table.C_EXEC && ses.multi_writes
         if changes && pulse.repl.is_replica_ro(ctx) {
             return refuse(mut ctx, mut ses, mut out, id, "READONLY You can't write against a read only replica.")
         }
@@ -477,7 +549,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         }
     }
     // Nothing seems to change during a pause.
-    if ctx.pause_until_ms == 0 && ctx.db.over() && !ctx.make_room(ses.id) && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
+    if ctx.pause_until_ms == 0 && !ctx.scripts.busy && ctx.db.over() && !ctx.make_room(ses.id) && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
         return refuse(mut ctx, mut ses, mut out, id, "OOM command not allowed when used memory > 'maxmemory'.")
     }
     if ctx.save.refusing && (flags & pulse.table.FLAG_WRITE != 0 || id == pulse.table.C_PING || id == pulse.table.C_EXEC && ses.multi_writes) {
@@ -669,11 +741,14 @@ pub fn replay(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 /// Moves `db` into a context of its own; `give_back` returns it.
 pub fn lend(mut db: pulse.db.Db, now: i64) -> pulse.ctx.Ctx {
     let empty = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
-    pulse.ctx.Ctx.new(std.mem.replace(mut db, move empty), now)
+    let ctx = pulse.ctx.Ctx.new(std.mem.replace(mut db, move empty), now)
+    if ctx.db.loaded.try_pop() is .Some(s) { ctx.scripts = move s }
+    ctx
 }
 
 pub fn give_back(mut ctx: pulse.ctx.Ctx, mut db: pulse.db.Db) {
     std.mem.swap(mut ctx.db, mut db)
+    db.loaded = [std.mem.replace(mut ctx.scripts, pulse.script.Scripts {})]
 }
 
 /// Runs one request on a bare keyspace, for the unit tests and the model checker.

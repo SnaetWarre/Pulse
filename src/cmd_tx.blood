@@ -75,22 +75,45 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return .Continue
     }
     let queue = std.mem.take(mut ses.multi_queue)
-    let multi_writes = ses.multi_writes
     abandon(mut ctx, mut ses)
     let n = queue.len()
-    pulse.resp.array(mut out, n)
     // CLIENT REPLY can be one of the commands, so each reply is for the mode at that moment.
     let skipped = ses.skip_replies > 0
-    let silent = skipped || ses.reply_mode == 1
-    ses.in_exec = true
+    let journal = pulse.cmd.journal_begin(ctx)
+    let rest = Rest { queue: move queue, skipped, silent: skipped || ses.reply_mode == 1, out: std.bytes.Bytes.new(), journal }
+    let before = out.len()
+    pulse.resp.array(mut out, n)
     ses.exec_len = n
-    let closed = false
-    let first = ctx.wishes.len()
-    let sent: u64 = 0
-    let logged = ctx.db.journaling && !ctx.replay && multi_writes
-    if logged { pulse.cmd.journal_begin(mut ctx) }
-    for i in 0..n {
-        let args = queue[i].args
+    ctx.scripts.mark = ctx.db.journal.len()
+    run_rest(mut ctx, mut ses, move rest, now, mut out, before)
+}
+
+/// What is left of an EXEC while one of its scripts takes long.
+pub struct Rest {
+    queue: Vec<pulse.ctx.Queued>
+    /// The command that runs.
+    at: u64 = 0
+    skipped: bool
+    silent: bool
+    closed: bool = false
+    /// The replies so far.
+    out: std.bytes.Bytes
+    /// How long the script ran.
+    spent: u64 = 0
+    /// How long the replies of the commands are together.
+    sent: u64 = 0
+    /// What those commands want done with files, as in `Ctx.wishes`.
+    wishes: Vec<pulse.files.Wish> = []
+    /// Where the writes of this EXEC begin in the log.
+    journal: Option<u64> = .None
+}
+
+/// Runs the commands that are left. The reply of the EXEC begins at `before`.
+fn run_rest(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move r: Rest, now: i64, mut out: std.bytes.Bytes, before: u64) -> pulse.cmd.Action {
+    let rest = move r
+    ses.in_exec = true
+    while rest.at < rest.queue.len() {
+        let args = rest.queue[rest.at].args
         let req = std.bytes.Bytes.with_capacity(64u64)
         pulse.resp.array(mut req, args.len())
         for j in 0..args.len() {
@@ -102,26 +125,72 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             let part = std.bytes.Bytes.with_capacity(64u64)
             let wishes = ctx.wishes.len()
             let act = pulse.cmd.dispatch_queued(mut ctx, mut ses, p2, req.view_of(), now, mut part)
-            for w in wishes..ctx.wishes.len() { ctx.wishes[w].back = 0 }
-            ctx.commands_processed += 1
-            ses.traffic.cmds += 1
-            // A client that kills itself gets no more replies.
-            if closed { continue }
-            if act is .Close { closed = true }
-            if !skipped && ses.reply_mode == 0 || pulse.cmd.is_confirmation(p2, req.view_of()) {
-                sent += part.len()
-                // How far from the start for now: the end isn't known yet.
-                for w in wishes..ctx.wishes.len() { ctx.wishes[w].back = sent }
-                if silent { ses.loud.push_bytes(part.view_of()) } else { out.push_bytes(part.view_of()) }
+            if ctx.scripts.busy {
+                rest.spent = ctx.scripts.spent
+                rest.wishes = std.mem.take(mut ctx.wishes)
+                rest.out.clear()
+                rest.out.push_bytes(out.view_of()[before..out.len()])
+                out.truncate(before)
+                ctx.scripts.exec = .Some(move rest)
+                ses.in_exec = false
+                ctx.block(mut ses, [], .None, 0)
+                return .Continue
             }
-            p2.finish()
+            give(mut ctx, mut ses, mut rest, act, part, wishes, pulse.cmd.is_confirmation(p2, req.view_of()), mut out)
         }
+        rest.at += 1
     }
     ses.in_exec = false
-    if logged { pulse.cmd.journal_end(mut ctx) }
-    for w in first..ctx.wishes.len() {
-        if ctx.wishes[w].back > 0 { ctx.wishes[w].back = sent - ctx.wishes[w].back + pulse.files.OK_LEN }
+    for w in 0..ctx.wishes.len() {
+        if ctx.wishes[w].back > 0 { ctx.wishes[w].back = rest.sent - ctx.wishes[w].back + pulse.files.OK_LEN }
     }
-    if closed { return .Close }
+    pulse.cmd.journal_end(mut ctx, rest.journal)
+    if rest.closed { return .Close }
     .Continue
+}
+
+/// Takes the reply of a command, which left the wishes from `wishes` on.
+fn give(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut rest: Rest, act: pulse.cmd.Action, part: std.bytes.Bytes, wishes: u64, confirms: bool, mut out: std.bytes.Bytes) {
+    for w in wishes..ctx.wishes.len() { ctx.wishes[w].back = 0 }
+    ctx.commands_processed += 1
+    ses.traffic.cmds += 1
+    // A client that kills itself gets no more replies.
+    if rest.closed { return }
+    if act is .Close { rest.closed = true }
+    if !rest.skipped && ses.reply_mode == 0 || confirms {
+        rest.sent += part.len()
+        // How far from the start for now: the end isn't known yet.
+        for w in wishes..ctx.wishes.len() { ctx.wishes[w].back = rest.sent }
+        if rest.silent { ses.loud.push_bytes(part.view_of()) } else { out.push_bytes(part.view_of()) }
+    }
+}
+
+/// Lets the script go on that this EXEC waits for, and then runs the rest. Returns whether that is over.
+pub fn go_on(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, now: i64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(r) = std.mem.replace(mut ctx.scripts.exec, .None) else { return true }
+    let rest = move r
+    let part = std.bytes.Bytes.new()
+    let from = std.perf.now_ns()
+    ses.in_exec = true
+    let done = pulse.script.go_on(mut ctx, ses, mut part)
+    if rest.journal is .Some(_) { rest.journal = .Some(ctx.scripts.mark) }
+    rest.spent += std.perf.now_ns().saturating_sub(from)
+    if !done {
+        ses.in_exec = false
+        ctx.scripts.exec = .Some(move rest)
+        return false
+    }
+    let args = rest.queue[rest.at].args
+    pulse.cmd.count_late(mut ctx, ses, args, pulse.table.lookup(args[0]) ?? pulse.table.C_EVAL, rest.spent, part.view_of())
+    let before = out.len()
+    out.push_bytes(rest.out.view_of())
+    ctx.wishes = std.mem.take(mut rest.wishes)
+    give(mut ctx, mut ses, mut rest, .Continue, part, ctx.wishes.len(), false, mut out)
+    rest.at += 1
+    // Another script may take long as well. Its client still has its place among those who wait.
+    ses.retrying = true
+    ses.blocked = false
+    let _ = run_rest(mut ctx, mut ses, move rest, now, mut out, before)
+    ses.retrying = false
+    !ses.blocked
 }
