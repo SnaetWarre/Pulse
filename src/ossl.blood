@@ -1,0 +1,780 @@
+/// Runtime binding to the system's OpenSSL 3 libraries (`libssl.so.3`, `libcrypto.so.3`).
+///
+/// Pulse never links OpenSSL: this file loads both libraries with `dlopen`/`dlsym` only when TLS
+/// is configured, then calls their public C functions through `@indirect` pointers. No OpenSSL
+/// headers or C shim are needed, and all `std.Unsafe` work lives in this file behind the
+/// `Crypto` service. Functions and constants are checked against the OpenSSL 3.0 manual pages on
+/// docs.openssl.org; where a value is not obvious from the name the page is named in a comment.
+namespace pulse.ossl;
+
+/// Runtime loader symbols from libc (glibc 2.34 and later export these from libc).
+pub extern service Dl {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlerror() -> u64 = "dlerror";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+}
+
+/// Every OpenSSL entry point Pulse calls, as an `@indirect` C function pointer.
+/// The first parameter is the pointer; the rest follow the C ABI. On x86-64 SysV an `int`
+/// parameter takes the low 32 bits of the register, so passing a slice length (size_t) is safe
+/// while slice lengths stay below 2 GiB. `long` parameters are `i64`.
+///
+/// Signatures and constants below were checked against the OpenSSL 3.0 man pages on
+/// docs.openssl.org: SSL_CTX_new(3), SSL_CTX_free(3), SSL_CTX_use_certificate_chain_file(3),
+/// SSL_CTX_use_PrivateKey(3), SSL_CTX_check_private_key(3), SSL_CTX_load_verify_locations(3),
+/// SSL_CTX_load_verify_file(3), SSL_CTX_load_verify_dir(3), SSL_CTX_set_verify(3),
+/// SSL_CTX_ctrl(3), SSL_CTX_set_options(3), SSL_CTX_clear_options(3),
+/// SSL_CTX_set_cipher_list(3), SSL_CTX_set_ciphersuites(3), SSL_CTX_set_num_tickets(3),
+/// SSL_CTX_set_session_id_context(3), SSL_CTX_set_timeout(3), SSL_CTX_set0_tmp_dh_pkey(3),
+/// SSL_CTX_set_session_cache_mode(3), SSL_CTX_set1_groups_list(3),
+/// SSL_CTX_set_min_proto_version(3), SSL_CTX_set_max_proto_version(3), SSL_new(3),
+/// SSL_free(3), SSL_set_bio(3), SSL_set_accept_state(3), SSL_set_connect_state(3),
+/// SSL_set1_host(3), SSL_get0_param(3), X509_VERIFY_PARAM_set1_ip_asc(3),
+/// SSL_set_tlsext_host_name(3), SSL_do_handshake(3), SSL_read(3), SSL_write(3),
+/// SSL_shutdown(3), SSL_get_error(3), SSL_get1_peer_certificate(3), SSL_ctrl(3),
+/// X509_get_subject_name(3), X509_NAME_get_index_by_NID(3), X509_NAME_get_entry(3),
+/// X509_NAME_ENTRY_get_data(3), ASN1_STRING_type(3), ASN1_STRING_length(3),
+/// ASN1_STRING_get0_data(3), X509_free(3), BIO_s_mem(3),
+/// BIO_new(3), BIO_free(3), BIO_new_mem_buf(3), BIO_read(3), BIO_write(3), BIO_ctrl(3),
+/// BIO_ctrl_pending(3), PEM_read_bio_PrivateKey(3), PEM_read_bio_Parameters(3),
+/// EVP_PKEY_free(3), ERR_get_error(3), ERR_error_string_n(3), ERR_clear_error(3),
+/// TLS_server_method(3), TLS_client_method(3), dlopen(3), dlsym(3), dlerror(3), dlclose(3).
+pub extern service Raw {
+    @indirect fn tls_server_method(fp: u64) -> u64;
+    @indirect fn tls_client_method(fp: u64) -> u64;
+    @indirect fn ssl_ctx_new(fp: u64, method: u64) -> u64;
+    @indirect fn ssl_ctx_free(fp: u64, ctx: u64);
+    @indirect fn ssl_ctx_use_certificate_chain_file(fp: u64, ctx: u64, path: std.ffi.CStr) -> i32;
+    @indirect fn ssl_ctx_use_private_key(fp: u64, ctx: u64, pkey: u64) -> i32;
+    @indirect fn ssl_ctx_check_private_key(fp: u64, ctx: u64) -> i32;
+    @indirect fn ssl_ctx_load_verify_file(fp: u64, ctx: u64, path: std.ffi.CStr) -> i32;
+    @indirect fn ssl_ctx_load_verify_dir(fp: u64, ctx: u64, path: std.ffi.CStr) -> i32;
+    @indirect fn ssl_ctx_set_verify(fp: u64, ctx: u64, mode: i32, cb: u64);
+    @indirect fn ssl_ctx_ctrl(fp: u64, ctx: u64, cmd: i32, larg: i64, parg: u64) -> i64;
+    @indirect fn ssl_ctx_set_options(fp: u64, ctx: u64, options: u64) -> u64;
+    @indirect fn ssl_ctx_clear_options(fp: u64, ctx: u64, options: u64) -> u64;
+    @indirect fn ssl_ctx_set_cipher_list(fp: u64, ctx: u64, list: std.ffi.CStr) -> i32;
+    @indirect fn ssl_ctx_set_ciphersuites(fp: u64, ctx: u64, list: std.ffi.CStr) -> i32;
+    @indirect fn ssl_ctx_set_num_tickets(fp: u64, ctx: u64, n: u64) -> i32;
+    @indirect fn ssl_ctx_set_session_id_context(fp: u64, ctx: u64, sid: [u8]) -> i32;
+    @indirect fn ssl_ctx_set_timeout(fp: u64, ctx: u64, seconds: i64) -> i64;
+    @indirect fn ssl_ctx_set0_tmp_dh_pkey(fp: u64, ctx: u64, pkey: u64) -> i32;
+    @indirect fn ssl_new(fp: u64, ctx: u64) -> u64;
+    @indirect fn ssl_free(fp: u64, ssl: u64);
+    @indirect fn ssl_set_bio(fp: u64, ssl: u64, rbio: u64, wbio: u64);
+    @indirect fn ssl_set_accept_state(fp: u64, ssl: u64);
+    @indirect fn ssl_set_connect_state(fp: u64, ssl: u64);
+    @indirect fn ssl_set1_host(fp: u64, ssl: u64, host: std.ffi.CStr) -> i32;
+    @indirect fn ssl_get0_param(fp: u64, ssl: u64) -> u64;
+    @indirect fn x509_verify_param_set1_ip_asc(fp: u64, param: u64, ip: std.ffi.CStr) -> i32;
+    @indirect fn ssl_ctrl(fp: u64, ssl: u64, cmd: i32, larg: i64, parg: u64) -> i64;
+    @indirect fn ssl_do_handshake(fp: u64, ssl: u64) -> i32;
+    @indirect fn ssl_read(fp: u64, ssl: u64, mut out: [u8]) -> i32;
+    @indirect fn ssl_write(fp: u64, ssl: u64, data: [u8]) -> i32;
+    @indirect fn ssl_shutdown(fp: u64, ssl: u64) -> i32;
+    @indirect fn ssl_get_error(fp: u64, ssl: u64, ret: i32) -> i32;
+    @indirect fn ssl_get1_peer_certificate(fp: u64, ssl: u64) -> u64;
+    @indirect fn x509_get_subject_name(fp: u64, cert: u64) -> u64;
+    @indirect fn x509_name_get_index_by_nid(fp: u64, name: u64, nid: i32, lastpos: i32) -> i32;
+    @indirect fn x509_name_get_entry(fp: u64, name: u64, loc: i32) -> u64;
+    @indirect fn x509_name_entry_get_data(fp: u64, entry: u64) -> u64;
+    @indirect fn asn1_string_type(fp: u64, s: u64) -> i32;
+    @indirect fn asn1_string_length(fp: u64, s: u64) -> i32;
+    @indirect fn asn1_string_get0_data(fp: u64, s: u64) -> u64;
+    @indirect fn x509_free(fp: u64, cert: u64);
+    @indirect fn bio_s_mem(fp: u64) -> u64;
+    @indirect fn bio_new(fp: u64, method: u64) -> u64;
+    @indirect fn bio_free(fp: u64, bio: u64) -> i32;
+    @indirect fn bio_new_mem_buf(fp: u64, data: [u8]) -> u64;
+    @indirect fn bio_read(fp: u64, bio: u64, mut out: [u8]) -> i32;
+    @indirect fn bio_write(fp: u64, bio: u64, data: [u8]) -> i32;
+    @indirect fn bio_ctrl(fp: u64, bio: u64, cmd: i32, larg: i64, parg: u64) -> i64;
+    @indirect fn bio_ctrl_pending(fp: u64, bio: u64) -> u64;
+    @indirect fn pem_read_bio_private_key(fp: u64, bio: u64, x: u64, cb: u64, u: u64) -> u64;
+    @indirect fn pem_read_bio_parameters(fp: u64, bio: u64, x: u64) -> u64;
+    @indirect fn evp_pkey_free(fp: u64, pkey: u64);
+    @indirect fn err_get_error(fp: u64) -> u64;
+    @indirect fn err_error_string_n(fp: u64, code: u64, mut out: [u8]);
+    @indirect fn err_clear_error(fp: u64);
+}
+
+/// OpenSSL protocol numbers, from SSL_CTX_set_min_proto_version(3).
+pub const VERSION_TLS1: i32 = 0x0301
+pub const VERSION_TLS1_1: i32 = 0x0302
+pub const VERSION_TLS1_2: i32 = 0x0303
+pub const VERSION_TLS1_3: i32 = 0x0304
+
+/// Verify flags, from SSL_CTX_set_verify(3).
+pub const VERIFY_NONE: i32 = 0
+pub const VERIFY_PEER: i32 = 1
+pub const VERIFY_FAIL_IF_NO_PEER_CERT: i32 = 2
+
+/// Option bits, from SSL_CTX_set_options(3).
+pub const OPT_NO_RENEGOTIATION: u64 = 0x4000_0000
+pub const OPT_CIPHER_SERVER_PREFERENCE: u64 = 0x0040_0000
+
+/// Session cache modes, from SSL_CTX_set_session_cache_mode(3): 0 = off, 2 = server.
+pub const SESS_CACHE_OFF: i64 = 0
+pub const SESS_CACHE_SERVER: i64 = 2
+
+/// SSL_get_error(3) results.
+pub const ERROR_WANT_READ: i32 = 2
+pub const ERROR_WANT_WRITE: i32 = 3
+pub const ERROR_ZERO_RETURN: i32 = 6
+
+/// NID_commonName from obj_mac.h / X509_NAME_get_index_by_NID(3).
+const NID_COMMON_NAME: i32 = 13
+
+/// ASN.1 string tags, from ASN1_STRING_type(3) / asn1.h.
+const V_ASN1_UTF8STRING: i32 = 12
+const V_ASN1_NUMERICSTRING: i32 = 18
+const V_ASN1_PRINTABLESTRING: i32 = 19
+const V_ASN1_T61STRING: i32 = 20
+const V_ASN1_IA5STRING: i32 = 22
+const V_ASN1_VISIBLESTRING: i32 = 26
+const V_ASN1_GENERALSTRING: i32 = 27
+const V_ASN1_UNIVERSALSTRING: i32 = 28
+const V_ASN1_BMPSTRING: i32 = 30
+
+/// BIO_C_SET_BUF_MEM_EOF_RETURN, from BIO_ctrl(3): makes an empty memory BIO read return -1.
+const BIO_C_SET_BUF_MEM_EOF_RETURN: i32 = 130
+
+/// SSL_CTX_ctrl(3) commands. SET_SESS_CACHE_SIZE and SET_SESS_CACHE_MODE are the macros
+/// SSL_CTX_sess_set_cache_size(3) and SSL_CTX_set_session_cache_mode(3);
+/// MIN/MAX_PROTO_VERSION are SSL_CTX_set_min_proto_version(3) / set_max_proto_version(3);
+/// GROUPS_LIST is SSL_CTX_set1_groups_list(3); TLSEXT_HOSTNAME is SSL_set_tlsext_host_name(3).
+const CTRL_SET_SESS_CACHE_SIZE: i32 = 42
+const CTRL_SET_SESS_CACHE_MODE: i32 = 44
+const CTRL_SET_TLSEXT_HOSTNAME: i32 = 55
+const CTRL_SET_GROUPS_LIST: i32 = 92
+const CTRL_SET_MIN_PROTO_VERSION: i32 = 123
+const CTRL_SET_MAX_PROTO_VERSION: i32 = 124
+
+/// The ABI values above were checked against OpenSSL 3.0.13 on this system and are stable
+/// throughout OpenSSL 3.x. `load` opens both libraries with RTLD_NOW (2) and returns the first
+/// missing library or symbol as text, so a machine without OpenSSL gets a clear message only
+/// when TLS is actually asked for.
+@derive(Copy)
+pub struct Ossl {
+    priv tls_server_method: u64,
+    priv tls_client_method: u64,
+    priv ctx_new: u64,
+    priv ctx_free: u64,
+    priv ctx_use_certificate_chain_file: u64,
+    priv ctx_use_private_key: u64,
+    priv ctx_check_private_key: u64,
+    priv ctx_load_verify_file: u64,
+    priv ctx_load_verify_dir: u64,
+    priv ctx_set_verify: u64,
+    priv ctx_ctrl: u64,
+    priv ctx_set_options: u64,
+    priv ctx_clear_options: u64,
+    priv ctx_set_cipher_list: u64,
+    priv ctx_set_ciphersuites: u64,
+    priv ctx_set_num_tickets: u64,
+    priv ctx_set_session_id_context: u64,
+    priv ctx_set_timeout: u64,
+    priv ctx_set0_tmp_dh_pkey: u64,
+    priv ssl_new: u64,
+    priv ssl_free: u64,
+    priv ssl_set_bio: u64,
+    priv ssl_set_accept_state: u64,
+    priv ssl_set_connect_state: u64,
+    priv ssl_set1_host: u64,
+    priv ssl_get0_param: u64,
+    priv x509_verify_param_set1_ip_asc: u64,
+    priv ssl_ctrl: u64,
+    priv ssl_do_handshake: u64,
+    priv ssl_read: u64,
+    priv ssl_write: u64,
+    priv ssl_shutdown: u64,
+    priv ssl_get_error: u64,
+    priv ssl_get1_peer_certificate: u64,
+    priv x509_get_subject_name: u64,
+    priv x509_name_get_index_by_nid: u64,
+    priv x509_name_get_entry: u64,
+    priv x509_name_entry_get_data: u64,
+    priv asn1_string_type: u64,
+    priv asn1_string_length: u64,
+    priv asn1_string_get0_data: u64,
+    priv x509_free: u64,
+    priv bio_s_mem: u64,
+    priv bio_new: u64,
+    priv bio_free: u64,
+    priv bio_new_mem_buf: u64,
+    priv bio_read: u64,
+    priv bio_write: u64,
+    priv bio_ctrl: u64,
+    priv bio_ctrl_pending: u64,
+    priv pem_read_bio_private_key: u64,
+    priv pem_read_bio_parameters: u64,
+    priv evp_pkey_free: u64,
+    priv err_get_error: u64,
+    priv err_error_string_n: u64,
+    priv err_clear_error: u64,
+}
+
+/// One SSL connection: an `SSL*` and its two memory BIOs (owned by SSL after SSL_set_bio).
+@derive(Copy)
+pub struct Tls {
+    priv ssl: u64,
+    priv rbio: u64,
+    priv wbio: u64,
+}
+
+pub fn Tls.none() -> Tls { Tls { ssl: 0u64, rbio: 0u64, wbio: 0u64 } }
+
+/// All the TLS primitives Pulse needs, with no unsafe capability leaking to its callers.
+pub service Crypto {
+    fn load() -> Result<Ossl, str>;
+    fn ctx_new(o: Ossl, server: bool) -> Result<u64, str>;
+    fn ctx_free(o: Ossl, ctx: u64);
+    fn ctx_use_cert_file(o: Ossl, ctx: u64, path: std.ffi.CStr) -> Result<(), str>;
+    fn ctx_use_key_pem(o: Ossl, ctx: u64, pem: [u8], password: std.ffi.CStr) -> Result<(), str>;
+    fn ctx_check_private_key(o: Ossl, ctx: u64) -> Result<(), str>;
+    fn ctx_load_ca_file(o: Ossl, ctx: u64, path: std.ffi.CStr) -> Result<(), str>;
+    fn ctx_load_ca_dir(o: Ossl, ctx: u64, path: std.ffi.CStr) -> Result<(), str>;
+    fn ctx_set_verify(o: Ossl, ctx: u64, mode: i32);
+    fn ctx_set_protocol(o: Ossl, ctx: u64, min_v: i32, max_v: i32) -> Result<(), str>;
+    fn ctx_set_ciphers(o: Ossl, ctx: u64, list: std.ffi.CStr) -> Result<(), str>;
+    fn ctx_set_ciphersuites(o: Ossl, ctx: u64, list: std.ffi.CStr) -> Result<(), str>;
+    fn ctx_set_groups(o: Ossl, ctx: u64, list: std.ffi.CStr) -> Result<(), str>;
+    fn ctx_set_options(o: Ossl, ctx: u64, options: u64);
+    fn ctx_clear_options(o: Ossl, ctx: u64, options: u64);
+    fn ctx_set_num_tickets(o: Ossl, ctx: u64, n: u64) -> Result<(), str>;
+    fn ctx_set_session_id_context(o: Ossl, ctx: u64, sid: [u8]) -> Result<(), str>;
+    fn ctx_set_session_cache_mode(o: Ossl, ctx: u64, mode: i64) -> Result<(), str>;
+    fn ctx_set_session_cache_size(o: Ossl, ctx: u64, size: i64) -> Result<(), str>;
+    fn ctx_set_timeout(o: Ossl, ctx: u64, seconds: i64) -> Result<(), str>;
+    fn ctx_use_dh_pem(o: Ossl, ctx: u64, pem: [u8]) -> Result<(), str>;
+    fn conn_new_server(o: Ossl, ctx: u64) -> Result<Tls, str>;
+    fn conn_new_client(o: Ossl, ctx: u64, host: std.ffi.CStr, is_ip: bool) -> Result<Tls, str>;
+    fn tls_free(o: Ossl, t: Tls);
+    fn tls_feed(o: Ossl, t: Tls, data: [u8]) -> Result<i32, str>;
+    fn tls_pending_out(o: Ossl, t: Tls) -> u64;
+    fn tls_take_out(o: Ossl, t: Tls, mut out: [u8]) -> i32;
+    fn tls_handshake(o: Ossl, t: Tls) -> i32;
+    fn tls_read(o: Ossl, t: Tls, mut out: [u8]) -> i32;
+    fn tls_write(o: Ossl, t: Tls, data: [u8]) -> i32;
+    fn tls_shutdown(o: Ossl, t: Tls) -> i32;
+    fn tls_peer_cn(o: Ossl, t: Tls) -> Option<str>;
+    fn error_text(o: Ossl) -> str;
+}
+
+/// That implementation. The only place in Pulse that provides the raw loader, indirect calls
+/// or `std.Unsafe`.
+pub layer OsslLayer: Crypto needs { std.Unsafe, Dl, Raw } {
+    fn load() -> Result<Ossl, str> {
+        let ssl_h = provide { Dl } { Dl.dlopen(c"libssl.so.3", 2) }
+        if ssl_h == 0 { return .Err("cannot load libssl.so.3: ${dl_error()}") }
+        let crypto_h = provide { Dl } { Dl.dlopen(c"libcrypto.so.3", 2) }
+        if crypto_h == 0 {
+            let why = dl_error()
+            let _ = provide { Dl } { Dl.dlclose(ssl_h) }
+            return .Err("cannot load libcrypto.so.3: $why")
+        }
+        match symbols(ssl_h, crypto_h) {
+            .Ok(o) => .Ok(o),
+            .Err(msg) => {
+                let _ = provide { Dl } { Dl.dlclose(crypto_h) }
+                let _ = provide { Dl } { Dl.dlclose(ssl_h) }
+                .Err(msg)
+            },
+        }
+    }
+
+    fn ctx_new(o: Ossl, server: bool) -> Result<u64, str> {
+        let method = if server {
+            raw_tls_server_method(o.tls_server_method)
+        } else {
+            raw_tls_client_method(o.tls_client_method)
+        }
+        if method == 0 { return .Err("TLS method unavailable") }
+        let ctx = raw_ctx_new(o.ctx_new, method)
+        if ctx == 0 { return .Err(error_text_now(o)) }
+        .Ok(ctx)
+    }
+
+    fn ctx_free(o: Ossl, ctx: u64) {
+        if ctx != 0 { raw_ctx_free(o.ctx_free, ctx) }
+    }
+
+    fn ctx_use_cert_file(o: Ossl, ctx: u64, path: std.ffi.CStr) -> Result<(), str> {
+        clear_errors(o)
+        if raw_use_cert_chain(o.ctx_use_certificate_chain_file, ctx, path) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_use_key_pem(o: Ossl, ctx: u64, pem: [u8], password: std.ffi.CStr) -> Result<(), str> {
+        clear_errors(o)
+        let bio = raw_bio_new_mem_buf(o.bio_new_mem_buf, pem)
+        if bio == 0 { return .Err(error_text_now(o)) }
+        let pkey = raw_pem_read_private_key(o.pem_read_bio_private_key, bio, password.as_ptr())
+        let _ = raw_bio_free(o.bio_free, bio)
+        if pkey == 0 { return .Err(error_text_now(o)) }
+        let ok = raw_use_private_key(o.ctx_use_private_key, ctx, pkey) == 1
+        raw_evp_pkey_free(o.evp_pkey_free, pkey)
+        if !ok { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_check_private_key(o: Ossl, ctx: u64) -> Result<(), str> {
+        clear_errors(o)
+        if raw_check_private_key(o.ctx_check_private_key, ctx) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_load_ca_file(o: Ossl, ctx: u64, path: std.ffi.CStr) -> Result<(), str> {
+        clear_errors(o)
+        if raw_load_verify_file(o.ctx_load_verify_file, ctx, path) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_load_ca_dir(o: Ossl, ctx: u64, path: std.ffi.CStr) -> Result<(), str> {
+        clear_errors(o)
+        if raw_load_verify_dir(o.ctx_load_verify_dir, ctx, path) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_set_verify(o: Ossl, ctx: u64, mode: i32) {
+        raw_ctx_set_verify(o.ctx_set_verify, ctx, mode)
+    }
+
+    fn ctx_set_protocol(o: Ossl, ctx: u64, min_v: i32, max_v: i32) -> Result<(), str> {
+        clear_errors(o)
+        // SSL_CTX_set_min_proto_version(3) / set_max_proto_version(3)
+        if raw_ctx_ctrl(o.ctx_ctrl, ctx, CTRL_SET_MIN_PROTO_VERSION, min_v.to_i64(), 0) != 1 { return .Err(error_text_now(o)) }
+        if raw_ctx_ctrl(o.ctx_ctrl, ctx, CTRL_SET_MAX_PROTO_VERSION, max_v.to_i64(), 0) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_set_ciphers(o: Ossl, ctx: u64, list: std.ffi.CStr) -> Result<(), str> {
+        clear_errors(o)
+        if raw_ctx_set_cipher_list(o.ctx_set_cipher_list, ctx, list) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_set_ciphersuites(o: Ossl, ctx: u64, list: std.ffi.CStr) -> Result<(), str> {
+        clear_errors(o)
+        if raw_ctx_set_ciphersuites(o.ctx_set_ciphersuites, ctx, list) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_set_groups(o: Ossl, ctx: u64, list: std.ffi.CStr) -> Result<(), str> {
+        clear_errors(o)
+        // SSL_CTX_set1_groups_list(3) is SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, list).
+        if raw_ctx_ctrl(o.ctx_ctrl, ctx, CTRL_SET_GROUPS_LIST, 0, list.as_ptr()) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_set_options(o: Ossl, ctx: u64, options: u64) {
+        let _ = raw_ctx_set_options(o.ctx_set_options, ctx, options)
+    }
+
+    fn ctx_clear_options(o: Ossl, ctx: u64, options: u64) {
+        let _ = raw_ctx_clear_options(o.ctx_clear_options, ctx, options)
+    }
+
+    fn ctx_set_num_tickets(o: Ossl, ctx: u64, n: u64) -> Result<(), str> {
+        clear_errors(o)
+        if raw_ctx_set_num_tickets(o.ctx_set_num_tickets, ctx, n) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_set_session_id_context(o: Ossl, ctx: u64, sid: [u8]) -> Result<(), str> {
+        clear_errors(o)
+        if raw_ctx_set_session_id_context(o.ctx_set_session_id_context, ctx, sid) != 1 { return .Err(error_text_now(o)) }
+        .Ok(())
+    }
+
+    fn ctx_set_session_cache_mode(o: Ossl, ctx: u64, mode: i64) -> Result<(), str> {
+        clear_errors(o)
+        // SSL_CTX_set_session_cache_mode(3) is CTRL_SET_SESS_CACHE_MODE and returns the old mode.
+        let _ = raw_ctx_ctrl(o.ctx_ctrl, ctx, CTRL_SET_SESS_CACHE_MODE, mode, 0)
+        .Ok(())
+    }
+
+    fn ctx_set_session_cache_size(o: Ossl, ctx: u64, size: i64) -> Result<(), str> {
+        clear_errors(o)
+        // SSL_CTX_sess_set_cache_size(3) is CTRL_SET_SESS_CACHE_SIZE; it returns the old size.
+        let _ = raw_ctx_ctrl(o.ctx_ctrl, ctx, CTRL_SET_SESS_CACHE_SIZE, size, 0)
+        .Ok(())
+    }
+
+    fn ctx_set_timeout(o: Ossl, ctx: u64, seconds: i64) -> Result<(), str> {
+        clear_errors(o)
+        let _ = raw_ctx_set_timeout(o.ctx_set_timeout, ctx, seconds)
+        .Ok(())
+    }
+
+    fn ctx_use_dh_pem(o: Ossl, ctx: u64, pem: [u8]) -> Result<(), str> {
+        clear_errors(o)
+        let bio = raw_bio_new_mem_buf(o.bio_new_mem_buf, pem)
+        if bio == 0 { return .Err(error_text_now(o)) }
+        let pkey = raw_pem_read_parameters(o.pem_read_bio_parameters, bio)
+        let _ = raw_bio_free(o.bio_free, bio)
+        if pkey == 0 { return .Err(error_text_now(o)) }
+        // SSL_CTX_set0_tmp_dh_pkey(3) takes ownership on success.
+        if raw_set0_tmp_dh_pkey(o.ctx_set0_tmp_dh_pkey, ctx, pkey) != 1 {
+            let msg = error_text_now(o)
+            raw_evp_pkey_free(o.evp_pkey_free, pkey)
+            return .Err(msg)
+        }
+        .Ok(())
+    }
+
+    fn conn_new_server(o: Ossl, ctx: u64) -> Result<Tls, str> {
+        match raw_tls_new(o, ctx, true) {
+            Result.Ok(t) => .Ok(t),
+            Result.Err(msg) => .Err(msg),
+        }
+    }
+
+    fn conn_new_client(o: Ossl, ctx: u64, host: std.ffi.CStr, is_ip: bool) -> Result<Tls, str> {
+        clear_errors(o)
+        let t = match raw_tls_new(o, ctx, false) {
+            Result.Ok(v) => v,
+            Result.Err(msg) => return .Err(msg),
+        }
+        // SNI is a DNS host name, never an IP literal (RFC 6066).
+        if !is_ip {
+            let _ = raw_ssl_ctrl(o.ssl_ctrl, t.ssl, CTRL_SET_TLSEXT_HOSTNAME, 0, host.as_ptr())
+            if raw_ssl_set1_host(o.ssl_set1_host, t.ssl, host) != 1 {
+                let msg = error_text_now(o)
+                raw_tls_free(o, t)
+                return .Err(msg)
+            }
+        } else {
+            let param = raw_ssl_get0_param(o.ssl_get0_param, t.ssl)
+            if param == 0 || raw_set1_ip(o.x509_verify_param_set1_ip_asc, param, host) != 1 {
+                let msg = error_text_now(o)
+                raw_tls_free(o, t)
+                return .Err(msg)
+            }
+        }
+        .Ok(t)
+    }
+
+    fn tls_free(o: Ossl, t: Tls) { raw_tls_free(o, t) }
+
+    fn tls_feed(o: Ossl, t: Tls, data: [u8]) -> Result<i32, str> {
+        if data.len() == 0 { return .Ok(0) }
+        let n = raw_bio_write(o.bio_write, t.rbio, data)
+        if n < 0 || n.to_u64() != data.len() { return .Err("TLS input buffer rejected data") }
+        .Ok(n)
+    }
+
+    fn tls_pending_out(o: Ossl, t: Tls) -> u64 {
+        raw_bio_ctrl_pending(o.bio_ctrl_pending, t.wbio)
+    }
+
+    fn tls_take_out(o: Ossl, t: Tls, mut out: [u8]) -> i32 {
+        raw_bio_read(o.bio_read, t.wbio, mut out)
+    }
+
+    fn tls_handshake(o: Ossl, t: Tls) -> i32 {
+        clear_errors(o)
+        let r = raw_ssl_do_handshake(o.ssl_do_handshake, t.ssl)
+        if r == 1 { return 1 }
+        let e = raw_ssl_get_error(o.ssl_get_error, t.ssl, r)
+        if e == ERROR_WANT_READ || e == ERROR_WANT_WRITE { 0 } else { -1 }
+    }
+
+    fn tls_read(o: Ossl, t: Tls, mut out: [u8]) -> i32 {
+        clear_errors(o)
+        let r = raw_ssl_read(o.ssl_read, t.ssl, mut out)
+        if r > 0 { return r }
+        let e = raw_ssl_get_error(o.ssl_get_error, t.ssl, r)
+        if e == ERROR_WANT_READ || e == ERROR_WANT_WRITE { -1 }
+        else if e == ERROR_ZERO_RETURN { 0 }
+        else { -2 }
+    }
+
+    fn tls_write(o: Ossl, t: Tls, data: [u8]) -> i32 {
+        clear_errors(o)
+        let r = raw_ssl_write(o.ssl_write, t.ssl, data)
+        if r > 0 { return r }
+        let e = raw_ssl_get_error(o.ssl_get_error, t.ssl, r)
+        if e == ERROR_WANT_READ || e == ERROR_WANT_WRITE { -1 } else { -2 }
+    }
+
+    fn tls_shutdown(o: Ossl, t: Tls) -> i32 {
+        clear_errors(o)
+        raw_ssl_shutdown(o.ssl_shutdown, t.ssl)
+    }
+
+    fn tls_peer_cn(o: Ossl, t: Tls) -> Option<str> {
+        let cert = raw_ssl_get1_peer_certificate(o.ssl_get1_peer_certificate, t.ssl)
+        if cert == 0 { return Option.None }
+        let name = raw_x509_get_subject_name(o.x509_get_subject_name, cert)
+        let result = if name == 0 { Option.None } else { cn_of_name(o, name) }
+        raw_x509_free(o.x509_free, cert)
+        result
+    }
+
+    fn error_text(o: Ossl) -> str { error_text_now(o) }
+}
+
+priv fn symbols(ssl_h: u64, crypto_h: u64) -> Result<Ossl, str> needs { std.Unsafe, Dl } {
+    .Ok(Ossl {
+        tls_server_method: need(ssl_h, c"TLS_server_method")?,
+        tls_client_method: need(ssl_h, c"TLS_client_method")?,
+        ctx_new: need(ssl_h, c"SSL_CTX_new")?,
+        ctx_free: need(ssl_h, c"SSL_CTX_free")?,
+        ctx_use_certificate_chain_file: need(ssl_h, c"SSL_CTX_use_certificate_chain_file")?,
+        ctx_use_private_key: need(ssl_h, c"SSL_CTX_use_PrivateKey")?,
+        ctx_check_private_key: need(ssl_h, c"SSL_CTX_check_private_key")?,
+        ctx_load_verify_file: need(ssl_h, c"SSL_CTX_load_verify_file")?,
+        ctx_load_verify_dir: need(ssl_h, c"SSL_CTX_load_verify_dir")?,
+        ctx_set_verify: need(ssl_h, c"SSL_CTX_set_verify")?,
+        ctx_ctrl: need(ssl_h, c"SSL_CTX_ctrl")?,
+        ctx_set_options: need(ssl_h, c"SSL_CTX_set_options")?,
+        ctx_clear_options: need(ssl_h, c"SSL_CTX_clear_options")?,
+        ctx_set_cipher_list: need(ssl_h, c"SSL_CTX_set_cipher_list")?,
+        ctx_set_ciphersuites: need(ssl_h, c"SSL_CTX_set_ciphersuites")?,
+        ctx_set_num_tickets: need(ssl_h, c"SSL_CTX_set_num_tickets")?,
+        ctx_set_session_id_context: need(ssl_h, c"SSL_CTX_set_session_id_context")?,
+        ctx_set_timeout: need(ssl_h, c"SSL_CTX_set_timeout")?,
+        ctx_set0_tmp_dh_pkey: need(ssl_h, c"SSL_CTX_set0_tmp_dh_pkey")?,
+        ssl_new: need(ssl_h, c"SSL_new")?,
+        ssl_free: need(ssl_h, c"SSL_free")?,
+        ssl_set_bio: need(ssl_h, c"SSL_set_bio")?,
+        ssl_set_accept_state: need(ssl_h, c"SSL_set_accept_state")?,
+        ssl_set_connect_state: need(ssl_h, c"SSL_set_connect_state")?,
+        ssl_set1_host: need(ssl_h, c"SSL_set1_host")?,
+        ssl_get0_param: need(ssl_h, c"SSL_get0_param")?,
+        x509_verify_param_set1_ip_asc: need(crypto_h, c"X509_VERIFY_PARAM_set1_ip_asc")?,
+        ssl_ctrl: need(ssl_h, c"SSL_ctrl")?,
+        ssl_do_handshake: need(ssl_h, c"SSL_do_handshake")?,
+        ssl_read: need(ssl_h, c"SSL_read")?,
+        ssl_write: need(ssl_h, c"SSL_write")?,
+        ssl_shutdown: need(ssl_h, c"SSL_shutdown")?,
+        ssl_get_error: need(ssl_h, c"SSL_get_error")?,
+        ssl_get1_peer_certificate: need(ssl_h, c"SSL_get1_peer_certificate")?,
+        x509_get_subject_name: need(crypto_h, c"X509_get_subject_name")?,
+        x509_name_get_index_by_nid: need(crypto_h, c"X509_NAME_get_index_by_NID")?,
+        x509_name_get_entry: need(crypto_h, c"X509_NAME_get_entry")?,
+        x509_name_entry_get_data: need(crypto_h, c"X509_NAME_ENTRY_get_data")?,
+        asn1_string_type: need(crypto_h, c"ASN1_STRING_type")?,
+        asn1_string_length: need(crypto_h, c"ASN1_STRING_length")?,
+        asn1_string_get0_data: need(crypto_h, c"ASN1_STRING_get0_data")?,
+        x509_free: need(crypto_h, c"X509_free")?,
+        bio_s_mem: need(crypto_h, c"BIO_s_mem")?,
+        bio_new: need(crypto_h, c"BIO_new")?,
+        bio_free: need(crypto_h, c"BIO_free")?,
+        bio_new_mem_buf: need(crypto_h, c"BIO_new_mem_buf")?,
+        bio_read: need(crypto_h, c"BIO_read")?,
+        bio_write: need(crypto_h, c"BIO_write")?,
+        bio_ctrl: need(crypto_h, c"BIO_ctrl")?,
+        bio_ctrl_pending: need(crypto_h, c"BIO_ctrl_pending")?,
+        pem_read_bio_private_key: need(crypto_h, c"PEM_read_bio_PrivateKey")?,
+        pem_read_bio_parameters: need(crypto_h, c"PEM_read_bio_Parameters")?,
+        evp_pkey_free: need(crypto_h, c"EVP_PKEY_free")?,
+        err_get_error: need(crypto_h, c"ERR_get_error")?,
+        err_error_string_n: need(crypto_h, c"ERR_error_string_n")?,
+        err_clear_error: need(crypto_h, c"ERR_clear_error")?,
+    })
+}
+
+priv fn need(lib: u64, name: std.ffi.CStr) -> Result<u64, str> needs { std.Unsafe, Dl } {
+    let p = provide { Dl } { Dl.dlsym(lib, name) }
+    if p == 0 { return .Err("missing OpenSSL symbol: ${name.to_str() ?? "?"}") }
+    .Ok(p)
+}
+
+priv fn dl_error() -> str needs { std.Unsafe, Dl } {
+    let p = provide { Dl } { Dl.dlerror() }
+    if p == 0 { return "unknown dlopen error" }
+    let ptr = std.ffi.Ptr<u8>.from_raw(p)
+    let b = std.bytes.Bytes.with_capacity(160)
+    let i: u64 = 0
+    while i < 512 {
+        let c = ptr.add(i).read()
+        if c == 0 { break }
+        b.push_byte(c)
+        i += 1
+    }
+    b.to_str() ?? "unknown dlopen error"
+}
+
+priv fn clear_errors(o: Ossl) needs { std.Unsafe, Raw } {
+    provide { Raw } { Raw.err_clear_error(o.err_clear_error) }
+}
+
+priv fn error_text_now(o: Ossl) -> str needs { std.Unsafe, Raw } {
+    let code = provide { Raw } { Raw.err_get_error(o.err_get_error) }
+    if code == 0 { return "no OpenSSL error" }
+    let buf: [u8; 256] = [0; 256]
+    provide { Raw } { Raw.err_error_string_n(o.err_error_string_n, code, mut buf) }
+    let n = std.bytes.find_byte(buf, 0u64, 256u64, 0u8)
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "OpenSSL error" }
+}
+
+priv fn raw_tls_server_method(fp: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.tls_server_method(fp) } }
+priv fn raw_tls_client_method(fp: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.tls_client_method(fp) } }
+priv fn raw_ctx_new(fp: u64, method: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_new(fp, method) } }
+priv fn raw_ctx_free(fp: u64, ctx: u64) needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_free(fp, ctx) } }
+priv fn raw_use_cert_chain(fp: u64, ctx: u64, path: std.ffi.CStr) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_use_certificate_chain_file(fp, ctx, path) } }
+priv fn raw_use_private_key(fp: u64, ctx: u64, pkey: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_use_private_key(fp, ctx, pkey) } }
+priv fn raw_check_private_key(fp: u64, ctx: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_check_private_key(fp, ctx) } }
+priv fn raw_load_verify_file(fp: u64, ctx: u64, path: std.ffi.CStr) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_load_verify_file(fp, ctx, path) } }
+priv fn raw_load_verify_dir(fp: u64, ctx: u64, path: std.ffi.CStr) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_load_verify_dir(fp, ctx, path) } }
+priv fn raw_ctx_set_verify(fp: u64, ctx: u64, mode: i32) needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set_verify(fp, ctx, mode, 0u64) } }
+priv fn raw_ctx_ctrl(fp: u64, ctx: u64, cmd: i32, larg: i64, parg: u64) -> i64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_ctrl(fp, ctx, cmd, larg, parg) } }
+priv fn raw_ctx_set_options(fp: u64, ctx: u64, options: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set_options(fp, ctx, options) } }
+priv fn raw_ctx_clear_options(fp: u64, ctx: u64, options: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_clear_options(fp, ctx, options) } }
+priv fn raw_ctx_set_cipher_list(fp: u64, ctx: u64, list: std.ffi.CStr) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set_cipher_list(fp, ctx, list) } }
+priv fn raw_ctx_set_ciphersuites(fp: u64, ctx: u64, list: std.ffi.CStr) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set_ciphersuites(fp, ctx, list) } }
+priv fn raw_ctx_set_num_tickets(fp: u64, ctx: u64, n: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set_num_tickets(fp, ctx, n) } }
+priv fn raw_ctx_set_session_id_context(fp: u64, ctx: u64, sid: [u8]) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set_session_id_context(fp, ctx, sid) } }
+priv fn raw_ctx_set_timeout(fp: u64, ctx: u64, seconds: i64) -> i64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set_timeout(fp, ctx, seconds) } }
+priv fn raw_set0_tmp_dh_pkey(fp: u64, ctx: u64, pkey: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctx_set0_tmp_dh_pkey(fp, ctx, pkey) } }
+priv fn raw_ssl_ctrl(fp: u64, ssl: u64, cmd: i32, larg: i64, parg: u64) -> i64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_ctrl(fp, ssl, cmd, larg, parg) } }
+priv fn raw_ssl_set1_host(fp: u64, ssl: u64, host: std.ffi.CStr) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_set1_host(fp, ssl, host) } }
+priv fn raw_ssl_get0_param(fp: u64, ssl: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_get0_param(fp, ssl) } }
+priv fn raw_set1_ip(fp: u64, param: u64, ip: std.ffi.CStr) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_verify_param_set1_ip_asc(fp, param, ip) } }
+priv fn raw_ssl_do_handshake(fp: u64, ssl: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_do_handshake(fp, ssl) } }
+priv fn raw_ssl_read(fp: u64, ssl: u64, mut out: [u8]) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_read(fp, ssl, mut out) } }
+priv fn raw_ssl_write(fp: u64, ssl: u64, data: [u8]) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_write(fp, ssl, data) } }
+priv fn raw_ssl_shutdown(fp: u64, ssl: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_shutdown(fp, ssl) } }
+priv fn raw_ssl_get_error(fp: u64, ssl: u64, ret: i32) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_get_error(fp, ssl, ret) } }
+priv fn raw_ssl_get1_peer_certificate(fp: u64, ssl: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.ssl_get1_peer_certificate(fp, ssl) } }
+priv fn raw_x509_get_subject_name(fp: u64, cert: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_get_subject_name(fp, cert) } }
+priv fn raw_x509_name_index(fp: u64, name: u64, nid: i32, last: i32) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_name_get_index_by_nid(fp, name, nid, last) } }
+priv fn raw_x509_name_entry(fp: u64, name: u64, loc: i32) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_name_get_entry(fp, name, loc) } }
+priv fn raw_x509_entry_data(fp: u64, entry: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_name_entry_get_data(fp, entry) } }
+priv fn raw_asn1_type(fp: u64, s: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.asn1_string_type(fp, s) } }
+priv fn raw_asn1_length(fp: u64, s: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.asn1_string_length(fp, s) } }
+priv fn raw_asn1_data(fp: u64, s: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.asn1_string_get0_data(fp, s) } }
+
+/// Extracts the subject CN as exact UTF-8, refusing several CNs, NUL bytes, invalid UTF-8
+/// and names over 255 bytes rather than letting a truncated C string choose an ACL user.
+priv fn cn_of_name(o: Ossl, name: u64) -> Option<str> needs { std.Unsafe, Raw } {
+    let idx = raw_x509_name_index(o.x509_name_get_index_by_nid, name, NID_COMMON_NAME, -1)
+    if idx < 0 { return Option.None }
+    // A second CN attribute makes the identity ambiguous.
+    if raw_x509_name_index(o.x509_name_get_index_by_nid, name, NID_COMMON_NAME, idx) >= 0 { return Option.None }
+    let entry = raw_x509_name_entry(o.x509_name_get_entry, name, idx)
+    if entry == 0 { return Option.None }
+    let data = raw_x509_entry_data(o.x509_name_entry_get_data, entry)
+    if data == 0 { return Option.None }
+    let kind = raw_asn1_type(o.asn1_string_type, data)
+    let len = raw_asn1_length(o.asn1_string_length, data)
+    if len <= 0 { return Option.None }
+    let ptr = raw_asn1_data(o.asn1_string_get0_data, data)
+    if ptr == 0 { return Option.None }
+    if kind == V_ASN1_BMPSTRING { return cn_from_bmp(ptr, len.to_u64()) }
+    if kind == V_ASN1_UNIVERSALSTRING { return cn_from_universal(ptr, len.to_u64()) }
+    let direct = kind == V_ASN1_UTF8STRING || kind == V_ASN1_NUMERICSTRING || kind == V_ASN1_PRINTABLESTRING
+        || kind == V_ASN1_T61STRING || kind == V_ASN1_IA5STRING || kind == V_ASN1_VISIBLESTRING || kind == V_ASN1_GENERALSTRING
+    if !direct { return Option.None }
+    if len > 255 { return Option.None }
+    let n = len.to_u64()
+    let buf: [u8; 256] = [0; 256]
+    let p = std.ffi.Ptr<u8>.from_raw(ptr)
+    let i: u64 = 0
+    while i < n {
+        let b = p.add(i).read()
+        if b == 0 { return Option.None }
+        buf[i] = b
+        i += 1
+    }
+    let s = try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(s)
+}
+
+priv fn cn_from_bmp(ptr: u64, bytes: u64) -> Option<str> needs { std.Unsafe } {
+    if bytes % 2 != 0 || bytes > 510 { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let p = std.ffi.Ptr<u8>.from_raw(ptr)
+    let i: u64 = 0
+    while i < bytes {
+        let hi = p.add(i).read().to_u32()
+        let lo = p.add(i + 1).read().to_u32()
+        let cp = (hi << 8) | lo
+        if cp == 0 || !push_cp(mut out, cp) { return Option.None }
+        if out.len() > 255 { return Option.None }
+        i += 2
+    }
+    let s = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(s)
+}
+
+priv fn cn_from_universal(ptr: u64, bytes: u64) -> Option<str> needs { std.Unsafe } {
+    if bytes % 4 != 0 || bytes > 1020 { return Option.None }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let p = std.ffi.Ptr<u8>.from_raw(ptr)
+    let i: u64 = 0
+    while i < bytes {
+        let cp = (p.add(i).read().to_u32() << 24) | (p.add(i + 1).read().to_u32() << 16)
+            | (p.add(i + 2).read().to_u32() << 8) | p.add(i + 3).read().to_u32()
+        if cp == 0 || !push_cp(mut out, cp) { return Option.None }
+        if out.len() > 255 { return Option.None }
+        i += 4
+    }
+    let s = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => return Option.None }
+    Option.Some(s)
+}
+
+priv fn push_cp(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp == 0 { return false }
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        if cp >= 0xD800 && cp <= 0xDFFF { return false }
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        return false
+    }
+    true
+}
+priv fn raw_x509_free(fp: u64, cert: u64) needs { std.Unsafe, Raw } { provide { Raw } { Raw.x509_free(fp, cert) } }
+priv fn raw_bio_s_mem(fp: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_s_mem(fp) } }
+priv fn raw_bio_new(fp: u64, method: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_new(fp, method) } }
+priv fn raw_bio_free(fp: u64, bio: u64) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_free(fp, bio) } }
+priv fn raw_bio_new_mem_buf(fp: u64, data: [u8]) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_new_mem_buf(fp, data) } }
+priv fn raw_bio_read(fp: u64, bio: u64, mut out: [u8]) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_read(fp, bio, mut out) } }
+priv fn raw_bio_write(fp: u64, bio: u64, data: [u8]) -> i32 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_write(fp, bio, data) } }
+priv fn raw_bio_ctrl(fp: u64, bio: u64, cmd: i32, larg: i64, parg: u64) -> i64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_ctrl(fp, bio, cmd, larg, parg) } }
+priv fn raw_bio_ctrl_pending(fp: u64, bio: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.bio_ctrl_pending(fp, bio) } }
+priv fn raw_pem_read_private_key(fp: u64, bio: u64, password: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.pem_read_bio_private_key(fp, bio, 0u64, 0u64, password) } }
+priv fn raw_pem_read_parameters(fp: u64, bio: u64) -> u64 needs { std.Unsafe, Raw } { provide { Raw } { Raw.pem_read_bio_parameters(fp, bio, 0u64) } }
+priv fn raw_evp_pkey_free(fp: u64, pkey: u64) needs { std.Unsafe, Raw } { provide { Raw } { Raw.evp_pkey_free(fp, pkey) } }
+
+priv fn raw_tls_new(o: Ossl, ctx: u64, server: bool) -> Result<Tls, str> needs { std.Unsafe, Raw } {
+    provide { Raw } {
+        let ssl = Raw.ssl_new(o.ssl_new, ctx)
+        if ssl == 0 { return .Err(error_text_now(o)) }
+        let method = Raw.bio_s_mem(o.bio_s_mem)
+        if method == 0 { let msg = error_text_now(o); Raw.ssl_free(o.ssl_free, ssl); return .Err(msg) }
+        let rbio = Raw.bio_new(o.bio_new, method)
+        if rbio == 0 { let msg = error_text_now(o); Raw.ssl_free(o.ssl_free, ssl); return .Err(msg) }
+        let wbio = Raw.bio_new(o.bio_new, method)
+        if wbio == 0 {
+            let _ = Raw.bio_free(o.bio_free, rbio)
+            let msg = error_text_now(o)
+            Raw.ssl_free(o.ssl_free, ssl)
+            return .Err(msg)
+        }
+        // BIO_C_SET_BUF_MEM_EOF_RETURN: an empty memory BIO read returns -1 (retry), not EOF.
+        let _ = Raw.bio_ctrl(o.bio_ctrl, rbio, BIO_C_SET_BUF_MEM_EOF_RETURN, -1, 0u64)
+        Raw.ssl_set_bio(o.ssl_set_bio, ssl, rbio, wbio)
+        if server { Raw.ssl_set_accept_state(o.ssl_set_accept_state, ssl) } else { Raw.ssl_set_connect_state(o.ssl_set_connect_state, ssl) }
+        .Ok(Tls { ssl, rbio, wbio })
+    }
+}
+
+priv fn raw_tls_free(o: Ossl, t: Tls) needs { std.Unsafe, Raw } {
+    if t.ssl != 0 { provide { Raw } { Raw.ssl_free(o.ssl_free, t.ssl) } }
+}

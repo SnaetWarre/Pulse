@@ -5,6 +5,6 @@ Package {
     entry: "pulse.main"
     toolchain: "0.0.26"
     test_deps: [Dep { name: "verify", source: .Blood }]
-    // Who is at the other end of a connection, what INFO says of the process, and child processes that save: the standard library has no calls for that.
-    ffi: Ffi { symbols: ["getsockname", "getpeername", "getpid", "getrlimit", "getrusage", "uname", "readlink", "open", "read", "getpagesize", "fork", "getppid", "waitpid", "kill", "pipe", "close", "munmap", "_exit"] }
+    // Who is at the other end of a connection, what INFO says of the process, child processes that save, and OpenSSL loaded at runtime: the standard library has no calls for that.
+    ffi: Ffi { symbols: ["getsockname", "getpeername", "getpid", "getrlimit", "getrusage", "uname", "readlink", "open", "read", "close", "getpagesize", "fork", "getppid", "waitpid", "kill", "pipe", "munmap", "_exit", "dlopen", "dlsym", "dlerror", "dlclose", "@indirect"] }
 }
