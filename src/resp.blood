@@ -420,9 +420,11 @@ fn hex(c: u8) -> Option<u8> {
     if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
 }
 
+@inline(always)
 pub fn Parser.argc(p: Parser) -> u64 { p.args.len() }
 
 /// Argument `i` of the ready request, viewed in `buf`.
+@inline(always)
 pub fn Parser.arg(p: Parser, buf: [u8], i: u64) -> [u8] from { buf } {
     let s = p.args[i]
     let from = s.off.to_u64()

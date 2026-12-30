@@ -1344,7 +1344,11 @@ pub fn majority_healthy(ctx: pulse.ctx.Ctx) -> bool {
 pub fn refresh_fast(mut ctx: pulse.ctx.Ctx) {
     if !ctx.cluster.on { return }
     let master = ctx.cluster.nodes.len() > 0 && ctx.cluster.nodes[0].is_master()
-    ctx.cluster.fast_ok = master && ctx.cluster.state_ok && majority_healthy(ctx)
+    if ctx.cluster.nodes.len() <= 1 {
+        ctx.cluster.fast_ok = master && ctx.cluster.state_ok
+    } else {
+        ctx.cluster.fast_ok = master && ctx.cluster.state_ok && majority_healthy(ctx)
+    }
     if !ctx.cluster.fast_dirty { return }
     let words = (pulse.cluster.SLOTS + 63u64) / 64u64
     if ctx.cluster.fast_bits.len() != words { ctx.cluster.fast_bits = Vec.filled(words, 0u64) }
@@ -2007,6 +2011,10 @@ fn reconcile_links(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels,
 /// Checks timers: connecting, failure detection, heartbeats and handshake timeouts.
 pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing, std.sys.Fs } {
     if !ctx.cluster.on { return }
+    if ctx.cluster.nodes.len() <= 1 && ctx.cluster_io.links.len() == 0 && ctx.cluster_io.write_fence_until_ms == 0
+        && !ctx.cluster.dirty && !ctx.cluster_io.beat_now && ctx.cluster_io.election == 0 {
+        return
+    }
     banned_clean(mut ctx.cluster_io, now)
     if ctx.cluster_io.write_fence.len() == pulse.cluster.SLOTS && ctx.cluster_io.write_fence_until_ms != 0
         && now >= ctx.cluster_io.write_fence_until_ms {

@@ -1042,45 +1042,6 @@ priv fn capture_advance(mut c: Conn) -> Capture {
     .Ready
 }
 
-/// Writes the log bytes of a captured large SET straight from its `key+value` blob.
-/// False when the write failed, with `save.aof_error` set unless replies must not be sent.
-priv fn write_captured_log(mut ctx: pulse.ctx.Ctx, blob: [u8], klen: u64) -> bool needs { std.sys.Fs } {
-    let key = blob[0..klen]
-    let value = blob[klen..blob.len()]
-    // Earlier journal bytes come first, in the AOF and in any backup increment.
-    let prior: Option<std.sys.IoError> = try { append_aof(mut ctx)?; .None } catch { e => .Some(e) }
-    if prior is .Some(e) {
-        if ctx.save.sync_always || ctx.sync_first {
-            if ctx.save.aof_error.len() == 0 { pulse.save.aof_failed(mut ctx, e) }
-            return false
-        }
-        pulse.save.aof_failed(mut ctx, e)
-        return false
-    }
-    if ctx.save.aof_error.len() > 0 { return false }
-    if ctx.aof.is_some() {
-        let held = std.mem.take(mut ctx.aof)
-        let .Some(a) = held else { return true }
-        let outcome: Option<std.sys.IoError> = try {
-            a.append_set(key, value)?
-            ctx.save.log_size = a.end
-            .None
-        } catch {
-            e => .Some(e)
-        }
-        let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut ctx.aof, .Some(a))
-        close_aof(move evicted)
-        if outcome is .Some(e) {
-            pulse.save.aof_failed(mut ctx, e)
-            return false
-        }
-        if ctx.save.aof_error.len() > 0 { return false }
-        pulse.save.aof_ok(mut ctx)
-    }
-    if pulse.backup.capturing(ctx) { pulse.backup.capture_set(mut ctx, key, value) }
-    true
-}
-
 /// Ends a captured SET request: moves its buffer into the placeholder entry, or drops it, and keeps
 /// any bytes that followed the request.
 priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64, out_before: u64) needs { std.sys.Fs, pulse.tls.Ops } {
@@ -1093,10 +1054,8 @@ priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64, out_be
     if adopted >= 0i64 {
         let blob = old_inbox.into_vec()
         if ctx.db.journaling && !ctx.replay {
-            let logged = write_captured_log(mut ctx, blob.view_of(), klen)
-            if !logged && (ctx.save.sync_always || ctx.sync_first) {
-                ctx.io_failed = true
-            }
+            ctx.db.journal_large_set(blob.view_of()[0..klen], blob.view_of()[klen..])
+            pulse.repl.note_client_write(mut ctx, c.session.slot, c.session.id, ctx.db.journal_end())
         }
         ctx.db.adopt_finish(move blob)
     } else {

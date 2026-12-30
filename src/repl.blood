@@ -219,9 +219,7 @@ pub struct State {
     pub min_replicas: u64 = 0
     pub stale_off: bool = false
     pub plain_ok: bool = true
-    pub gates: bool = false
-    /// Replication or migration has been started on this server; its idle checks may be needed.
-    pub active: bool = false
+    pub gates: u8 = 0
 }
 
 pub const ROLE_MASTER: u8 = 0
@@ -239,7 +237,8 @@ pub fn refresh_gates(mut ctx: pulse.ctx.Ctx) {
     ctx.repl.readonly = ctx.repl.role == ROLE_REPLICA && ctx.config_get(b"replica-read-only") != .Some("no")
     ctx.repl.min_replicas = ctx.config_u64(b"min-replicas-to-write")
     ctx.repl.stale_off = ctx.config_get(b"replica-serve-stale-data") == .Some("no")
-    ctx.repl.gates = ctx.repl.readonly || ctx.repl.min_replicas > 0 || ctx.repl.role == ROLE_REPLICA && ctx.repl.stale_off
+    let g = if ctx.repl.readonly || ctx.repl.min_replicas > 0 || ctx.repl.role == ROLE_REPLICA && ctx.repl.stale_off { 1u8 } else { 0u8 }
+    ctx.repl.gates = (ctx.repl.gates & 2u8) | g
     refresh_plain_ok(mut ctx)
 }
 
@@ -252,6 +251,7 @@ pub fn gates_changed(mut ctx: pulse.ctx.Ctx, name: [u8]) {
 }
 
 pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
+    refresh_work(mut ctx)
     if ctx.repl.replid.len == 0 { ctx.repl.replid = ctx.replid.clone() }
     if ctx.repl.replid2.len == 0 { ctx.repl.replid2 = zero_replid() }
     ctx.repl.marker = ctx.new_run_id()
@@ -288,7 +288,14 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
 /// Whether the event loop has any replication or MIGRATE cleanup to do this turn.
 @inline(always)
 pub fn any_work(ctx: pulse.ctx.Ctx) -> bool {
-    ctx.repl.active
+    ctx.repl.gates & 2u8 != 0 || ctx.migrate.sockets.len() != 0
+}
+
+fn refresh_work(mut ctx: pulse.ctx.Ctx) {
+    let r = ctx.repl
+    let on = r.role != ROLE_MASTER || r.jobs.len() != 0 || r.peers.len() != 0 || r.backlog.active
+        || r.failover_state != 0 || r.link.configured || ctx.migrate.sockets.len() != 0
+    ctx.repl.gates = (ctx.repl.gates & 1u8) | if on { 2u8 } else { 0u8 }
 }
 
 pub fn wants_journal(ctx: pulse.ctx.Ctx) -> bool {
@@ -322,9 +329,9 @@ fn backlog_cap(ctx: pulse.ctx.Ctx) -> u64 {
 }
 
 fn backlog_activate(mut ctx: pulse.ctx.Ctx) {
-    ctx.repl.active = true
     let cap = backlog_cap(ctx)
     ctx.repl.backlog.active = true
+    ctx.repl.gates |= 2
     ctx.repl.backlog.cap = cap
     ctx.repl.backlog.buf = Vec.filled(cap, 0u8)
     ctx.repl.backlog.write = 0
@@ -425,8 +432,8 @@ fn feed_raw(mut ctx: pulse.ctx.Ctx, data: [u8]) {
     if data.len() == 0 { return }
     if !ctx.repl.backlog.active {
         let cap = backlog_cap(ctx)
-        ctx.repl.active = true
         ctx.repl.backlog.active = true
+        ctx.repl.gates |= 2
         ctx.repl.backlog.cap = cap
         ctx.repl.backlog.buf = Vec.filled(cap, 0u8)
         ctx.repl.backlog.write = 0
@@ -522,7 +529,6 @@ pub fn peer_by_fd(ctx: pulse.ctx.Ctx, fd: i32) -> i64 {
 }
 
 fn ensure_peer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, now: i64) -> u64 {
-    ctx.repl.active = true
     let at = peer_by_sid(ctx, ses.id)
     if at >= 0 { return at.to_u64() }
     let id = ctx.next_client_id // not used; peer id from client id
@@ -533,6 +539,7 @@ fn ensure_peer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, now: i64) -> 
         peer_host: host, peer_port: port, last_ack_ms: now, connected_ms: now,
     }
     ctx.repl.peers.push(peer)
+    ctx.repl.gates |= 2
     ctx.clients[ses.slot].replica_link = true
     ses.replica_link = true
     let _ = id
@@ -652,11 +659,11 @@ fn clean_rdb_temp(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
 fn job_dir(ctx: pulse.ctx.Ctx) -> str { ctx.config_get(b"dir") ?? "." }
 
 fn new_job(mut ctx: pulse.ctx.Ctx, peer_id: u64, frame: u8, marker: str, pack: bool, sum: bool, now: i64) -> u64 {
-    ctx.repl.active = true
     let id = ctx.repl.next_job
     ctx.repl.next_job += 1
     let job = Job { id, peer_id, frame, marker: marker.clone(), snap_offset: ctx.repl.offset, pack, sum }
     ctx.repl.jobs.push(job)
+    ctx.repl.gates |= 2
     let _ = now
     id
 }
@@ -1077,7 +1084,6 @@ fn link_set_down(mut ctx: pulse.ctx.Ctx, now: i64, delay_ms: i64) {
 }
 
 pub fn set_replica(mut ctx: pulse.ctx.Ctx, host: str, port: u16, now: i64, fresh: bool) {
-    ctx.repl.active = true
     if ctx.repl.role == ROLE_MASTER {
         // Becoming a replica: old data stays until a full sync succeeds.
         ctx.db.replica = true
@@ -1101,6 +1107,7 @@ pub fn set_replica(mut ctx: pulse.ctx.Ctx, host: str, port: u16, now: i64, fresh
     }
     if ctx.repl.link.fd >= 0 || ctx.repl.link.state != 0 { link_set_down(mut ctx, now, 0) }
     ctx.repl.link.configured = true
+    ctx.repl.gates |= 2
     ctx.repl.link.host = host.clone()
     ctx.repl.link.port = port
     ctx.repl.link.state = 0
@@ -1130,7 +1137,6 @@ fn kick_subpeers(mut ctx: pulse.ctx.Ctx) {
 }
 
 pub fn promote(mut ctx: pulse.ctx.Ctx, now: i64) {
-    ctx.repl.active = true
     if ctx.repl.role == ROLE_MASTER { return }
     let old_id = ctx.repl.replid.clone()
     let old_off = ctx.repl.offset
@@ -1139,6 +1145,7 @@ pub fn promote(mut ctx: pulse.ctx.Ctx, now: i64) {
     ctx.repl.replid = ctx.new_run_id()
     ctx.repl.role = ROLE_MASTER
     ctx.db.replica = false
+    ctx.repl.gates |= 2
     ctx.repl.link.configured = false
     ctx.repl.link.host = ""
     ctx.repl.link.port = 0
@@ -1223,6 +1230,7 @@ fn start_link_tls(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { pulse.net.Ch
 
 /// Feeds ciphertext to the link's TLS client and decrypts whatever plaintext is ready.
 fn link_tls_transform(mut ctx: pulse.ctx.Ctx, raw: [u8], mut plain: std.bytes.Bytes, now: i64) -> bool needs { pulse.tls.Outgoing } {
+    if raw.len > 0 { ctx.repl.link.last_io_ms = now }
     let taken = std.mem.replace(mut ctx.link_tls, .None)
     let .Some(client) = taken else { return false }
     let c = client
@@ -1774,21 +1782,72 @@ fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, std.
     if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd); ctx.repl.link.rdb_fd = -1 }
     let temp = ctx.repl.link.rdb_temp.clone()
     let use_temp = ctx.repl.link.rdb_use_temp
+    let fresh = ctx.db.shell()
+    let old = std.mem.replace(mut ctx.db, fresh)
+    let old_scripts = std.mem.replace(mut ctx.scripts, pulse.script.Scripts {})
     let ok = if use_temp {
-        rdb_load_file(mut ctx, temp, now, false)
+        try {
+            if pulse.snapshot.load_file(mut ctx, temp, now, false)? is .Some(_) { true } else { false }
+        } catch {
+            std.sys.IoError { .. } => false,
+            pulse.snapshot.Broken { .. } => false,
+        }
     } else {
         let bytes = ctx.repl.link.rdb_mem.view_of().to_vec()
-        rdb_load_bytes(mut ctx, bytes.view_of(), now)
+        try {
+            let _ = pulse.snapshot.load(mut ctx, bytes.view_of(), now, false)?
+            true
+        } catch {
+            pulse.snapshot.Broken { .. } => false,
+        }
     }
     if use_temp {
         if temp.len > 0 { std.sys.Fs.remove(temp) ?? () }
         ctx.repl.link.rdb_temp = ""
     }
     if !ok {
+        let bad = std.mem.replace(mut ctx.db, old)
+        let _ = bad
+        let _ = std.mem.replace(mut ctx.scripts, old_scripts)
         ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
         return link_failed(mut ctx, now, 1000)
     }
+    // The snapshot replaces the old dataset. Its log must start from this data too, atomically,
+    // before any write can be confirmed or counted as saved.
+    if ctx.aof.is_some() {
+        let held = std.mem.take(mut ctx.aof)
+        let .Some(a) = held else {
+            let bad = std.mem.replace(mut ctx.db, old)
+            let _ = bad
+            let _ = std.mem.replace(mut ctx.scripts, old_scripts)
+            ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+            return link_failed(mut ctx, now, 1000)
+        }
+        let failed = false
+        try { a.rewrite(mut ctx)? } catch { std.sys.IoError { .. } => { failed = true } }
+        if failed {
+            std.sys.Fs.remove(pulse.aof.temp_of(a.path)) ?? ()
+            ctx.aof = .Some(a)
+            let bad = std.mem.replace(mut ctx.db, old)
+            let _ = bad
+            let _ = std.mem.replace(mut ctx.scripts, old_scripts)
+            ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+            return link_failed(mut ctx, now, 1000)
+        }
+        ctx.save.log_size = a.end
+        ctx.save.log_base = a.end
+        ctx.aof_path = a.path.clone()
+        ctx.aof = .Some(a)
+    }
+    let killed = old
+    let _ = killed
+    let _ = old_scripts
     ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+    // A backup based on the old dataset cannot continue over the new one; start it again on the new data.
+    if pulse.backup.in_progress(ctx) {
+        let _ = pulse.backup.abort(mut ctx)
+        let _ = pulse.backup.start(mut ctx)
+    }
     ctx.db.replica = true
     ctx.repl.replid = ctx.repl.link.new_replid.clone()
     ctx.repl.replid2 = zero_replid()
@@ -1946,6 +2005,7 @@ fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbo
 pub fn link_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, data: [u8], now: i64) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     if ctx.repl.link.state == 0 || ctx.repl.link.fd < 0 { return false }
     ctx.repl.net_in += data.len()
+    ctx.repl.link.last_io_ms = now
     let inbox = std.mem.replace(mut ctx.repl.link.inbox, std.bytes.Bytes.new())
     inbox.push_bytes(data)
     let got = link_feed_inner(mut ctx, mut ses, move inbox, now)
@@ -2109,22 +2169,21 @@ pub fn next_wake(ctx: pulse.ctx.Ctx) -> i64 {
         if l.configured && l.state == 0 {
             if out == 0 || l.reconnect_at_ms < out { out = l.reconnect_at_ms }
         }
-        if (l.state == 1 || l.state == 5) && l.fd >= 0 {
+        if l.state == 1 && l.fd >= 0 {
             let due = l.connect_ms + ctx.config_u64(b"repl-timeout").to_i64() * 1000
-            if l.state == 1 {
-                let due2 = if l.next_connect_ms != 0 { l.next_connect_ms } else { l.connect_ms + 50 }
-                let d = if due2 < due { due2 } else { due }
-                if out == 0 || d < out { out = d }
-            } else if out == 0 || due < out {
-                out = due
-            }
+            let due2 = if l.next_connect_ms != 0 { l.next_connect_ms } else { l.connect_ms + 50 }
+            let d = if due2 < due { due2 } else { due }
+            if out == 0 || d < out { out = d }
         }
-        if l.state == 4 {
-            let due = l.last_ack_sent_ms + 1000i64
-            if out == 0 || due < out { out = due }
+        if (l.state == 2 || l.state == 3 || l.state == 4 || l.state == 5) && l.fd >= 0 {
+            if l.state == 4 {
+                let due = l.last_ack_sent_ms + 1000i64
+                if out == 0 || due < out { out = due }
+            }
             let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
             if t > 0 {
-                let due_to = l.last_io_ms + t
+                let base = if l.last_io_ms != 0 { l.last_io_ms } else { l.connect_ms }
+                let due_to = base + t
                 if out == 0 || due_to < out { out = due_to }
             }
         }
@@ -2234,9 +2293,10 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse
         if ctx.repl.link.state == 1 && ctx.repl.link.fd >= 0 {
             poll_connect(mut ctx, now)
         }
-        if ctx.repl.link.state == 5 && ctx.repl.link.fd >= 0 {
+        if ctx.repl.link.state >= 2 && ctx.repl.link.state <= 5 && ctx.repl.link.fd >= 0 {
             let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
-            if t > 0 && ctx.repl.link.connect_ms != 0 && now - ctx.repl.link.connect_ms > t {
+            let base = if ctx.repl.link.last_io_ms != 0 { ctx.repl.link.last_io_ms } else { ctx.repl.link.connect_ms }
+            if t > 0 && base != 0 && now - base > t {
                 link_failed(mut ctx, now, 0)
             }
         }
@@ -2249,14 +2309,11 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse
             if now >= due {
                 send_ack(mut ctx, ctx.repl.offset)
             }
-            let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
-            if t > 0 && ctx.repl.link.last_io_ms != 0 && now - ctx.repl.link.last_io_ms > t {
-                link_failed(mut ctx, now, 0)
-            }
         }
     }
     // Clean idle MIGRATE sockets.
     pulse.cmd_migrate.tend(mut ctx)
+    refresh_work(mut ctx)
 }
 
 fn online_peers(ctx: pulse.ctx.Ctx) -> u64 {
@@ -2500,8 +2557,8 @@ pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8],
     }
     let peer = ctx.repl.peers[tp.to_u64()]
     let ms = timeout ?? 10_000i64
-    ctx.repl.active = true
     ctx.repl.failover_state = 1
+    ctx.repl.gates |= 2
     ctx.repl.failover_host = if to { host } else {
         if peer.announced_ip.len > 0 { peer.announced_ip.clone() } else { peer.peer_host.clone() }
     }
@@ -2562,8 +2619,8 @@ fn failover_tend(mut ctx: pulse.ctx.Ctx, now: i64) {
     let expired = now >= ctx.repl.failover_deadline_ms
     if acked || expired && ctx.repl.failover_force {
         // Demote this master to a replica of the target and hand off with PSYNC ... FAILOVER.
-        ctx.repl.active = true
-        ctx.repl.failover_state = 2
+            ctx.repl.failover_state = 2
+        ctx.repl.gates |= 2
         let host = ctx.repl.failover_host.clone()
         let port = ctx.repl.failover_port
         let old_id = ctx.repl.replid.clone()
@@ -2600,7 +2657,6 @@ fn failover_tend(mut ctx: pulse.ctx.Ctx, now: i64) {
 }
 
 fn promote_on_failover(mut ctx: pulse.ctx.Ctx, req_id: [u8], now: i64) -> bool {
-    ctx.repl.active = true
     let old_id = ctx.repl.replid.clone()
     if !pulse.ctx.bytes_eq_str(req_id, old_id) && !pulse.ctx.bytes_eq_str(req_id, ctx.repl.replid2) { return false }
     let old_off = ctx.repl.offset

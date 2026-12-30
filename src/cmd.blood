@@ -269,19 +269,22 @@ fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
     }
 }
 
+@cold
+fn finish_journal(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
+    ctx.db.journal_here()
+    if !ctx.capture_journal {
+        if ctx.has_override {
+            ctx.db.journal.push_bytes(ctx.override.view_of())
+        } else {
+            journal_raw(mut ctx.db, p, buf)
+        }
+    }
+}
+
 @inline(always)
 fn finish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
     if ctx.prop_default || ctx.has_override {
-        if ctx.db.journaling && !ctx.replay {
-            ctx.db.journal_here()
-            if !ctx.capture_journal {
-                if ctx.has_override {
-                    ctx.db.journal.push_bytes(ctx.override.view_of())
-                } else {
-                    journal_raw(mut ctx.db, p, buf)
-                }
-            }
-        }
+        if ctx.db.journaling && !ctx.replay { finish_journal(mut ctx, p, buf) }
         if ctx.has_override {
             ctx.has_override = false
             ctx.override.clear()
@@ -589,7 +592,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     }
     if ctx.scripts.busy && !while_busy(p, buf, id) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(pulse.script.busy_text(ctx))) }
     if !pulse.cluster_route.before_exec(mut ctx, mut ses, p, buf, id, mut out) { return .None }
-    if ctx.repl.gates && !ses.from_master {
+    if ctx.repl.gates & 1u8 != 0 && !ses.from_master {
         if repl_gate(mut ctx, mut ses, id, top, mut out) is .Some(r) { return .Some(r) }
     }
     // Nothing seems to change during a pause.
@@ -728,20 +731,30 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
     let top = p.command(buf)
     if top is .Some(id) {
         let span = pulse.table.SPAN[id].to_u64()
-        if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 && !ctx.db.over()
-            && (!ctx.cluster.on || pulse.cluster_route.fast_route(mut ctx, ses, p, buf, id, now)) {
-            ses.last_cmd = id
-            // A large command doesn't hide behind small ones of the same kind.
-            if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
-            let from = out.len()
-            let fast_mark = ctx.cluster.routed_has
-            let started = if fast_mark { std.perf.now_ns() } else { 0 }
-            let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
-            if fast_mark {
-                pulse.cluster_route.record_stats(mut ctx, p, p.pos.wrapping_sub(p.start), out.len().wrapping_sub(from), std.perf.now_ns().saturating_sub(started))
+        if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 && !ctx.db.over() {
+            if !ctx.cluster.on {
+                ses.last_cmd = id
+                // A large command doesn't hide behind small ones of the same kind.
+                if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
+                let from = out.len()
+                let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+                pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
+                return act
             }
-            pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
-            return act
+            if pulse.cluster_route.fast_route(mut ctx, ses, p, buf, id, now) {
+                ses.last_cmd = id
+                // A large command doesn't hide behind small ones of the same kind.
+                if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
+                let from = out.len()
+                let fast_mark = ctx.cluster.routed_has
+                let started = if fast_mark { std.perf.now_ns() } else { 0 }
+                let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+                if fast_mark {
+                    pulse.cluster_route.record_stats(mut ctx, p, p.pos.wrapping_sub(p.start), out.len().wrapping_sub(from), std.perf.now_ns().saturating_sub(started))
+                }
+                pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
+                return act
+            }
         }
     }
     pulse.stats.end(mut ctx, mut run)

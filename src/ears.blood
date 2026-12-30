@@ -39,7 +39,7 @@ const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
 const TCP_KEEPCNT: i32 = 6
 
-pub layer Host: Sockets needs { std.os.Libc } {
+pub layer Host: Sockets needs { std.os.Libc, std.sys.Clock } {
     fn tcp(ip: std.sys.IpAddr, port: u16, backlog: i32) -> (i32, u16) fails { std.sys.IoError } {
         try {
             let kind = std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK
@@ -51,7 +51,22 @@ pub layer Host: Sockets needs { std.os.Libc } {
             // Otherwise `::` would take every IPv4 address too.
             if ip is .V6(_) { std.os.set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 1)? }
             let (at, len) = std.os.sockaddr_encode(std.sys.SocketAddr.from_ip(ip, port))
-            let _ = std.os.Libc.bind(raw, at, len)?
+            let tries: u64 = 0
+            while true {
+                let failed: Option<std.os.Errno> = try {
+                    let _ = std.os.Libc.bind(raw, at, len)?
+                    .None
+                } catch { e => .Some(e) }
+                let .Some(e) = failed else { break }
+                // A socket killed a moment ago can still be finishing its close; SO_REUSEADDR
+                // works again once the kernel has moved it on.
+                if e.code == std.os.EADDRINUSE && tries < 100 {
+                    tries += 1
+                    std.sys.Clock.sleep(std.time.nanos(1_000_000))
+                    continue
+                }
+                fail e
+            }
             let _ = std.os.Libc.listen(raw, backlog)?
             let got = std.os.sockaddr_in(0, 0)
             let room = std.os.SockLen { len: 128 }

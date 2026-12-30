@@ -232,6 +232,8 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it at startup, and refuses such a number in `CONFIG SET`.
 - `LCS` takes about a bit for each pair of bytes, where Redis takes four bytes, so it can answer where Redis is out of memory.
 - A request whose arguments don't end in `\r\n` is an error, and the connection closes. Redis skips two bytes there without a look at them, so `*2\r\n$4\r\nECHO\r\n$0\r\nXX` gets `$0\r\n\r\n` from Redis, and `*1\r\n$3\r\nPING\r\n` treats `PIN` as a command there. Pulse checks the trailer, including in large captured SETs.
+- A captured large SET goes through the shared journal as one whole request for the append-only file, replicas and backups, so every consumer sees it once and a slow replica receives it in parts without losing its start. A replica with the append-only file enabled rewrites its log from the loaded full-sync snapshot before it counts anything as saved; a crash during the load or rewrite leaves the old log whole.
+- `repl-timeout` covers connecting, TLS handshake, master handshake, snapshot transfer and the online link; bytes received from the master count as progress in every state.
 - `INFO keysizes` has no lines for `key-memory-histograms`, which can't be turned on.
 - `FLUSHDB` and `FLUSHALL` in a transaction drop the event `expired` of a key that ran out earlier in it.
 - `subexpiry` in `INFO keyspace` counts the hashes with an expiring field at that moment. Redis still counts one after `HPERSIST`.

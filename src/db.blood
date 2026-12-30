@@ -1083,6 +1083,20 @@ priv fn journal_select(mut db: Db) {
     pulse.resp.bulk(mut db.journal, n.view_of())
 }
 
+/// Appends a plain `SET key value` for a captured large string, copying it into the journal once.
+pub fn Db.journal_large_set(mut db: Db, key: [u8], value: [u8]) {
+    db.journal_here()
+    db.journal.push_str("*3\r\n$3\r\nSET\r\n$")
+    db.journal.push_u64(key.len())
+    db.journal.push_str("\r\n")
+    db.journal.push_bytes(key)
+    db.journal.push_str("\r\n$")
+    db.journal.push_u64(value.len())
+    db.journal.push_str("\r\n")
+    db.journal.push_bytes(value)
+    db.journal.push_str("\r\n")
+}
+
 /// The absolute end of the shared journal stream.
 @inline(always)
 pub fn Db.journal_end(db: Db) -> u64 { db.journal_base + db.journal.len() }
@@ -1701,6 +1715,11 @@ priv fn note_set(mut db: Db, k: [u8]) {
 }
 
 /// `set` for a command that changes the string at `k`, and doesn't replace it.
+@cold
+fn expire_now(mut db: Db, k: [u8], i: u64) {
+    if db.replica { remove_at(mut db, i) } else { drop_expired(mut db, k, i) }
+}
+
 pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let hash: u64 = 0u64
     let found: Option<u64> = .None
@@ -1711,26 +1730,25 @@ pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
             found = .Some(db.prep_idx)
         } else if !db.prep_found {
             hash = db.prep_hash
-            found = .None
         } else {
             hash = hash_of(db, k)
             found = seek(db, k, hash)
             if found is .Some(old) {
-                if late(db, old) { drop_expired(mut db, k, old); found = .None }
+                if late(db, old) { expire_now(mut db, k, old); found = .None }
             }
         }
     } else {
         hash = hash_of(db, k)
         found = seek(db, k, hash)
         if found is .Some(old) {
-            if late(db, old) { drop_expired(mut db, k, old); found = .None }
+            if late(db, old) { expire_now(mut db, k, old); found = .None }
         }
     }
     let .Some(i) = found else {
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
         return
     }
-    if expire_ms != 0 || db.entries[i].expire_ms != 0 { note_expiry(mut db, i, expire_ms) }
+    if (expire_ms | db.entries[i].expire_ms) != 0 { note_expiry(mut db, i, expire_ms) }
     db.entries[i].flags &= KEY_NO_EVICT
     let was = db.entries[i].blob.len()
     if db.entries[i].kind != .Str {
