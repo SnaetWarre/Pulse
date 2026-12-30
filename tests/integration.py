@@ -19,6 +19,8 @@ import resource
 import select
 import shutil
 import signal
+import ssl
+import hashlib
 import socket
 import struct
 import subprocess
@@ -70,6 +72,7 @@ class Ctx:
         self.required = set(required_checks)
         self.marked = set()
         self.servers = []
+        self.tls_files = None
 
     def check(self, name, cond, detail=""):
         if name not in self.required:
@@ -7340,6 +7343,1236 @@ def crc64_jones(data):
     return crc
 
 
+
+# ---------------------------------------------------------------------------
+# TLS helpers and tests
+
+
+def tls_files(ctx):
+    """Makes the test certificates in the test's temporary directory with the openssl tool."""
+    if ctx.tls_files is not None:
+        return ctx.tls_files
+    d = os.path.join(ctx.tmpdir, "tls")
+    os.makedirs(d, exist_ok=True)
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise AssertionError("openssl command is needed for TLS tests")
+
+    def run(*args):
+        r = subprocess.run([openssl, *args], cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            raise AssertionError(f"openssl {' '.join(args)} failed: {r.stderr.decode(errors='replace')}")
+
+    run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        "-keyout", "root.key", "-out", "root.pem", "-days", "2", "-subj", "/CN=Test Root",
+        "-addext", "basicConstraints=critical,CA:TRUE")
+    run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        "-keyout", "other.key", "-out", "other.pem", "-days", "2", "-subj", "/CN=Other CA",
+        "-addext", "basicConstraints=critical,CA:TRUE")
+
+    def leaf(prefix, cn, ext_text, ca="root", key_kind="ec", days="2", extra=()):
+        with open(os.path.join(d, f"{prefix}.ext"), "w") as f:
+            f.write(ext_text)
+        if key_kind == "rsa":
+            run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{prefix}.key", "-out", f"{prefix}.csr",
+                "-subj", f"/CN={cn}")
+        else:
+            run("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                "-keyout", f"{prefix}.key", "-out", f"{prefix}.csr", "-subj", f"/CN={cn}")
+        run("x509", "-req", "-in", f"{prefix}.csr", "-CA", f"{ca}.pem", "-CAkey", f"{ca}.key",
+            "-CAcreateserial", "-out", f"{prefix}.pem", "-days", days, "-extfile", f"{prefix}.ext", *extra)
+
+    server_ext = "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+    client_ext = "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n"
+    leaf("server", "localhost", server_ext)
+    leaf("server2", "localhost", server_ext)
+    leaf("server_rsa", "localhost", server_ext, key_kind="rsa")
+    leaf("client", "testclient", client_ext)
+    leaf("client_other", "otherclient", client_ext, ca="other")
+    with open(os.path.join(d, "server.chain.pem"), "wb") as f:
+        for name in ("server.pem", "root.pem"):
+            with open(os.path.join(d, name), "rb") as g:
+                f.write(g.read())
+    run("pkey", "-in", "server.key", "-aes-256-cbc", "-passout", "pass:secret", "-out", "server_enc.key")
+    run("pkey", "-in", "client.key", "-aes-256-cbc", "-passout", "pass:secret", "-out", "client_enc.key")
+    ctx.tls_files = {name: os.path.join(d, name) for name in (
+        "root.pem", "root.key", "other.pem", "other.key", "server.pem", "server.key",
+        "server2.pem", "server2.key", "server_rsa.pem", "server_rsa.key", "server.chain.pem",
+        "server_enc.key", "client.pem", "client.key", "client_other.pem", "client_other.key",
+        "client_enc.key",
+    )}
+    return ctx.tls_files
+
+
+def tls_context(ctx, cert=None, key=None, ca_file="root.pem", verify=True,
+                minimum=None, maximum=None, ciphers=None):
+    files = tls_files(ctx)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if verify:
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.check_hostname = True
+        context.load_verify_locations(cafile=files[ca_file])
+    else:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    if cert is not None:
+        certfile = files[cert] if cert in files else cert
+        keyfile = files[key] if key is not None and key in files else (key if key is not None else (files.get(cert.replace(".pem", ".key")) or cert.replace(".pem", ".key")))
+        context.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    if minimum is not None:
+        context.minimum_version = minimum
+    if maximum is not None:
+        context.maximum_version = maximum
+    if ciphers is not None:
+        context.set_ciphers(ciphers)
+    return context
+
+
+class TLSConn(Conn):
+    def __init__(self, port, context, server_hostname="localhost", host="127.0.0.1", timeout=5.0, session=None):
+        raw = socket.create_connection((host, port), timeout=timeout)
+        raw.settimeout(timeout)
+        try:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.sock = context.wrap_socket(raw, server_hostname=server_hostname, session=session)
+        self.buf = bytearray()
+        self.closed = False
+
+    def close_clean(self):
+        try:
+            self.sock.unwrap()
+        except (ssl.SSLError, OSError):
+            pass
+        self.close()
+
+
+def tls_ping(ctx, port, context=None, **kwargs):
+    try:
+        if context is None:
+            context = tls_context(ctx, **kwargs)
+        with TLSConn(port, context, timeout=3.0) as c:
+            raw, _ = c.command("PING")
+            return raw == b"+PONG\r\n"
+    except Exception:
+        return False
+
+
+def _der_len(n):
+    if n < 128:
+        return bytes([n])
+    out = []
+    while n:
+        out.insert(0, n & 255)
+        n >>= 8
+    return bytes([0x80 | len(out)]) + bytes(out)
+
+
+def _der_tlv(tag, content):
+    return bytes([tag]) + _der_len(len(content)) + content
+
+
+def _der_read(buf, pos):
+    tag = buf[pos]
+    p = pos + 1
+    length = buf[p]
+    p += 1
+    if length & 0x80:
+        n = length & 0x7F
+        length = 0
+        for _ in range(n):
+            length = (length << 8) | buf[p]
+            p += 1
+    return tag, pos, p, p + length
+
+
+def _der_children(buf):
+    tag, _, start, end = _der_read(buf, 0)
+    out = []
+    pos = start
+    while pos < end:
+        child = _der_read(buf, pos)
+        out.append(child)
+        pos = child[3]
+    return out
+
+
+def tls_cn_cert(ctx, name, subject=None, cn_bytes=None, value_tag=0x0C):
+    """Makes a client certificate whose subject CN has the given bytes, signed by the test CA.
+
+    OpenSSL's req refuses some CNs and limits CN length, so a placeholder CSR is patched in DER
+    and signed again with openssl dgst and openssl x509.
+    """
+    files = tls_files(ctx)
+    d = os.path.dirname(files["root.pem"])
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise AssertionError("openssl command is needed for TLS tests")
+    csr_path = os.path.join(d, name + ".csr")
+    if cn_bytes is not None:
+        subject = "/CN=PLACEHOLDER"
+    r = subprocess.run([openssl, "req", "-new", "-key", files["client.key"], "-outform", "DER",
+                        "-out", csr_path, "-subj", subject], capture_output=True)
+    if r.returncode != 0:
+        raise AssertionError(f"openssl req failed: {r.stderr.decode(errors='replace')}")
+    csr = open(csr_path, "rb").read()
+    if cn_bytes is not None:
+        outer = _der_children(csr)
+        tbs_raw = csr[outer[0][1]:outer[0][3]]
+        alg_raw = csr[outer[1][1]:outer[1][3]]
+        tbs_children = _der_children(tbs_raw)
+        subject_raw = tbs_raw[tbs_children[1][1]:tbs_children[1][3]]
+        sets = _der_children(subject_raw)
+        set_raw = subject_raw[sets[0][1]:sets[0][3]]
+        atvs = _der_children(set_raw)
+        atv_raw = set_raw[atvs[0][1]:atvs[0][3]]
+        atv_children = _der_children(atv_raw)
+        oid_raw = atv_raw[atv_children[0][1]:atv_children[0][3]]
+        new_atv = _der_tlv(0x30, oid_raw + _der_tlv(value_tag, cn_bytes))
+        new_set = _der_tlv(0x31, new_atv)
+        new_subject = _der_tlv(0x30, new_set)
+        parts = []
+        for i, child in enumerate(tbs_children):
+            parts.append(new_subject if i == 1 else tbs_raw[child[1]:child[3]])
+        new_tbs = _der_tlv(0x30, b"".join(parts))
+        tbs_path = os.path.join(d, name + ".tbs")
+        sig_path = os.path.join(d, name + ".sig")
+        with open(tbs_path, "wb") as f:
+            f.write(new_tbs)
+        r = subprocess.run([openssl, "dgst", "-sha256", "-sign", files["client.key"],
+                            "-out", sig_path, tbs_path], capture_output=True)
+        if r.returncode != 0:
+            raise AssertionError(f"openssl dgst failed: {r.stderr.decode(errors='replace')}")
+        sig = open(sig_path, "rb").read()
+        csr = _der_tlv(0x30, new_tbs + alg_raw + _der_tlv(0x03, b"\x00" + sig))
+        with open(csr_path, "wb") as f:
+            f.write(csr)
+    pem_path = os.path.join(d, name + ".pem")
+    r = subprocess.run([openssl, "x509", "-req", "-inform", "DER", "-in", csr_path,
+                        "-CA", files["root.pem"], "-CAkey", files["root.key"], "-CAcreateserial",
+                        "-out", pem_path, "-days", "2", "-extfile", os.path.join(d, "client.ext")],
+                       capture_output=True)
+    if r.returncode != 0:
+        raise AssertionError(f"openssl x509 failed: {r.stderr.decode(errors='replace')}")
+    return pem_path
+
+
+def tls_server_args(ctx, tls_port, *, cert="server.pem", key="server.key",
+                    ca="root.pem", auth="optional", passphrase=None):
+    files = tls_files(ctx)
+    args = ["--tls-port", str(tls_port), "--tls-cert-file", files[cert],
+            "--tls-key-file", files[key], "--tls-auth-clients", auth]
+    if ca is not None:
+        args += ["--tls-ca-cert-file", files[ca]]
+    if passphrase is not None:
+        args += ["--tls-key-file-pass", passphrase]
+    return args
+
+
+def two_ports():
+    a = free_port()
+    b = free_port()
+    while b == a:
+        b = free_port()
+    return a, b
+
+
+def cert_der_hash(path):
+    with open(path, "r") as f:
+        der = ssl.PEM_cert_to_DER_cert(f.read())
+    return hashlib.sha256(der).hexdigest()
+
+
+@test(
+    "tls_server",
+    checks=("plain", "listeners", "tls13", "tls12", "certs", "client_list", "info",
+            "pipeline", "large", "optional", "cn_user", "required", "clean_close"),
+    pulse_only=True, timeout=60,
+)
+def tls_server(ctx):
+    files = tls_files(ctx)
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="optional"))
+    plain = ctx.conn(srv)
+    expect_raw(plain, ("PING",), b"+PONG\r\n")
+    ctx.check("plain", True)
+    info = plain.command("INFO", "server")[0]
+    ctx.check("listeners",
+              f"listener1:name=tls,bind=127.0.0.1,port={tls_port}\r\n".encode() in info
+              and f"listener0:name=tcp,bind=127.0.0.1,port={port}\r\n".encode() in info
+              and f"tcp_port:{port}\r\n".encode() in info, info[:500])
+
+    c = TLSConn(tls_port, tls_context(ctx))
+    expect_raw(c, ("PING",), b"+PONG\r\n")
+    expect_raw(c, ("SET", "tls_key", "value"), b"+OK\r\n")
+    expect_raw(c, ("GET", "tls_key"), reply_bulk(b"value"))
+    ctx.check("tls13", c.sock.version() == "TLSv1.3", c.sock.version())
+
+    c12 = TLSConn(tls_port, tls_context(ctx, maximum=ssl.TLSVersion.TLSv1_2))
+    expect_raw(c12, ("PING",), b"+PONG\r\n")
+    ctx.check("tls12", c12.sock.version() == "TLSv1.2", c12.sock.version())
+    c12.close()
+
+    # The certificate and CA checks reject wrong names and untrusted roots.
+    ok_cert = True
+    for kwargs, hostname in (
+        (dict(), "wrong.example"),
+        (dict(ca_file="other.pem"), "localhost"),
+    ):
+        try:
+            context = tls_context(ctx, **kwargs)
+            bad = TLSConn(tls_port, context, server_hostname=hostname)
+            bad.command("PING")
+            bad.close()
+            ok_cert = False
+        except (ssl.SSLError, OSError):
+            pass
+    ctx.check("certs", ok_cert)
+
+    rows = [r for r in client_fields(c) if r.get("laddr", "").endswith(f":{tls_port}")]
+    ctx.check("client_list", len(rows) >= 1 and int(rows[0]["qbuf"]) >= 0, rows)
+    clients_info = plain.command("INFO", "clients")[0]
+    ctx.check("info", b"connected_clients:" in clients_info and b"blocked_clients:0\r\n" in clients_info)
+
+    # Pipelines and large values.
+    n = 500
+    c.send(resp("PING") * n)
+    for i in range(n):
+        raw, _ = c.read_reply_raw()
+        if raw != b"+PONG\r\n":
+            raise AssertionError(f"pipeline reply {i}: {raw!r}")
+    big = bytes((i * 37 + 11) & 255 for i in range(600_000))
+    expect_raw(c, ("SET", "tls_big", big), b"+OK\r\n")
+    expect_raw(c, ("GET", "tls_big"), reply_bulk(big))
+    c.send(resp("SET", "p1", "a") + resp("GET", "p1") + resp("PING"))
+    raw, _ = c.read_reply_raw()
+    assert raw == b"+OK\r\n"
+    raw, _ = c.read_reply_raw()
+    assert raw == reply_bulk(b"a")
+    raw, _ = c.read_reply_raw()
+    assert raw == b"+PONG\r\n"
+    ctx.check("pipeline", True)
+    ctx.check("large", True)
+
+    # auth-clients optional accepts with and without a client certificate, rejects an untrusted one.
+    ok = tls_ping(ctx, tls_port)
+    ok = ok and tls_ping(ctx, tls_port, cert="client.pem")
+    rejected = not tls_ping(ctx, tls_port, cert="client_other.pem")
+    ctx.check("optional", ok and rejected, (ok, rejected))
+
+    # tls-auth-clients-user CN picks the ACL user with the client certificate's common name.
+    expect_raw(plain, ("ACL", "SETUSER", "testclient", "on", "+@all"), b"+OK\r\n")
+    expect_raw(plain, ("CONFIG", "SET", "tls-auth-clients-user", "CN"), b"+OK\r\n")
+    who = TLSConn(tls_port, tls_context(ctx, cert="client.pem"))
+    expect_raw(who, ("ACL", "WHOAMI"), reply_bulk(b"testclient"))
+    who.close()
+    expect_raw(plain, ("CONFIG", "SET", "tls-auth-clients-user", "off"), b"+OK\r\n")
+    ctx.check("cn_user", True)
+
+    # auth-clients yes requires a trusted client certificate.
+    plain.command("CONFIG", "SET", "tls-auth-clients", "yes")
+    ok_req = tls_ping(ctx, tls_port, cert="client.pem")
+    no_cert_fails = not tls_ping(ctx, tls_port)
+    ctx.check("required", ok_req and no_cert_fails, (ok_req, no_cert_fails))
+
+    c.close_clean()
+    # After a clean TLS close the client is gone and the server stays usable.
+    wait_until(lambda: b"connected_clients:1\r\n" in plain.command("INFO", "clients")[0])
+    ctx.check("clean_close", tls_ping(ctx, tls_port, cert="client.pem"))
+    plain.close()
+
+
+@test("tls_certificates", checks=("rsa", "chain", "encrypted_key", "client_encrypted_key"), pulse_only=True, timeout=40)
+def tls_certificates(ctx):
+    files = tls_files(ctx)
+    for check, cert, key, passphrase in (
+        ("rsa", "server_rsa.pem", "server_rsa.key", None),
+        ("chain", "server.chain.pem", "server.key", None),
+        ("encrypted_key", "server.pem", "server_enc.key", "secret"),
+    ):
+        port, tls_port = two_ports()
+        srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, cert=cert, key=key, passphrase=passphrase, auth="no"))
+        c = TLSConn(tls_port, tls_context(ctx))
+        expect_raw(c, ("PING",), b"+PONG\r\n")
+        c.close_clean()
+        ctx.check(check, True)
+        srv.stop()
+    # A client certificate encrypted with a passphrase is accepted by a required server.
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="yes"))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    context.load_verify_locations(cafile=files["root.pem"])
+    context.load_cert_chain(files["client.pem"], files["client_enc.key"], password="secret")
+    c = TLSConn(tls_port, context)
+    expect_raw(c, ("PING",), b"+PONG\r\n")
+    c.close_clean()
+    ctx.check("client_encrypted_key", True)
+    srv.stop()
+
+
+@test("tls_100_clients", checks=("all", "listed", "alive"), pulse_only=True, timeout=60)
+def tls_100_clients(ctx):
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    context = tls_context(ctx)
+    conns = []
+    try:
+        for i in range(100):
+            c = TLSConn(tls_port, context, timeout=10.0)
+            conns.append(c)
+            expect_raw(c, ("PING",), b"+PONG\r\n")
+            expect_raw(c, ("SET", f"tls_c{i}", f"v{i}"), b"+OK\r\n")
+        plain = ctx.conn(srv)
+        info = plain.command("INFO", "clients")[0]
+        ctx.check("listed", b"connected_clients:101\r\n" in info, info[:300])
+        # Concurrent pipelines on all 100 connections.
+        for i, c in enumerate(conns):
+            c.send(resp("GET", f"tls_c{i}") + resp("PING") * 5)
+        for i, c in enumerate(conns):
+            raw, _ = c.read_reply_raw()
+            assert raw == reply_bulk(f"v{i}".encode()), (i, raw)
+            for _ in range(5):
+                raw, _ = c.read_reply_raw()
+                assert raw == b"+PONG\r\n"
+        ctx.check("all", True)
+        for c in conns:
+            c.close()
+        conns.clear()
+        wait_until(lambda: tls_ping(ctx, tls_port))
+        ctx.check("alive", True)
+        plain.close()
+    finally:
+        for c in conns:
+            c.close()
+
+
+@test("tls_pubsub_blocking", checks=("subscribe", "psubscribe", "blpop", "unblocked"), pulse_only=True, timeout=40)
+def tls_pubsub_blocking(ctx):
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    context = tls_context(ctx)
+    sub = TLSConn(tls_port, context)
+    sub.send(resp("SUBSCRIBE", "tlschan"))
+    raw, val = sub.read_reply_raw()
+    assert b"subscribe" in raw
+    pub = TLSConn(tls_port, context)
+    _, (_, count) = pub.command("PUBLISH", "tlschan", "hello")
+    assert int(count) == 1
+    raw, val = sub.read_reply_raw()
+    assert raw == b"*3\r\n$7\r\nmessage\r\n$7\r\ntlschan\r\n$5\r\nhello\r\n", raw
+    ctx.check("subscribe", True)
+    psub = TLSConn(tls_port, context)
+    psub.send(resp("PSUBSCRIBE", "tls*"))
+    r, _ = psub.read_reply_raw()
+    assert b"psubscribe" in r
+    _, (_, count) = pub.command("PUBLISH", "tlschan", "pat")
+    assert int(count) == 2
+    r, _ = psub.read_reply_raw()
+    assert b"pmessage" in r and b"pat" in r
+    ctx.check("psubscribe", True)
+
+    blocker = TLSConn(tls_port, context, timeout=10.0)
+    blocker.send(resp("BLPOP", "tlslist", "5"))
+    time.sleep(0.1)
+    _, (_, pushed) = pub.command("LPUSH", "tlslist", "item")
+    assert int(pushed) == 1
+    r, _ = blocker.read_reply_raw()
+    assert r.startswith(b"*2\r\n") and b"tlslist" in r and b"item" in r, r
+    ctx.check("blpop", True)
+
+    # CLIENT UNBLOCK on a waiting TLS client.
+    blocker.send(resp("BLPOP", "tlslist2", "0"))
+    time.sleep(0.1)
+    rows = client_fields(pub, "LIST")
+    ids = [r["id"] for r in rows if r.get("flags", "").find("b") >= 0]
+    assert ids, rows
+    _, (_, n) = pub.command("CLIENT", "UNBLOCK", ids[0], "ERROR")
+    assert int(n) == 1
+    r, _ = blocker.read_reply_raw()
+    assert b"UNBLOCKED" in r, r
+    ctx.check("unblocked", True)
+    for c in (sub, psub, blocker, pub):
+        c.close()
+
+
+@test(
+    "tls_settings",
+    checks=("get", "protocols", "protocol_spaces", "client_key_setting", "ciphers", "sessions", "reload", "bad_reload",
+            "port_move", "listener_zero", "ca_reload", "encrypted"),
+    pulse_only=True, timeout=60,
+)
+def tls_settings(ctx):
+    files = tls_files(ctx)
+    port, tls_port = two_ports()
+    other_port = free_port()
+    while other_port in (port, tls_port):
+        other_port = free_port()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="optional"))
+    admin = ctx.conn(srv)
+
+    _, (_, body) = admin.command("CONFIG", "GET", "tls-*")
+    cfg = {}
+    for i in range(0, len(body), 2):
+        cfg[body[i][1]] = body[i + 1][1]
+    expected = {
+        b"tls-port", b"tls-cert-file", b"tls-key-file", b"tls-key-file-pass",
+        b"tls-client-cert-file", b"tls-client-key-file", b"tls-client-key-file-pass",
+        b"tls-dh-params-file", b"tls-ca-cert-file", b"tls-ca-cert-dir",
+        b"tls-auth-clients", b"tls-auth-clients-user", b"tls-protocols", b"tls-ciphers",
+        b"tls-ciphersuites", b"tls-prefer-server-ciphers", b"tls-session-caching",
+        b"tls-session-cache-size", b"tls-session-cache-timeout", b"tls-groups",
+        b"tls-replication", b"tls-cluster", b"tls-expected-peer-name",
+    }
+    ctx.check("get", expected.issubset(set(cfg.keys())) and cfg[b"tls-port"] == str(tls_port).encode(), sorted(cfg.keys()))
+
+    # Protocols.
+    expect_raw(admin, ("CONFIG", "SET", "tls-protocols", "TLSv1.2"), b"+OK\r\n")
+    ctx.check("protocols",
+              tls_ping(ctx, tls_port, minimum=ssl.TLSVersion.TLSv1_2, maximum=ssl.TLSVersion.TLSv1_2)
+              and not tls_ping(ctx, tls_port, minimum=ssl.TLSVersion.TLSv1_3, maximum=ssl.TLSVersion.TLSv1_3))
+    expect_raw(admin, ("CONFIG", "SET", "tls-protocols", "TLSv1.2 TLSv1.3"), b"+OK\r\n")
+    assert tls_ping(ctx, tls_port, minimum=ssl.TLSVersion.TLSv1_3, maximum=ssl.TLSVersion.TLSv1_3)
+    raw, _ = admin.command("CONFIG", "SET", "tls-protocols", "TLSv1.9")
+    assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'tls-protocols')"), raw
+    raw_get = admin.command("CONFIG", "GET", "tls-protocols")[0]
+    assert b"TLSv1.2 TLSv1.3" in raw_get, raw_get
+    for bad in ("TLSv1.2  TLSv1.3", " TLSv1.2 TLSv1.3", "TLSv1.2 TLSv1.3 ", "TLSv1.2\tTLSv1.3"):
+        raw, _ = admin.command("CONFIG", "SET", "tls-protocols", bad)
+        assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'tls-protocols')"), (bad, raw)
+    raw_get = admin.command("CONFIG", "GET", "tls-protocols")[0]
+    assert b"TLSv1.2 TLSv1.3" in raw_get, raw_get
+    ctx.check("protocol_spaces", True)
+
+    # Redis accepts either client setting alone and stores it without building a client context.
+    missing_client = os.path.join(os.path.dirname(files["root.pem"]), "missing-client.pem")
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-key-file", missing_client), b"+OK\r\n")
+    assert missing_client.encode() in admin.command("CONFIG", "GET", "tls-client-key-file")[0]
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-key-file", ""), b"+OK\r\n")
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-cert-file", missing_client), b"+OK\r\n")
+    assert missing_client.encode() in admin.command("CONFIG", "GET", "tls-client-cert-file")[0]
+    expect_raw(admin, ("CONFIG", "SET", "tls-client-cert-file", ""), b"+OK\r\n")
+    ctx.check("client_key_setting", True)
+
+    # Cipher lists and ciphersuites.
+    expect_raw(admin, ("CONFIG", "SET", "tls-ciphersuites", "TLS_AES_128_GCM_SHA256"), b"+OK\r\n")
+    c = TLSConn(tls_port, tls_context(ctx, minimum=ssl.TLSVersion.TLSv1_3, maximum=ssl.TLSVersion.TLSv1_3))
+    assert c.sock.cipher()[0] == "TLS_AES_128_GCM_SHA256", c.sock.cipher()
+    c.close()
+    expect_raw(admin, ("CONFIG", "SET", "tls-ciphersuites", ""), b"+OK\r\n")
+    expect_raw(admin, ("CONFIG", "SET", "tls-protocols", "TLSv1.2"), b"+OK\r\n")
+    expect_raw(admin, ("CONFIG", "SET", "tls-ciphers", "ECDHE-ECDSA-AES128-GCM-SHA256"), b"+OK\r\n")
+    c = TLSConn(tls_port, tls_context(ctx, maximum=ssl.TLSVersion.TLSv1_2))
+    assert c.sock.cipher()[0] == "ECDHE-ECDSA-AES128-GCM-SHA256", c.sock.cipher()
+    c.close()
+    expect_raw(admin, ("CONFIG", "SET", "tls-ciphers", ""), b"+OK\r\n")
+    expect_raw(admin, ("CONFIG", "SET", "tls-protocols", ""), b"+OK\r\n")
+    raw, _ = admin.command("CONFIG", "SET", "tls-ciphers", "NOPE")
+    assert b"Unable to update TLS configuration" in raw, raw
+    raw, _ = admin.command("CONFIG", "SET", "tls-groups", "NOPE")
+    assert b"Unable to update TLS configuration" in raw, raw
+    expect_raw(admin, ("CONFIG", "SET", "tls-prefer-server-ciphers", "yes"), b"+OK\r\n")
+    assert tls_ping(ctx, tls_port)
+    expect_raw(admin, ("CONFIG", "SET", "tls-prefer-server-ciphers", "no"), b"+OK\r\n")
+    assert tls_ping(ctx, tls_port)
+    ctx.check("ciphers", True)
+
+    # Session resumption follows tls-session-caching.
+    expect_raw(admin, ("CONFIG", "SET", "tls-session-caching", "yes"), b"+OK\r\n")
+    context = tls_context(ctx)
+    first = TLSConn(tls_port, context)
+    first.command("PING")
+    session = first.sock.session
+    first.close_clean()
+    time.sleep(0.05)
+    second = TLSConn(tls_port, context, session=session)
+    reused = second.sock.session_reused
+    second.close()
+    expect_raw(admin, ("CONFIG", "SET", "tls-session-caching", "no"), b"+OK\r\n")
+    assert tls_ping(ctx, tls_port)
+    context2 = tls_context(ctx)
+    third = TLSConn(tls_port, context2)
+    third.command("PING")
+    session2 = third.sock.session
+    third.close_clean()
+    time.sleep(0.05)
+    fourth = TLSConn(tls_port, context2, session=session2)
+    reused_off = fourth.sock.session_reused
+    fourth.close()
+    expect_raw(admin, ("CONFIG", "SET", "tls-session-caching", "yes"), b"+OK\r\n")
+    ctx.check("sessions", reused and not reused_off, (reused, reused_off))
+
+    # Certificate/key reload: single fails, pair in one CONFIG SET switches.
+    old_hash = cert_der_hash(files["server.pem"])
+    new_hash = cert_der_hash(files["server2.pem"])
+    c = TLSConn(tls_port, tls_context(ctx))
+    c.command("PING")
+    h0 = hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest()
+    c.close()
+    assert h0 == old_hash
+    raw, _ = admin.command("CONFIG", "SET", "tls-cert-file", files["server2.pem"])
+    assert raw.startswith(b"-ERR CONFIG SET failed"), raw
+    expect_raw(admin, ("CONFIG", "SET", "tls-cert-file", files["server2.pem"],
+                       "tls-key-file", files["server2.key"]), b"+OK\r\n")
+    c = TLSConn(tls_port, tls_context(ctx))
+    c.command("PING")
+    h1 = hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest()
+    c.close()
+    assert h1 == new_hash, (h1, new_hash)
+    ctx.check("reload", True)
+    missing = os.path.join(os.path.dirname(files["root.pem"]), "nope.pem")
+    raw, _ = admin.command("CONFIG", "SET", "tls-cert-file", missing)
+    assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'tls-cert-file')"), raw
+    raw_get = admin.command("CONFIG", "GET", "tls-cert-file")[0]
+    assert files["server2.pem"].encode() in raw_get, raw_get
+    c = TLSConn(tls_port, tls_context(ctx))
+    c.command("PING")
+    c.close()
+    ctx.check("bad_reload", True)
+
+    # TLS port moves at runtime.
+    expect_raw(admin, ("CONFIG", "SET", "tls-port", str(other_port)), b"+OK\r\n")
+    time.sleep(0.1)
+    old_refused = False
+    try:
+        with TLSConn(tls_port, tls_context(ctx)):
+            pass
+    except OSError:
+        old_refused = True
+    assert old_refused
+    assert tls_ping(ctx, other_port)
+    info = admin.command("INFO", "server")[0]
+    assert f"listener1:name=tls,bind=127.0.0.1,port={other_port}\r\n".encode() in info, info
+    ctx.check("port_move", True)
+    tls_port = other_port
+
+    # A port set to 0 leaves its listener line without bind or port, like Redis.
+    expect_raw(admin, ("CONFIG", "SET", "tls-port", "0"), b"+OK\r\n")
+    time.sleep(0.05)
+    info = admin.command("INFO", "server")[0]
+    assert b"listener1:name=tls\r\n" in info and b"listener1:name=tls," not in info, info
+    expect_raw(admin, ("CONFIG", "SET", "tls-port", str(other_port)), b"+OK\r\n")
+    expect_raw(admin, ("CONFIG", "SET", "port", "0"), b"+OK\r\n")
+    time.sleep(0.05)
+    info = admin.command("INFO", "server")[0]
+    assert b"listener0:name=tcp\r\n" in info and b"listener0:name=tcp," not in info, info
+    assert f"listener1:name=tls,bind=127.0.0.1,port={other_port}\r\n".encode() in info, info
+    assert f"tcp_port:{other_port}\r\n".encode() in info, info
+    expect_raw(admin, ("CONFIG", "SET", "port", str(port)), b"+OK\r\n")
+    time.sleep(0.05)
+    ctx.check("listener_zero", True)
+
+    # A bad CA path fails and leaves the old trust store working.
+    raw, _ = admin.command("CONFIG", "SET", "tls-ca-cert-file", os.path.join(os.path.dirname(files["root.pem"]), "nope.pem"))
+    assert raw.startswith(b"-ERR CONFIG SET failed"), raw
+    assert tls_ping(ctx, tls_port)
+    expect_raw(admin, ("CONFIG", "SET", "tls-ca-cert-file", files["root.pem"]), b"+OK\r\n")
+    ctx.check("ca_reload", True)
+
+    # Encrypted private key via runtime settings.
+    expect_raw(admin, ("CONFIG", "SET", "tls-cert-file", files["server.pem"],
+                       "tls-key-file", files["server_enc.key"],
+                       "tls-key-file-pass", "secret"), b"+OK\r\n")
+    assert tls_ping(ctx, tls_port)
+    assert not tls_ping(ctx, tls_port, ca_file="other.pem")
+    ctx.check("encrypted", True)
+    admin.close()
+
+
+@test(
+    "tls_startup_and_restart",
+    checks=("missing_cert", "missing_key", "bad_cert", "no_ca", "client_key_only", "bad_protocol", "bad_ciphers",
+            "bad_groups", "bad_ca", "same_port", "encrypted_key", "config_file", "restart"),
+    pulse_only=True, timeout=60,
+)
+def tls_startup_and_restart(ctx):
+    files = tls_files(ctx)
+    base = [PULSE_BIN, "--host", "127.0.0.1", "--save", "", "--dir", ctx.tmpdir]
+
+    def fails(extra, contains):
+        p = subprocess.Popen(base + extra, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            out, _ = p.communicate(timeout=4)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, _ = p.communicate()
+            return False
+        text = out.decode(errors="replace")
+        return p.returncode != 0 and contains in text
+
+    port, tls_port = two_ports()
+    ctx.check("missing_cert", fails(["--port", str(port), "--tls-port", str(tls_port)], "No tls-cert-file configured!"))
+    ctx.check("missing_key", fails(["--port", str(port), "--tls-port", str(tls_port), "--tls-cert-file", files["server.pem"]], "No tls-key-file configured!"))
+    ctx.check("bad_cert", fails(["--port", str(port), "--tls-port", str(tls_port), "--tls-cert-file", files["server.key"], "--tls-key-file", files["server.key"], "--tls-auth-clients", "no"], "Failed to load certificate"))
+    ctx.check("no_ca", fails(["--port", str(port), "--tls-port", str(tls_port), "--tls-cert-file", files["server.pem"], "--tls-key-file", files["server.key"]], "Either tls-ca-cert-file or tls-ca-cert-dir"))
+    ok_args = ["--port", str(port), "--tls-port", str(tls_port), "--tls-cert-file", files["server.pem"], "--tls-key-file", files["server.key"], "--tls-auth-clients", "no"]
+    ctx.check("bad_protocol", fails(ok_args + ["--tls-protocols", "TLSv1.9"], "Invalid tls-protocols"))
+    ctx.check("bad_ciphers", fails(ok_args + ["--tls-ciphers", "NOPE"], "Failed to configure ciphers"))
+    ctx.check("bad_groups", fails(ok_args + ["--tls-groups", "NOPE"], "Failed to configure TLS groups"))
+    missing = os.path.join(os.path.dirname(files["root.pem"]), "nope.pem")
+    ctx.check("bad_ca", fails(ok_args + ["--tls-ca-cert-file", missing], "Failed to configure CA"))
+    key_port, key_tls = two_ports()
+    key_srv = ctx.start_pulse(port=key_port, extra_args=[
+        "--tls-port", str(key_tls), "--tls-cert-file", files["server.pem"], "--tls-key-file", files["server.key"],
+        "--tls-ca-cert-file", files["root.pem"], "--tls-auth-clients", "no",
+        "--tls-client-key-file", os.path.join(ctx.tmpdir, "no-such-key.pem"),
+    ])
+    assert tls_ping(ctx, key_tls)
+    key_srv.stop()
+    ctx.check("client_key_only", True)
+    p_same = subprocess.Popen(base + ["--port", str(port), "--tls-port", str(port), "--tls-cert-file", files["server.pem"], "--tls-key-file", files["server.key"], "--tls-auth-clients", "no"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        out_same, _ = p_same.communicate(timeout=4)
+        same_ok = p_same.returncode != 0
+    except subprocess.TimeoutExpired:
+        p_same.kill()
+        p_same.communicate()
+        same_ok = False
+    ctx.check("same_port", same_ok)
+    ctx.check("encrypted_key", fails(ok_args + ["--tls-key-file", files["server_enc.key"], "--tls-key-file-pass", "wrong"], "Failed to load private key"))
+
+    # A configuration file loads TLS settings.
+    conf_port, conf_tls = two_ports()
+    conf = os.path.join(ctx.tmpdir, "tls.conf")
+    with open(conf, "w") as f:
+        f.write(
+            "bind 127.0.0.1\n"
+            f"port {conf_port}\n"
+            f"tls-port {conf_tls}\n"
+            f"tls-cert-file {files['server.pem']}\n"
+            f"tls-key-file {files['server.key']}\n"
+            f"tls-ca-cert-file {files['root.pem']}\n"
+            "tls-auth-clients optional\n"
+            "save \"\"\n"
+            "appendonly no\n"
+            f"dir {ctx.tmpdir}\n"
+        )
+    p = subprocess.Popen([PULSE_BIN, conf], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        wait_until(lambda: tls_ping(ctx, conf_tls), timeout=5.0)
+        ctx.check("config_file", True)
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+    # Stop and start again on the same TLS port with the same AOF.
+    aof = os.path.join(ctx.tmpdir, "restart.aof")
+    port2, tls2 = two_ports()
+    srv = ctx.start_pulse(aof=aof, port=port2, extra_args=tls_server_args(ctx, tls2, auth="no"))
+    c = TLSConn(tls2, tls_context(ctx))
+    expect_raw(c, ("SET", "persisted", "yes"), b"+OK\r\n")
+    c.close_clean()
+    srv.stop()
+    srv2 = ctx.start_pulse(aof=aof, port=port2, extra_args=tls_server_args(ctx, tls2, auth="no"))
+    c = TLSConn(tls2, tls_context(ctx))
+    expect_raw(c, ("GET", "persisted"), reply_bulk(b"yes"))
+    c.close_clean()
+    assert tls_ping(ctx, tls2)
+    ctx.check("restart", True)
+    srv2.stop()
+
+
+@test("tls_cn_safety", checks=("nul", "invalid_utf8", "multiple", "long"), pulse_only=True, timeout=40)
+def tls_cn_safety(ctx):
+    files = tls_files(ctx)
+    certs = {
+        "nul": tls_cn_cert(ctx, "cn_nul", cn_bytes=b"admin\x00tail"),
+        "invalid_utf8": tls_cn_cert(ctx, "cn_badutf", cn_bytes=b"bad\xff\xfe", value_tag=0x16),
+        "long": tls_cn_cert(ctx, "cn_long", cn_bytes=b"a" * 300),
+        "multiple": tls_cn_cert(ctx, "cn_multi", subject="/CN=first/CN=second"),
+    }
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="yes"))
+    admin = ctx.conn(srv)
+    expect_raw(admin, ("CONFIG", "SET", "tls-auth-clients-user", "CN"), b"+OK\r\n")
+    # Users whose names a truncating or naive CN reader could pick.
+    for user in ("admin", "first", "a" * 255):
+        expect_raw(admin, ("ACL", "SETUSER", user, "on", "+@all"), b"+OK\r\n")
+    for check, path in certs.items():
+        context = tls_context(ctx, cert=path, key=files["client.key"])
+        c = TLSConn(tls_port, context)
+        expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"default"))
+        c.close()
+        ctx.check(check, True)
+    admin.close()
+
+
+@test(
+    "tls_cn_acl",
+    checks=("disabled_default_on", "disabled_default_off", "off_after", "changed_after", "deleted_after"),
+    pulse_only=True, timeout=40,
+)
+def tls_cn_acl(ctx):
+    files = tls_files(ctx)
+    disabled_cert = tls_cn_cert(ctx, "cn_disabled", subject="/CN=disabled")
+    default_cert = tls_cn_cert(ctx, "cn_default", subject="/CN=default")
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="yes"))
+    admin = ctx.conn(srv)
+    expect_raw(admin, ("CONFIG", "SET", "tls-auth-clients-user", "CN"), b"+OK\r\n")
+    expect_raw(admin, ("ACL", "SETUSER", "disabled", "off", ">pw", "~*", "+@all"), b"+OK\r\n")
+    expect_raw(admin, ("ACL", "SETUSER", "testclient", "reset", "on", ">pw", "+@all", "~x*"), b"+OK\r\n")
+    expect_raw(admin, ("SET", "secret:x", "TOPSECRET"), b"+OK\r\n")
+
+    # A certificate for a disabled user stays whatever the session already was.
+    c = TLSConn(tls_port, tls_context(ctx, cert=disabled_cert, key="client.key"))
+    expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"default"))
+    expect_raw(c, ("GET", "secret:x"), reply_bulk(b"TOPSECRET"))
+    c.close()
+    ctx.check("disabled_default_on", True)
+
+    expect_raw(admin, ("ACL", "SETUSER", "default", "off"), b"+OK\r\n")
+    for cert in (disabled_cert, default_cert):
+        c = TLSConn(tls_port, tls_context(ctx, cert=cert, key="client.key"))
+        raw, _ = c.command("GET", "secret:x")
+        assert raw.startswith(b"-NOAUTH Authentication required."), (cert, raw)
+        c.close()
+    ctx.check("disabled_default_off", True)
+    expect_raw(admin, ("ACL", "SETUSER", "default", "on"), b"+OK\r\n")
+
+    # A logged-in certificate client follows later ACL changes: off keeps the session,
+    # changed rules apply at once, and deletion closes it.
+    c = TLSConn(tls_port, tls_context(ctx, cert="client.pem"))
+    expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"testclient"))
+    expect_raw(c, ("SET", "x1", "v"), b"+OK\r\n")
+    expect_raw(c, ("GET", "x1"), reply_bulk(b"v"))
+    expect_raw(admin, ("ACL", "SETUSER", "testclient", "off"), b"+OK\r\n")
+    expect_raw(c, ("PING",), b"+PONG\r\n")
+    expect_raw(c, ("GET", "x1"), reply_bulk(b"v"))
+    expect_raw(c, ("ACL", "WHOAMI"), reply_bulk(b"testclient"))
+    ctx.check("off_after", True)
+    expect_raw(admin, ("ACL", "SETUSER", "testclient", "reset", "on", ">pw", "+get", "~x*"), b"+OK\r\n")
+    raw, _ = c.command("SET", "x2", "v")
+    assert raw.startswith(b"-NOPERM"), raw
+    raw, _ = c.command("ACL", "WHOAMI")
+    assert raw.startswith(b"-NOPERM"), raw
+    expect_raw(c, ("GET", "x1"), reply_bulk(b"v"))
+    ctx.check("changed_after", True)
+    expect_raw(admin, ("ACL", "DELUSER", "testclient"), b":1\r\n")
+    assert c.expect_closed(2.0)
+    c.close()
+    ctx.check("deleted_after", True)
+    admin.close()
+
+
+@test("tls_failed_config_no_leak", checks=("bounded", "still_works"), pulse_only=True, timeout=60)
+def tls_failed_config_no_leak(ctx):
+    files = tls_files(ctx)
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    admin = ctx.conn(srv)
+    missing_dir = os.path.dirname(files["root.pem"])
+    cases = (
+        ("cert", ("CONFIG", "SET", "tls-cert-file", os.path.join(missing_dir, "missing-cert.pem"))),
+        ("client", ("CONFIG", "SET", "tls-client-cert-file", files["client.pem"],
+                    "tls-client-key-file", os.path.join(missing_dir, "missing-key.pem"))),
+    )
+    ok = True
+    detail = []
+    for label, args in cases:
+        raw, _ = admin.command(*args)
+        assert raw.startswith(b"-ERR CONFIG SET failed"), raw
+        # Warm one stretch, then compare the next stretch with it. A CStr arena slot leaked
+        # per path string would add about 4 KiB per call, or 4 MiB over 1000 calls.
+        for _ in range(1000):
+            raw, _ = admin.command(*args)
+            if not raw.startswith(b"-ERR CONFIG SET failed"):
+                raise AssertionError(f"unexpected reply: {raw!r}")
+        time.sleep(0.05)
+        before = read_rss_bytes(srv.proc.pid)
+        for _ in range(1000):
+            raw, _ = admin.command(*args)
+            if not raw.startswith(b"-ERR CONFIG SET failed"):
+                raise AssertionError(f"unexpected reply: {raw!r}")
+        time.sleep(0.05)
+        after = read_rss_bytes(srv.proc.pid)
+        detail.append(f"{label} grew {after - before} bytes (before {before}, after {after})")
+        if after - before >= 1024 * 1024:
+            ok = False
+    ctx.check("bounded", ok, "; ".join(detail))
+    assert tls_ping(ctx, tls_port)
+    ctx.check("still_works", True)
+    admin.close()
+
+
+@test(
+    "tls_config_atomic",
+    checks=("tls_port_atomic", "cert_atomic", "plain_port_atomic"),
+    pulse_only=True, timeout=60,
+)
+def tls_config_atomic(ctx):
+    files = tls_files(ctx)
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    admin = ctx.conn(srv)
+    old_hash = cert_der_hash(files["server.pem"])
+
+    def cget(name):
+        _, (_, items) = admin.command("CONFIG", "GET", name)
+        for i in range(0, len(items), 2):
+            if items[i][1] == name.encode():
+                return items[i + 1][1]
+        return None
+
+    def assert_old():
+        assert cget("tls-port") == str(tls_port).encode()
+        assert cget("tls-cert-file") == files["server.pem"].encode()
+        assert cget("tls-key-file") == files["server.key"].encode()
+
+    def assert_old_tls():
+        c = TLSConn(tls_port, tls_context(ctx))
+        expect_raw(c, ("PING",), b"+PONG\r\n")
+        h = hashlib.sha256(c.sock.getpeercert(binary_form=True)).hexdigest()
+        c.close()
+        assert h == old_hash
+
+    busy = free_port()
+    hold = socket.socket()
+    hold.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    hold.bind(("127.0.0.1", busy))
+    hold.listen(1)
+    try:
+        # A busy TLS port plus a new certificate leaves both settings and both effects old.
+        raw, _ = admin.command("CONFIG", "SET", "tls-port", str(busy),
+                               "tls-cert-file", files["server2.pem"], "tls-key-file", files["server2.key"])
+        assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'tls-port')"), raw
+        assert_old()
+        assert_old_tls()
+        ctx.check("tls_port_atomic", True)
+
+        # A bad certificate plus a free new TLS port leaves the old listener and certificate.
+        fresh = free_port()
+        missing = os.path.join(os.path.dirname(files["root.pem"]), "missing-atomic.pem")
+        raw, _ = admin.command("CONFIG", "SET", "tls-cert-file", missing, "tls-key-file", missing,
+                               "tls-port", str(fresh))
+        assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'tls-cert-file')"), raw
+        assert_old()
+        assert not ping_ok("127.0.0.1", fresh)
+        assert_old_tls()
+        ctx.check("cert_atomic", True)
+
+        # A busy plain port plus a new certificate rolls both back too.
+        raw, _ = admin.command("CONFIG", "SET", "port", str(busy),
+                               "tls-cert-file", files["server2.pem"], "tls-key-file", files["server2.key"])
+        assert raw.startswith(b"-ERR CONFIG SET failed (possibly related to argument 'port')"), raw
+        assert cget("port") == str(port).encode()
+        assert_old()
+        assert ping_ok("127.0.0.1", port)
+        assert_old_tls()
+        ctx.check("plain_port_atomic", True)
+    finally:
+        hold.close()
+        admin.close()
+
+
+@test(
+    "tls_fork_children_quiet",
+    checks=("save_child", "rewrite_child", "quiet", "listener"),
+    pulse_only=True, timeout=60,
+)
+def tls_fork_children_quiet(ctx):
+    files = tls_files(ctx)
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    admin = ctx.conn(srv)
+    val = "x" * 300
+    for start in range(0, 40000, 1000):
+        admin.send(b"".join(resp("SET", f"fork{k}", val) for k in range(start, start + 1000)))
+        for _ in range(1000):
+            admin.read_reply_raw()
+    tls = TLSConn(tls_port, tls_context(ctx))
+    expect_raw(tls, ("PING",), b"+PONG\r\n")
+
+    def children():
+        out = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                fields = open(f"/proc/{entry}/stat").read().rsplit(")", 1)[1].split()
+                if int(fields[1]) == srv.proc.pid:
+                    out.append(int(entry))
+            except (OSError, ValueError, IndexError):
+                continue
+        return out
+
+    def run_child(command, reply, check, key):
+        stop = threading.Event()
+        ready = threading.Event()
+        seen = {}
+
+        def scan():
+            first = True
+            while not stop.is_set():
+                for child in children():
+                    if seen.get(child):
+                        continue
+                    try:
+                        seen[child] = [os.readlink(f"/proc/{child}/fd/{fd}") for fd in os.listdir(f"/proc/{child}/fd")]
+                    except OSError:
+                        continue
+                if first:
+                    ready.set()
+                    first = False
+                time.sleep(0.001)
+
+        th = threading.Thread(target=scan)
+        th.start()
+        try:
+            assert ready.wait(2.0)
+            expect_raw(admin, (command,), reply)
+            wait_until(lambda: any(seen.values()) and not children(), 15.0)
+            time.sleep(0.2)
+            assert not select.select([tls.sock], [], [], 0.05)[0], f"{command} child sent data to the TLS peer"
+        finally:
+            stop.set()
+            th.join()
+        assert seen, f"no {command} child was observed"
+        for child, fds in seen.items():
+            assert fds and not any(target.startswith("socket:[") for target in fds), (command, child, fds)
+        expect_raw(tls, ("PING",), b"+PONG\r\n")
+        ctx.check(check, True)
+        ctx.check(key, True)
+
+    run_child("BGSAVE", b"+Background saving started\r\n", "save_child", "quiet")
+    run_child("BGREWRITEAOF", b"+Background append only file rewriting started\r\n", "rewrite_child", "quiet")
+    assert tls_ping(ctx, tls_port)
+    ctx.check("listener", True)
+    tls.close()
+    admin.close()
+
+
+@test(
+    "tls_hostile",
+    checks=("plaintext", "truncated", "partial", "timeout", "maxclients", "flood", "output_limit"),
+    pulse_only=True, timeout=60,
+)
+def tls_hostile(ctx):
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    admin = ctx.conn(srv)
+
+    def raw_close(data, wait=1.0):
+        s = socket.create_connection(("127.0.0.1", tls_port), timeout=2)
+        s.settimeout(wait)
+        if data:
+            s.sendall(data)
+        try:
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+        except (socket.timeout, ConnectionResetError, OSError):
+            pass
+        s.close()
+
+    raw_close(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    ctx.check("plaintext", tls_ping(ctx, tls_port))
+    raw_close(b"\x16\x03\x01\x00\x05abcde")
+    ctx.check("truncated", tls_ping(ctx, tls_port))
+    raw_close(b"\x16\x03\x01\x01\x00" + b"x" * 10)
+    ctx.check("partial", tls_ping(ctx, tls_port))
+
+    # An unfinished handshake is closed after the deadline.
+    s = socket.create_connection(("127.0.0.1", tls_port), timeout=2)
+    s.settimeout(8)
+    t0 = time.monotonic()
+    try:
+        data = s.recv(10)
+    except (socket.timeout, ConnectionResetError, OSError):
+        data = b"timeout"
+    elapsed = time.monotonic() - t0
+    s.close()
+    ctx.check("timeout", data == b"" and 3.0 < elapsed < 7.5, (data, elapsed))
+    assert tls_ping(ctx, tls_port)
+
+    # A handshake flood closes and leaves little memory behind.
+    rss_before = read_rss_bytes(srv.proc.pid)
+    s = socket.create_connection(("127.0.0.1", tls_port), timeout=2)
+    s.settimeout(1)
+    sent = 0
+    try:
+        while sent < 2_000_000:
+            s.sendall(b"\x16\x03\x01\x40\x00" + b"x" * 16384)
+            sent += 16389
+    except (ConnectionResetError, BrokenPipeError, socket.timeout, OSError):
+        pass
+    try:
+        s.recv(100)
+    except (socket.timeout, ConnectionResetError, OSError):
+        pass
+    s.close()
+    time.sleep(0.1)
+    rss_after = read_rss_bytes(srv.proc.pid)
+    ctx.check("flood", tls_ping(ctx, tls_port) and rss_after - rss_before < 64 * 1024 * 1024, (sent, rss_before, rss_after))
+    admin.close()
+    srv.stop()
+
+    # Incomplete handshakes count toward maxclients; a full TLS port closes new ones.
+    port2, tls2 = two_ports()
+    srv2 = ctx.start_pulse(port=port2, extra_args=["--maxclients", "3"] + tls_server_args(ctx, tls2, auth="no"))
+    admin = ctx.conn(srv2)
+    raw1 = socket.create_connection(("127.0.0.1", tls2), timeout=2)
+    raw2 = socket.create_connection(("127.0.0.1", tls2), timeout=2)
+    try:
+        wait_until(lambda: b"connected_clients:3\r\n" in admin.command("INFO", "clients")[0], timeout=3.0)
+        raw3 = socket.create_connection(("127.0.0.1", tls2), timeout=2)
+        raw3.settimeout(1)
+        try:
+            closed = raw3.recv(10) == b""
+        except (ConnectionResetError, OSError):
+            closed = True
+        raw3.close()
+        stats = admin.command("INFO", "stats")[0]
+        ctx.check("maxclients", closed and b"rejected_connections:1\r\n" in stats, stats[:500])
+    finally:
+        raw1.close()
+        raw2.close()
+    wait_until(lambda: b"connected_clients:1\r\n" in admin.command("INFO", "clients")[0], timeout=3.0)
+    assert tls_ping(ctx, tls2)
+    admin.close()
+    srv2.stop()
+
+    # Output limits count ciphertext that waits for a slow TLS reader.
+    port3, tls3 = two_ports()
+    srv3 = ctx.start_pulse(port=port3, extra_args=["--client-output-buffer-limit", "normal 65536 0 0"] + tls_server_args(ctx, tls3, auth="no"))
+    admin = ctx.conn(srv3)
+    c = TLSConn(tls3, tls_context(ctx), timeout=10.0)
+    expect_raw(c, ("SET", "big", b"y" * 200_000), b"+OK\r\n")
+    dropped = False
+    try:
+        for _ in range(30):
+            c.send(resp("GET", "big"))
+        time.sleep(0.3)
+        try:
+            c.sock.settimeout(0.5)
+            while c.sock.recv(65536):
+                pass
+        except (ssl.SSLError, OSError):
+            dropped = True
+    except (ssl.SSLError, OSError):
+        dropped = True
+    if not dropped:
+        dropped = c.expect_closed(timeout=1.0)
+    wait_until(lambda: b"client_output_buffer_limit_disconnections:" in admin.command("INFO", "stats")[0]
+               and int(re.search(rb"client_output_buffer_limit_disconnections:(\d+)", admin.command("INFO", "stats")[0]).group(1)) >= 1, timeout=3.0)
+    ctx.check("output_limit", dropped and tls_ping(ctx, tls3))
+    c.close()
+    admin.close()
+    srv3.stop()
+
+
+@test("tls_protected_mode", checks=("local", "denied", "allowed"), pulse_only=True, timeout=30)
+def tls_protected_mode(ctx):
+    files = tls_files(ctx)
+    port, tls_port = two_ports()
+    conf = os.path.join(ctx.tmpdir, "tls-protected.conf")
+    with open(conf, "w") as f:
+        f.write(
+            "bind 0.0.0.0\n"
+            f"port {port}\n"
+            f"tls-port {tls_port}\n"
+            f"tls-cert-file {files['server.pem']}\n"
+            f"tls-key-file {files['server.key']}\n"
+            f"tls-ca-cert-file {files['root.pem']}\n"
+            "tls-auth-clients no\n"
+            "save \"\"\n"
+            "appendonly no\n"
+            f"dir {ctx.tmpdir}\n"
+        )
+    p = subprocess.Popen([PULSE_BIN, conf], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        wait_until(lambda: tls_ping(ctx, tls_port), timeout=5.0)
+        ctx.check("local", True)
+        admin = TLSConn(tls_port, tls_context(ctx))
+        address = own_address()
+        if address is not None:
+            far = TLSConn(tls_port, tls_context(ctx), host=address)
+            raw, _ = far.read_reply_raw()
+            ctx.check("denied", raw.startswith(b"-DENIED Redis is running in protected mode"), raw[:120])
+            far.close()
+        expect_raw(admin, ("CONFIG", "SET", "protected-mode", "no"), b"+OK\r\n")
+        if address is not None:
+            far = TLSConn(tls_port, tls_context(ctx), host=address)
+            expect_raw(far, ("PING",), b"+PONG\r\n")
+            far.close()
+        else:
+            assert tls_ping(ctx, tls_port)
+        ctx.check("allowed", True)
+        admin.close()
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+@test("tls_without_openssl", checks=("needed", "plain", "blocked"), pulse_only=True, timeout=40)
+def tls_without_openssl(ctx):
+    files = tls_files(ctx)
+    out = subprocess.run(["readelf", "-d", PULSE_BIN], capture_output=True)
+    dyn = out.stdout.decode(errors="replace")
+    ctx.check("needed", "libssl" not in dyn and "libcrypto" not in dyn, dyn[:300])
+
+    src = os.path.join(ctx.tmpdir, "blockdl.c")
+    so = os.path.join(ctx.tmpdir, "blockdl.so")
+    with open(src, "w") as f:
+        f.write(
+            "#include <dlfcn.h>\n#include <stdio.h>\n#include <string.h>\n"
+            "void *dlopen(const char *filename, int flags) {\n"
+            "  static void *(*real)(const char *, int) = 0;\n"
+            "  if (!real) real = dlsym(RTLD_NEXT, \"dlopen\");\n"
+            "  if (filename && (strstr(filename, \"libssl\") || strstr(filename, \"libcrypto\"))) {\n"
+            "    fprintf(stderr, \"BLOCKED_DLOPEN %s\\n\", filename);\n"
+            "    return 0;\n"
+            "  }\n"
+            "  return real(filename, flags);\n"
+            "}\n"
+        )
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        raise AssertionError("a C compiler is needed to test running without libssl")
+    r = subprocess.run([cc, "-shared", "-fPIC", "-o", so, src, "-ldl"], capture_output=True)
+    if r.returncode != 0:
+        raise AssertionError(f"cc failed: {r.stderr.decode(errors='replace')}")
+    env = dict(os.environ)
+    env["LD_PRELOAD"] = so
+
+    port = free_port()
+    p = subprocess.Popen([PULSE_BIN, "--host", "127.0.0.1", "--port", str(port), "--save", "", "--dir", ctx.tmpdir],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), timeout=5.0)
+    finally:
+        p.terminate()
+        try:
+            out_plain, _ = p.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out_plain, _ = p.communicate()
+    text = out_plain.decode(errors="replace")
+    ctx.check("plain", ping_ok("127.0.0.1", port) is False and "BLOCKED_DLOPEN" not in text, text[-500:])
+
+    port2, tls2 = two_ports()
+    args = [PULSE_BIN, "--host", "127.0.0.1", "--port", str(port2), "--save", "", "--dir", ctx.tmpdir] + tls_server_args(ctx, tls2, auth="no")
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    try:
+        out_blocked, _ = p.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out_blocked, _ = p.communicate()
+    text = out_blocked.decode(errors="replace")
+    ctx.check("blocked", p.returncode != 0 and "libssl" in text and "BLOCKED_DLOPEN" in text, (p.returncode, text[-500:]))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pulse integration tests")
     group = ap.add_mutually_exclusive_group(required=True)
@@ -7370,7 +8603,25 @@ def main():
         sys.exit(2)
 
     passed = failed = skipped = 0
-    tests = sorted((t for t in TESTS[shard - 1::shards] if not ns.only or ns.only in t.name), key=lambda t: t.alone)
+    # Split tests by an estimated cost so a shard doesn't get all the long or all the alone tests.
+    # Timeout is a cheap, stable stand-in for how long a test takes; registration order clusters
+    # related tests. Alone tests run one at a time, so spread those first.
+    if shards == 1:
+        chosen = list(TESTS)
+    else:
+        bins = [[] for _ in range(shards)]
+        loads = [0] * shards
+        alone = sorted((t for t in TESTS if t.alone), key=lambda t: (-t.timeout, t.name))
+        for i, t in enumerate(alone):
+            bins[i % shards].append(t)
+            loads[i % shards] += t.timeout * 4
+        rest = sorted((t for t in TESTS if not t.alone), key=lambda t: (-t.timeout, t.name))
+        for t in rest:
+            at = min(range(shards), key=lambda i: (loads[i], len(bins[i]), i))
+            bins[at].append(t)
+            loads[at] += t.timeout
+        chosen = bins[shard - 1]
+    tests = sorted((t for t in chosen if not ns.only or ns.only in t.name), key=lambda t: t.alone)
     results = run_tests([t for t in tests if PULSE_BIN or not t.pulse_only], ns.jobs)
     # A plain kill has to end the servers too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

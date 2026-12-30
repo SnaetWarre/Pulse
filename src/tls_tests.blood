@@ -1,0 +1,252 @@
+/// Tests for the TLS module, including the outgoing client mode.
+namespace pulse.tls;
+
+test "outgoing TLS non-blocking connect reaches a local listener" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.mem.Arena } {
+        provide { std.sys.SystemFs } {
+            provide { std.Unsafe } {
+                provide { pulse.ossl.Dl } {
+                    provide { pulse.ossl.Raw } {
+                        provide { pulse.ossl.OsslLayer } {
+                            provide { pulse.tls.OutgoingLive } {
+                                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8 })?
+                                defer std.sys.Net.close_quiet(move listener)
+                                let port = std.sys.Net.local_port(listener)?
+                                let poll = std.sys.Poll.open()?
+                                defer std.sys.Poll.close(mut poll) ?? ()
+                                let res = pulse.tls.Outgoing.connect(std.sys.SocketAddr.localhost(port), 1000, mut poll)
+                                let .Ok(raw) = res else { assert false }
+                                assert raw >= 0
+                                let accepted = std.sys.Net.accept_nonblocking(listener)?
+                                std.sys.Net.close_quiet(std.os.from_raw(raw))
+                                std.sys.Net.close_quiet(move accepted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Builds a CA, a server certificate for localhost and 127.0.0.1, a client certificate signed
+/// by the same CA, an encrypted copy of its key, and a second CA. Keys exist only in the test's
+/// temporary directory.
+priv fn make_certs(dir: str) -> bool needs { std.sys.Process } {
+    let script = std.bytes.Bytes.new()
+    script.push_str("set -e\ncd $dir\n")
+    script.push_str("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout root.key -out root.pem -days 2 -subj '/CN=Test Root' -addext 'basicConstraints=critical,CA:TRUE' 2>/dev/null\n")
+    script.push_str("openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout server.key -out server.csr -subj '/CN=localhost' 2>/dev/null\n")
+    script.push_str("cat > srv.ext <<'XEOF'\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nXEOF\n")
+    script.push_str("openssl x509 -req -in server.csr -CA root.pem -CAkey root.key -CAcreateserial -out server.pem -days 2 -extfile srv.ext 2>/dev/null\n")
+    script.push_str("openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout client.key -out client.csr -subj '/CN=testclient' 2>/dev/null\n")
+    script.push_str("cat > cli.ext <<'XEOF'\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nXEOF\n")
+    script.push_str("openssl x509 -req -in client.csr -CA root.pem -CAkey root.key -CAcreateserial -out client.pem -days 2 -extfile cli.ext 2>/dev/null\n")
+    script.push_str("openssl pkey -in client.key -aes-256-cbc -passout pass:secret -out client.enc.key\n")
+    script.push_str("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout other.key -out other.pem -days 2 -subj '/CN=Other CA' -addext 'basicConstraints=critical,CA:TRUE' 2>/dev/null\n")
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script.to_str() ?? "")
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    out.status is std.sys.Exit.Code { code: 0 }
+}
+
+/// Drives a client and a server handshake against each other in memory.
+priv fn pump_handshake(mut ctx: pulse.ctx.Ctx, mut client: Client, server: pulse.ossl.Tls) -> Result<(), str> needs { pulse.tls.Outgoing, pulse.ossl.Crypto } {
+    let .Some(o) = ctx.tls.ossl else { return .Err("TLS is not loaded") }
+    let buf: [u8; 65_536] = [0; 65_536]
+    let server_tx = std.bytes.Bytes.new()
+    let hello = Outgoing.handshake_feed(mut ctx, mut client, server_tx.view_of())
+    if hello < 0 { return .Err("client hello failed: ${pulse.ossl.Crypto.error_text(o)}") }
+    let server_done = false
+    let client_done = false
+    let iter: u64 = 0
+    while iter < 12 && !(client_done && server_done) {
+        let moved = false
+        loop {
+            let n = Outgoing.take_out(mut client, mut buf)
+            if n <= 0 { break }
+            match pulse.ossl.Crypto.tls_feed(o, server, buf[0..n.to_u64()]) {
+                .Ok(_) => {},
+                .Err(msg) => return .Err("server feed: $msg"),
+            }
+            moved = true
+        }
+        if moved && !server_done {
+            let hs = pulse.ossl.Crypto.tls_handshake(o, server)
+            if hs < 0 { return .Err("server handshake: ${pulse.ossl.Crypto.error_text(o)}") }
+            if hs == 1 { server_done = true }
+            loop {
+                if pulse.ossl.Crypto.tls_pending_out(o, server) == 0 { break }
+                let n = pulse.ossl.Crypto.tls_take_out(o, server, mut buf)
+                if n <= 0 { break }
+                server_tx.push_bytes(buf[0..n.to_u64()])
+            }
+        }
+        if server_tx.len() > 0 {
+            let hs = Outgoing.handshake_feed(mut ctx, mut client, server_tx.view_of())
+            server_tx.clear()
+            if hs < 0 { return .Err("client handshake: ${pulse.ossl.Crypto.error_text(o)}") }
+            if hs == 1 { client_done = true }
+            moved = true
+        }
+        if !moved { break }
+        iter += 1
+    }
+    if client_done && server_done { .Ok(()) } else { .Err("handshake did not finish") }
+}
+
+/// Sends plaintext both ways through an established memory-BIO pair.
+priv fn echo_memory(mut ctx: pulse.ctx.Ctx, mut client: Client, server: pulse.ossl.Tls, request: [u8], reply: [u8]) -> bool needs { pulse.tls.Outgoing, pulse.ossl.Crypto } {
+    let .Some(o) = ctx.tls.ossl else { return false }
+    let buf: [u8; 16_384] = [0; 16_384]
+    let w = Outgoing.write_plain(mut ctx, mut client, request)
+    if w != request.len.to_i32() { return false }
+    loop {
+        let n = Outgoing.take_out(mut client, mut buf)
+        if n <= 0 { break }
+        if pulse.ossl.Crypto.tls_feed(o, server, buf[0..n.to_u64()]) is .Err(_) { return false }
+    }
+    let got = std.bytes.Bytes.new()
+    loop {
+        let r = pulse.ossl.Crypto.tls_read(o, server, mut buf)
+        if r > 0 { got.push_bytes(buf[0..r.to_u64()]) } else if r == -1 { break } else { return false }
+    }
+    if !got.view_of().eq(request) { return false }
+    let written = pulse.ossl.Crypto.tls_write(o, server, reply)
+    if written != reply.len.to_i32() { return false }
+    let stx = std.bytes.Bytes.new()
+    loop {
+        if pulse.ossl.Crypto.tls_pending_out(o, server) == 0 { break }
+        let n = pulse.ossl.Crypto.tls_take_out(o, server, mut buf)
+        if n <= 0 { break }
+        stx.push_bytes(buf[0..n.to_u64()])
+    }
+    if Outgoing.handshake_feed(mut ctx, mut client, stx.view_of()) < 0 { return false }
+    let got2 = std.bytes.Bytes.new()
+    loop {
+        let r = Outgoing.read_plain(mut ctx, mut client, mut buf)
+        if r > 0 { got2.push_bytes(buf[0..r.to_u64()]) } else if r == -1 { break } else if r == 0 { break } else { return false }
+    }
+    got2.view_of().eq(reply)
+}
+
+priv fn open_pair(mut ctx: pulse.ctx.Ctx, host: str) -> Result<Client, str> needs { pulse.tls.Outgoing } {
+    let .Some(o) = ctx.tls.ossl else { return .Err("TLS is not loaded") }
+    let client = match Outgoing.new(mut ctx, host) {
+        .Ok(c) => c,
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(client)
+}
+
+test "outgoing TLS client checks certificates and exchanges data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.mem.Arena } {
+            provide { std.Unsafe } {
+                provide { pulse.ossl.Dl } {
+                    provide { pulse.ossl.Raw } {
+                        provide { pulse.ossl.OsslLayer, pulse.tls.Live, pulse.tls.OutgoingLive } {
+                            let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tls")?
+                            defer std.r#test.TempDir.close_quiet(move td)
+                            let dir: str = std.r#test.TempDir.path(td)
+                            assert make_certs(dir)
+                            let ctx: pulse.ctx.Ctx = pulse.ctx.Ctx.new(pulse.db.Db.new(std.crypto.SipKey.from_bytes([9; 16])), 1)
+                            let _ = ctx.config_set(b"tls-cert-file", "$dir/server.pem")
+                            let _ = ctx.config_set(b"tls-key-file", "$dir/server.key")
+                            let _ = ctx.config_set(b"tls-ca-cert-file", "$dir/root.pem")
+                            let _ = ctx.config_set(b"tls-auth-clients", "yes")
+                            let _ = ctx.config_set(b"tls-client-cert-file", "$dir/client.pem")
+                            let _ = ctx.config_set(b"tls-client-key-file", "$dir/client.key")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            // Certificate checks over DNS and IP SANs, with mTLS.
+                            let .Some(o) = ctx.tls.ossl else { assert false }
+                            for host in ["localhost", "127.0.0.1"] {
+                                let .Ok(client) = open_pair(mut ctx, host) else { assert false }
+                                let .Ok(server) = pulse.ossl.Crypto.conn_new_server(o, ctx.tls.server_ctx) else { assert false }
+                                let hs = pump_handshake(mut ctx, mut client, server)
+                                assert hs is .Ok(_)
+                                assert echo_memory(mut ctx, mut client, server, b"hello tls\n", b"pong\n")
+                                Outgoing.free(mut ctx, mut client)
+                                pulse.ossl.Crypto.tls_free(o, server)
+                            }
+                            // A wrong peer name fails the hostname check.
+                            let .Ok(bad) = open_pair(mut ctx, "wrong.example") else { assert false }
+                            let .Ok(server_bad) = pulse.ossl.Crypto.conn_new_server(o, ctx.tls.server_ctx) else { assert false }
+                            assert pump_handshake(mut ctx, mut bad, server_bad) is .Err(_)
+                            Outgoing.free(mut ctx, mut bad)
+                            pulse.ossl.Crypto.tls_free(o, server_bad)
+                            // A wrong IP fails the IP SAN check.
+                            let .Ok(bad_ip) = open_pair(mut ctx, "127.0.0.2") else { assert false }
+                            let .Ok(server_ip) = pulse.ossl.Crypto.conn_new_server(o, ctx.tls.server_ctx) else { assert false }
+                            assert pump_handshake(mut ctx, mut bad_ip, server_ip) is .Err(_)
+                            Outgoing.free(mut ctx, mut bad_ip)
+                            pulse.ossl.Crypto.tls_free(o, server_ip)
+                            // A client without a certificate is refused when the server requires one.
+                            let _ = ctx.config_set(b"tls-client-cert-file", "")
+                            let _ = ctx.config_set(b"tls-client-key-file", "")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            let .Ok(nocert) = open_pair(mut ctx, "localhost") else { assert false }
+                            let .Some(o2) = ctx.tls.ossl else { assert false }
+                            let .Ok(server_req) = pulse.ossl.Crypto.conn_new_server(o2, ctx.tls.server_ctx) else { assert false }
+                            assert pump_handshake(mut ctx, mut nocert, server_req) is .Err(_)
+                            Outgoing.free(mut ctx, mut nocert)
+                            pulse.ossl.Crypto.tls_free(o2, server_req)
+                            // An encrypted client key works with its passphrase.
+                            let _ = ctx.config_set(b"tls-client-cert-file", "$dir/client.pem")
+                            let _ = ctx.config_set(b"tls-client-key-file", "$dir/client.enc.key")
+                            let _ = ctx.config_set(b"tls-client-key-file-pass", "secret")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            let .Ok(enc_client) = open_pair(mut ctx, "localhost") else { assert false }
+                            let .Some(o3) = ctx.tls.ossl else { assert false }
+                            let .Ok(server_enc) = pulse.ossl.Crypto.conn_new_server(o3, ctx.tls.server_ctx) else { assert false }
+                            assert pump_handshake(mut ctx, mut enc_client, server_enc) is .Ok(_)
+                            Outgoing.free(mut ctx, mut enc_client)
+                            pulse.ossl.Crypto.tls_free(o3, server_enc)
+                            // A server certificate signed by an untrusted CA is rejected.
+                            let _ = ctx.config_set(b"tls-client-key-file-pass", "")
+                            let _ = ctx.config_set(b"tls-client-key-file", "$dir/client.key")
+                            let _ = ctx.config_set(b"tls-ca-cert-file", "$dir/other.pem")
+                            let _ = ctx.config_set(b"tls-auth-clients", "no")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            let .Ok(evil) = open_pair(mut ctx, "localhost") else { assert false }
+                            let .Some(o4) = ctx.tls.ossl else { assert false }
+                            let .Ok(server_evil) = pulse.ossl.Crypto.conn_new_server(o4, ctx.tls.server_ctx) else { assert false }
+                            assert pump_handshake(mut ctx, mut evil, server_evil) is .Err(_)
+                            Outgoing.free(mut ctx, mut evil)
+                            pulse.ossl.Crypto.tls_free(o4, server_evil)
+                            // Outgoing TLS refuses to run without a CA to check the server against.
+                            let _ = ctx.config_set(b"tls-client-cert-file", "$dir/client.pem")
+                            let _ = ctx.config_set(b"tls-client-key-file", "$dir/client.key")
+                            let _ = ctx.config_set(b"tls-ca-cert-file", "")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            match open_pair(mut ctx, "localhost") {
+                                .Ok(_) => assert false,
+                                .Err(msg) => assert msg.starts_with("TLS client requires tls-ca-cert-file"),
+                            }
+                            let _ = ctx.config_set(b"tls-client-cert-file", "")
+                            let _ = ctx.config_set(b"tls-client-key-file", "")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            match open_pair(mut ctx, "localhost") {
+                                .Ok(_) => assert false,
+                                .Err(msg) => assert msg.starts_with("TLS client requires tls-ca-cert-file"),
+                            }
+                            // Either client setting alone is stored, as Redis accepts it.
+                            let _ = ctx.config_set(b"tls-ca-cert-file", "$dir/root.pem")
+                            let _ = ctx.config_set(b"tls-client-cert-file", "")
+                            let _ = ctx.config_set(b"tls-client-key-file", "$dir/no-such-client-key.pem")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                            let _ = ctx.config_set(b"tls-client-key-file", "")
+                            let _ = ctx.config_set(b"tls-client-cert-file", "$dir/no-such-client-cert.pem")
+                            assert pulse.tls.Ops.configure(mut ctx) is .Ok(_)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -18,6 +18,7 @@ Pulse is a small in-memory data store that speaks the Redis protocol. It is writ
 
 - **Works with Redis clients.** Pulse speaks RESP2 and RESP3, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it.
 - **Behaves like Redis 8.12.2.** It has [239 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, places, HyperLogLog and keys, and runs Lua scripts and functions. We send the same bytes to both servers and compare the replies.
+- **TLS 1.2 and 1.3 when asked.** `tls-port` beside the plain port, with Redis's `tls-*` settings, certificate verification and client certificates, through the system's OpenSSL 3 loaded only when TLS is configured.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart.** Pulse saves snapshots like Redis does, and reads the `dump.rdb` of a Redis server. `--aof <path>` also writes every change to an append-only file.
 - **Bounded input.** A request can't be larger than 64 MiB or carry more than 1,048,576 arguments, and before a client logs in no more than 10 of 16 KiB. A malformed request gets an error and that connection closes.
@@ -68,12 +69,26 @@ Pulse also starts with a Redis configuration file, with settings as options, or 
 ./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
 ```
 
-It refuses a setting that asks for something it can't do yet, such as `replicaof` or `cluster-enabled yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port` and `appendonly` while Pulse runs.
+It refuses a setting that asks for something it can't do yet, such as `replicaof` or `cluster-enabled yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port`, `tls-port`, `appendonly` and the other `tls-*` settings Redis allows it to change while Pulse runs.
 
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
 > [!CAUTION]
-> Pulse has no TLS, and no password unless you set `--requirepass` or add users with `ACL SETUSER`. Without a password it accepts only clients on the same machine, as Redis does. `--protected-mode no` turns that off, and then anyone who can reach the port can read and delete everything.
+> Pulse has no password unless you set `--requirepass` or add users with `ACL SETUSER`. Without a password it accepts only clients on the same machine, as Redis does. `--protected-mode no` turns that off, and then anyone who can reach the port can read and delete everything. TLS does not turn protected mode off; configure `tls-cert-file`, `tls-key-file` and, when clients must present certificates, `tls-ca-cert-file` or `tls-ca-cert-dir`.
+
+## TLS
+
+Set `tls-port` to serve TLS beside the plain port on every `bind` address. Pulse uses the system's OpenSSL 3 runtime libraries (`libssl.so.3` and `libcrypto.so.3`) through `dlopen` only when a TLS port is configured; the binary has no link-time dependency on OpenSSL and starts normally on a machine without it when TLS is off. A missing library or symbol stops startup with a message naming it.
+
+```sh
+./pulse --port 6379 --tls-port 6380 \
+  --tls-cert-file server.pem --tls-key-file server.key \
+  --tls-ca-cert-file root.pem --tls-auth-clients yes
+```
+
+Pulse implements the `tls-*` settings that `CONFIG GET tls-*` lists: certificate and key files (including encrypted keys with `tls-key-file-pass`), CA file and directory, client certificates (`tls-auth-clients` `yes`, `no` or `optional`), TLS 1.2 and 1.3 protocol lists, `tls-ciphers` and `tls-ciphersuites`, `tls-groups`, `tls-prefer-server-ciphers`, DH parameters, session caching and its size and timeout, `tls-port` and `max-new-tls-connections-per-cycle`. Client key settings and `tls-expected-peer-name` configure the outgoing TLS client mode used by future replication and `MIGRATE` work, not yet by commands. An outgoing connection always verifies the server's certificate and host name or IP against `tls-ca-cert-file` or `tls-ca-cert-dir`, and refuses to connect when neither is set. `tls-auth-clients-user CN` uses the client certificate's common name as the ACL user when a user of that name exists. `tls-replication` and `tls-cluster` do nothing because replication and clustering are not supported.
+
+A handshake must finish within 5 seconds. Plain-text or truncated input, bad certificates and renegotiation attempts close only that connection; unfinished handshakes count toward `maxclients`. Handshake input and encrypted output count toward Pulse's normal client memory and output limits.
 
 ## Commands
 
@@ -188,7 +203,8 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ## Known limitations
 
-- Vector sets, Lua's interactive debugger, replication, clustering and TLS are not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
+- Vector sets, Lua's interactive debugger, replication and clustering are not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
+- TLS needs OpenSSL 3 shared libraries on the machine, and Linux/Unix. The outgoing TLS client is implemented and unit-tested but no command uses it yet; TLS 1.0 and 1.1 are refused by OpenSSL's default security level.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - If syncing the append-only file fails, Pulse stops.
@@ -214,7 +230,7 @@ python3 tests/lua_diff.py
 python3 tests/scripting_diff.py --pulse ./pulse --calls 20000
 ```
 
-The integration tests need Python 3, and `redis-server` and `redis-cli` 8.12.2. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts, crashes during a save, files that go from Redis to Pulse and back, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone. [`tests/compat`](tests/compat/README.md) holds the larger comparison behind the table under [Commands](#commands).
+The integration tests need Python 3, `openssl` and a C compiler, and `redis-server` and `redis-cli` 8.12.2. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts, crashes during a save, files that go from Redis to Pulse and back, shutdown, and TLS over both networks with certificates made at test time. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone. [`tests/compat`](tests/compat/README.md) holds the larger comparison behind the table under [Commands](#commands).
 
 The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client can send, read, half-close and reset while the kernel's buffers fill and drain. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
 
@@ -238,6 +254,8 @@ This is a proof for small cases only: one client that sends four inline `INCR` c
 | [`src/save.blood`](src/save.blood) | When to save, and the child processes that do it |
 | [`src/server.blood`](src/server.blood) | Clients and the epoll loop |
 | [`src/uring.blood`](src/uring.blood) | The `io_uring` loop |
+| [`src/ossl.blood`](src/ossl.blood) | Runtime OpenSSL 3 binding for TLS, the only file with unsafe FFI calls |
+| [`src/tls.blood`](src/tls.blood) | TLS contexts, listeners' connections and the outgoing TLS client |
 | [`src/track.blood`](src/track.blood) | `CLIENT TRACKING`: who read which key, and telling them when it changes |
 | [`tests/`](tests/) | Integration tests, the comparison with Redis 8 and the benchmark script |
 | [`docs/redis-8.md`](docs/redis-8.md) | Design for Redis 8 compatibility, and what differs |
