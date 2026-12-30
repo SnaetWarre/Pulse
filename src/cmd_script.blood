@@ -139,6 +139,7 @@ fn script_flags(body: [u8]) -> std.Result<(u32, u64), Vec<u8>> {
     if !body.starts_with(b"#!") { return .Ok((PLAIN, 0)) }
     let end = std.bytes.find_byte(body, 0, body.len(), '\n')
     if end == body.len() { return .Err(b"ERR Invalid script shebang".to_vec()) }
+    for i in 0..end { if body[i] == 0 { return .Err(b"ERR Invalid script shebang".to_vec()) } }
     let .Some(head) = head_of(body) else { return .Err(b"ERR Invalid engine in script shebang".to_vec()) }
     if head.words[0].view_of() != b"#!lua" { return .Err(with("ERR Unexpected engine in script shebang: ", head.words[0])) }
     let flags: u32 = 0

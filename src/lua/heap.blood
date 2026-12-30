@@ -33,7 +33,12 @@ pub struct Heap {
     pub err: Value
     /// The message in `err` still needs the position of the running function in front.
     pub err_at: bool
+    /// Steps taken by the parser and compiler of the chunk being compiled.
+    pub compile_steps: u64
 }
+
+/// A compile that takes more than this gives up, so a script cannot hold the server in the parser.
+pub const MAX_COMPILE_STEPS: u64 = 1_000_000
 
 pub const DEFAULT_LIMIT: u64 = 536_870_912
 const MIN_THRESHOLD: u64 = 1_048_576
@@ -62,6 +67,7 @@ pub fn Heap.new(seed: u64) -> Heap {
         fuel: 0,
         err: .Nil,
         err_at: false,
+        compile_steps: 0,
     }
     // Index 0 means "none" everywhere.
     h.strs.push(StrObj { bytes: [], hash: 0, next: NONE, mark: .Free })
@@ -114,6 +120,26 @@ pub fn Heap.reserve(mut h: Heap, more: u64) fails { Raise } {
     }
 }
 
+/// Charges a temporary buffer that is not a heap object to the limit until `untemp`.
+@inline(always)
+pub fn Heap.temp(mut h: Heap, n: u64) fails { Raise } {
+    h.reserve(n)?
+    h.used += n
+}
+
+/// Counts compile work and steps for the server's busy check.
+@inline(always)
+pub fn Heap.compile_tick(mut h: Heap, n: u64) fails { Raise } {
+    h.compile_steps += n
+    h.work(n)
+    if h.compile_steps > MAX_COMPILE_STEPS { fail h.fail_plain("not enough memory") }
+}
+
+@inline(always)
+pub fn Heap.untemp(mut h: Heap, n: u64) {
+    h.used = h.used.saturating_sub(n)
+}
+
 @inline(always)
 pub fn Heap.wants_gc(h: Heap) -> bool { h.used > h.threshold }
 
@@ -148,6 +174,12 @@ fn hash_bytes(b: [u8], seed: u64) -> u32 {
     }
     let r = fold(x ^ h, y ^ 0x8ebc_6af0_9c88_c6e3 ^ seed)
     (r ^ (r >> 32)).to_u32()
+}
+
+/// The id of the string with these bytes, and fails when the limit leaves no room.
+pub fn Heap.intern_limited(mut h: Heap, b: [u8]) -> u32 fails { Raise } {
+    h.reserve(STR_COST + b.len())?
+    h.intern(b)
 }
 
 /// The id of the string with these bytes, without a check of the limit.
@@ -217,6 +249,20 @@ pub fn Heap.str_move(mut h: Heap, move b: Vec<u8>) -> Value fails { Raise } {
 
 @inline(always)
 pub fn Heap.bytes(h: Heap, id: u32) -> [u8] from { h } { h.strs[id.to_u64()].bytes.view_of() }
+
+/// A copy of these bytes, copied in bulk rather than a byte at a time.
+pub fn copy_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    out.push_bytes(b)
+    out
+}
+
+pub fn Heap.bytes_owned(h: Heap, id: u32) -> Vec<u8> { copy_bytes(h.bytes(id)) }
+
+/// Moves a string's bytes out for compiling, to be put back with `put_str`.
+pub fn Heap.take_str(mut h: Heap, id: u32) -> Vec<u8> { std.mem.take(mut h.strs[id.to_u64()].bytes) }
+
+pub fn Heap.put_str(mut h: Heap, id: u32, move b: Vec<u8>) { h.strs[id.to_u64()].bytes = move b }
 
 /// The string with these bytes, or nil if there is none. A table without it can't have the key.
 pub fn Heap.lookup(h: Heap, b: [u8]) -> Value {

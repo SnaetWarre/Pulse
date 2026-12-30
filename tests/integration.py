@@ -3161,6 +3161,26 @@ def script_answers(ctx):
         list(pool.map(run, zip(pairs, blocks)))
 
 
+@test("script_limit_fixes", checks=("clock", "dump", "compile", "sort", "memory"), pulse_only=True, timeout=60)
+def script_limit_fixes(ctx):
+    srv = ctx.start_pulse(extra_args=["--busy-reply-threshold", "50"])
+    base = read_rss_bytes(srv.proc.pid)
+    with ctx.conn(srv, timeout=20) as c:
+        raw = c.command("EVAL", "local a=os.clock() local s=0 for i=1,100000 do s=s+i end return {a>0,a<60,os.clock()>=a}", "0")[0]
+        ctx.check("clock", raw == b"*3\r\n:1\r\n:1\r\n:1\r\n", repr(raw))
+        raw = c.command("EVAL", "local ok,r=pcall(string.dump,function() return 1 end) return {ok,tostring(r)}", "0")[0]
+        ctx.check("dump", b"unable to dump given function" in raw and raw.startswith(b"*2\r\n$-1\r\n"), repr(raw))
+        t0 = time.monotonic()
+        raw = c.command("EVAL", "local s=string.rep('do end ',11000000) local f,e=loadstring(s) return {type(f),tostring(e)}", "0")[0]
+        ctx.check("compile", time.monotonic() - t0 < 3 and b"not enough memory" in raw and raw.startswith(b"*2\r\n$3\r\nnil"), repr(raw))
+        grown = read_rss_bytes(srv.proc.pid) - base
+        ctx.check("memory", grown < 450 << 20, f"grew {grown} bytes")
+        raw = c.command("EVAL", "local t={} for i=1,400000 do t[i]=400000-i end local d=0 local function cmp(a,b) d=d+1 if d<199 then table.sort(t,cmp) else error('stop') end return a<b end local ok,e=pcall(table.sort,t,cmp) return {ok,tostring(e)}", "0")[0]
+        ctx.check("sort", b"C stack overflow" in raw, repr(raw))
+        grown = read_rss_bytes(srv.proc.pid) - base
+        ctx.check("memory", grown < 450 << 20, f"grew {grown} bytes")
+
+
 @test("script_takes_long", checks=("busy", "kill", "orphan", "waits", "stop"), pulse_only=True)
 def script_takes_long(ctx):
     path = os.path.join(ctx.tmpdir, "long.aof")

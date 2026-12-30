@@ -59,6 +59,9 @@ fn Vm.open_libs(mut vm: Vm) fails { Raise } {
     vm.heap.set_str(g, "_G", .Table(g))?
     vm.heap.set_str(g, "_VERSION", vm.heap.str("Lua 5.1")?)?
     vm.add_library(g, BASE_NAMES, BASE)?
+    // Errors from `redis.pcall` reach a handler of this name in scripts, but not in libraries.
+    let handler = vm.heap.native(BASE + 21, .Nil)?
+    vm.heap.set_str(g, "__redis__err__handler", .Func(handler))?
     vm.next = vm.heap.get(g, vm.heap.str("next")?)
     vm.inext = .Func(vm.heap.native(NAT_INEXT, .Nil)?)
     if vm.next is .Func(f) { vm.heap.funcs[f.to_u64()].native = NAT_NEXT }
@@ -184,6 +187,7 @@ pub fn to_i32_c(x: f64) -> i32 {
 
 /// A number as C's cast to unsigned 64 bits does on x86-64.
 pub fn to_u64_c(x: f64) -> u64 {
+    if x != x { return 0x8000_0000_0000_0000 }
     let half: f64 = 9223372036854775808.0
     if !(x < half) {
         let y = x - half

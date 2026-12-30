@@ -414,6 +414,8 @@ pub struct Ctx {
     pub scripts: pulse.script.Scripts = pulse.script.Scripts {}
     /// How long a script may run before others get BUSY, 0 for as long as it likes.
     pub busy_ns: u64 = 5_000_000_000
+    /// Collect Lua garbage before every instruction and native call, for tests.
+    pub lua_gc_stress: bool = false
     /// What ACL GENPASS makes passwords from: random bytes that never leave the server, and a count.
     pub secret: [u8; 32] = [0; 32]
     pub secrets_made: u64 = 0

@@ -27,6 +27,9 @@ fn Vm.fill_json(mut vm: Vm, t: u32) fails { Raise } {
     if vm.json.meta == NONE {
         vm.json.meta = vm.heap.table(0, 0)?
         let _ = vm.pin(.Table(vm.json.meta))
+        // Every script gets this metatable for arrays made while array_meta is on, so one script
+        // must not be able to leave fields or metamethods in it for another, especially another user.
+        vm.seal_table(vm.json.meta)
     }
 }
 
@@ -34,16 +37,28 @@ fn Vm.json_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
     match id {
         0 => {
             if c.n != 1 { fail vm.bad_arg(c, 1, "expected 1 argument") }
+            let reserve = MAX_ENCODE_DEPTH.to_u64() * 24
+            vm.heap.temp(reserve)?
             let out: Vec<u8> = []
-            vm.encode(mut out, vm.arg(c, 1))?
-            vm.heap.work(out.len() / 8)
-            vm.ret(c, vm.heap.str_move(move out)?)
+            let done: Option<Did> = try {
+                vm.encode(mut out, vm.arg(c, 1))?
+                vm.heap.work(out.len() / 8)
+                .Some(vm.ret(c, vm.heap.str_move(move out)?))
+            } catch { Raise {} => .None }
+            vm.heap.untemp(reserve)
+            let .Some(did) = done else { fail Raise {} }
+            did
         },
         1 => {
             if c.n != 1 { fail vm.bad_arg(c, 1, "expected 1 argument") }
             let s = vm.str_arg(c, 1)?
             vm.heap.work(vm.heap.bytes(s).len() / 8)
-            vm.ret(c, vm.decode(s)?)
+            let reserve = MAX_DECODE_DEPTH.to_u64() * 48
+            vm.heap.temp(reserve)?
+            let done: Option<Did> = try { .Some(vm.ret(c, vm.decode(s)?)) } catch { Raise {} => .None }
+            vm.heap.untemp(reserve)
+            let .Some(did) = done else { fail Raise {} }
+            did
         },
         // new
         2 => {
@@ -120,6 +135,9 @@ fn Vm.json_int(mut vm: Vm, c: Args, i: u64, now: i64, least: i64, most: i64) -> 
 
 /// The most JSON that one call makes. A table of a few elements can stand for a huge sparse array.
 const MAX_ENCODE: u64 = 67_108_864
+/// The reference's Lua C stack stops cjson above these depths, whatever the settings say.
+const MAX_DECODE_DEPTH: i64 = 7998
+const MAX_ENCODE_DEPTH: i64 = 7997
 
 fn push_json_text(mut out: Vec<u8>, b: [u8]) {
     out.push('"')
@@ -183,13 +201,17 @@ fn Vm.encode(mut vm: Vm, mut out: Vec<u8>, first: Value) fails { Raise } {
         if out.len() > MAX_ENCODE { fail vm.heap.fail("not enough memory") }
         // Write `v`, or open it if it is a table.
         match v {
-            .Str(s) => push_json_text(mut out, vm.heap.bytes(s)),
+            .Str(s) => {
+                vm.heap.reserve(out.len() + vm.heap.bytes(s).len() * 6 + 2)?
+                push_json_text(mut out, vm.heap.bytes(s))
+            },
             .Num(x) => vm.encode_number(mut out, x)?,
             .Bool(b) => out.push_bytes(if b { "true" } else { "false" }),
             .Nil | .Null => out.push_bytes("null"),
             .Table(t) => {
                 let depth = levels.len() + 1
-                if depth.to_i64() > vm.json.encode_depth { fail vm.heap.fail("Cannot serialise, excessive nesting ($depth)") }
+                let limit = std.num.min(vm.json.encode_depth, MAX_ENCODE_DEPTH)
+                if depth.to_i64() > limit { fail vm.heap.fail("Cannot serialise, excessive nesting ($depth)") }
                 let array = vm.heap.tables[t.to_u64()].meta == vm.json.meta
                 let size = if array { vm.heap.length(t).to_i64() } else { vm.array_size(t)? }
                 if size > 0 || array {
@@ -228,7 +250,10 @@ fn Vm.encode(mut vm: Vm, mut out: Vec<u8>, first: Value) fails { Raise } {
                     if out[out.len() - 1] != '{' || at > 0 { out.push(',') }
                     levels[l].at = next
                     match k {
-                        .Str(s) => push_json_text(mut out, vm.heap.bytes(s)),
+                        .Str(s) => {
+                            vm.heap.reserve(out.len() + vm.heap.bytes(s).len() * 6 + 2)?
+                            push_json_text(mut out, vm.heap.bytes(s))
+                        },
                         .Num(n) => {
                             out.push('"')
                             vm.encode_number(mut out, n)?
@@ -413,6 +438,9 @@ fn JsonReader.next(mut r: JsonReader, mut vm: Vm, id: u32) -> JsonToken fails { 
 }
 
 fn JsonReader.text(mut r: JsonReader, mut vm: Vm, id: u32) -> JsonToken fails { Raise } {
+    // The longest escape produces no more bytes than the input holds.
+    let slen = vm.heap.bytes(id).len()
+    vm.heap.reserve(slen + 16)?
     let s = vm.heap.bytes(id)
     let from = r.at
     let i = from + 1
@@ -420,10 +448,10 @@ fn JsonReader.text(mut r: JsonReader, mut vm: Vm, id: u32) -> JsonToken fails { 
     if i < s.len() && s[i] == '"' {
         // Without escapes the text is there already.
         r.at = i + 1
-        let part = s[from + 1..i].to_vec()
+        let part = copy_bytes(s[from + 1..i])
         return JsonToken { kind: .Text, at: from, value: vm.heap.str_move(move part)?, text: "" }
     }
-    let out: Vec<u8> = s[from + 1..i].to_vec()
+    let out: Vec<u8> = copy_bytes(s[from + 1..i])
     loop {
         if i >= s.len() { return json_bad(s.len(), "unexpected end of string") }
         let c = s[i]
@@ -472,7 +500,12 @@ fn Vm.decode(mut vm: Vm, s: u32) -> Value fails { Raise } {
             .Text | .Number | .Bool | .Null => {},
             .ObjBegin | .ArrBegin => {
                 let depth = open.len() + 1
-                if depth.to_i64() > vm.json.decode_depth {
+                let stack_limit = if vm.json.array_meta { MAX_DECODE_DEPTH - 1 } else { MAX_DECODE_DEPTH }
+                let limit = std.num.min(vm.json.decode_depth, stack_limit)
+                if depth.to_i64() > limit {
+                    if vm.json.array_meta && depth.to_i64() > MAX_DECODE_DEPTH - 1 {
+                        fail vm.heap.fail_plain("max lua stack reached")
+                    }
                     let at = t.at + 1
                     fail vm.heap.fail("Found too many nested data structures ($depth) at character $at")
                 }

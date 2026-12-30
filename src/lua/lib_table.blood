@@ -41,12 +41,10 @@ fn Vm.table_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             if vm.arg(c, 2) is .Nil { vm.stack[c.at + 2] = .Nil }
             else if !(vm.arg(c, 2) is .Func(_)) { fail vm.wrong_type(c, 2, "function") }
             vm.writable(t)?
-            let n = vm.heap.length(t)
-            vm.heap.reserve(n * 32)?
-            let from: Vec<Value> = Vec.with_capacity(n)
-            for i in 1..n + 1 { from.push(vm.heap.get_int(t, i)) }
-            let to: Vec<Value> = Vec.with_capacity(n)
-            let f = vm.push_job(.Sort, c, Job { from: move from, to: move to, end: 1, limit: 1 }, t)?
+            let active: u64 = 0
+            for frame in vm.frames { if frame.kind == .Sort { active += 1 } }
+            if active >= 197 { fail vm.heap.fail_plain("C stack overflow") }
+            let f = vm.push_job(.Sort, c, Job {}, t)?
             vm.after_first(vm.sort_step(f, .Nil)?)
         },
     }
@@ -120,81 +118,133 @@ fn Vm.table_remove(mut vm: Vm, c: Args) -> Did fails { Raise } {
     vm.ret(c, gone)
 }
 
-/// A merge sort that can wait for each comparison. `at` and `end` are the next values of the left
-/// and right run, `count` is where this pair of runs starts, and `limit` is how long a run is.
+@derive(Copy)
+enum SortDo { Done(bool), Ask { func: Value, a: Value, b: Value } }
+
+/// How `table.sort` compares two values: directly for numbers and strings, or through the
+/// comparator or `__lt` metamethod. Direct comparisons keep going; the others wait for the VM.
+fn Vm.sort_compare(mut vm: Vm, order: Value, a: Value, b: Value) -> SortDo fails { Raise } {
+    if !(order is .Nil) { return .Ask { func: order, a: a, b: b } }
+    if vm.heap.less(a, b, false) is .Some(yes) { return .Done(yes) }
+    if type_name(a) == type_name(b) {
+        let f = vm.shared_meta(a, b, vm.names.lt)
+        if !(f is .Nil) { return .Ask { func: f, a: a, b: b } }
+    }
+    let msg = vm.compare_error(a, b)
+    fail vm.heap.fail_plain(msg)
+}
+
+/// An in-place heap sort that can wait for each comparison. No copy of the table is kept, so
+/// nested sorts use no extra memory and reach the same C stack limit as the reference.
 fn Vm.sort_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
+    let t = f.x
     let base = f.base.to_u64()
     let order = vm.stack[base + 2]
-    let job = vm.jobs.len() - 1
-    let n = vm.jobs[job].from.len()
-    let i = vm.jobs[job].at
-    let j = vm.jobs[job].end
-    let lo = vm.jobs[job].count
-    let width = vm.jobs[job].limit
-    if !vm.jobs[job].begun { vm.jobs[job].begun = true } else if truthy(v) {
-        vm.jobs[job].to.push(vm.jobs[job].from[j])
-        j += 1
+    let j = vm.jobs.len() - 1
+    let result = v
+    let refreshed = false
+    if !vm.jobs[j].begun {
+        vm.jobs[j].begun = true
+        let n = vm.heap.length(t)
+        if n <= 1 { return .Ret(0) }
+        vm.jobs[j].sort_size = n
+        vm.jobs[j].sort_build = n / 2
+        vm.jobs[j].sort_i = n / 2
+        vm.jobs[j].sort_end = n
+        vm.jobs[j].sort_phase = 0
+        vm.jobs[j].sort_stage = 0
+    } else if vm.jobs[j].sort_yield {
+        vm.jobs[j].sort_yield = false
     } else {
-        vm.jobs[job].to.push(vm.jobs[job].from[i])
-        i += 1
+        refreshed = true
     }
-    let steps: u64 = 0
-    while width < n {
-        let mid = std.num.min(lo + width, n)
-        let hi = std.num.min(lo + width * 2, n)
-        if i < mid && j < hi {
-            let a = vm.jobs[job].from[j]
-            let b = vm.jobs[job].from[i]
-            let call = order
-            if order is .Nil {
-                steps += 1
-                if vm.heap.less(a, b, false) is .Some(less) {
-                    vm.jobs[job].to.push(if less { a } else { b })
-                    if less { j += 1 } else { i += 1 }
-                    continue
-                }
-                if type_name(a) == type_name(b) { call = vm.shared_meta(a, b, vm.names.lt) }
-                if call is .Nil {
-                    let msg = vm.compare_error(a, b)
-                    fail vm.heap.fail_plain(msg)
+    loop {
+        if refreshed {
+            refreshed = false
+            if vm.jobs[j].sort_stage == 1 {
+                let left = vm.jobs[j].sort_child
+                let child = if truthy(result) { left + 1 } else { left }
+                vm.jobs[j].sort_child = child
+                vm.jobs[j].sort_stage = 2
+            } else if vm.jobs[j].sort_stage == 2 {
+                if truthy(result) {
+                    let i = vm.jobs[j].sort_i
+                    let child = vm.jobs[j].sort_child
+                    let a = vm.heap.get_int(t, i)
+                    let b = vm.heap.get_int(t, child)
+                    vm.heap.set_int(t, i, b)?
+                    vm.heap.set_int(t, child, a)?
+                    vm.jobs[j].sort_i = child
+                    vm.jobs[j].sort_stage = 0
+                } else {
+                    vm.jobs[j].sort_stage = 3
                 }
             }
-            vm.heap.work(steps / 8)
-            vm.jobs[job].at = i
-            vm.jobs[job].end = j
-            vm.jobs[job].count = lo
-            vm.jobs[job].limit = width
-            vm.stack[base + 3] = call
-            vm.stack[base + 4] = a
-            vm.stack[base + 5] = b
-            return .Call(Args { at: base + 3, n: 2, want: 2 })
         }
-        while i < mid {
-            vm.jobs[job].to.push(vm.jobs[job].from[i])
-            i += 1
+        if vm.heap.fuel <= 0 {
+            vm.jobs[j].sort_yield = true
+            vm.stack[base + 3] = vm.yield_fn
+            return .Call(Args { at: base + 3, n: 0, want: 0 })
         }
-        while j < hi {
-            vm.jobs[job].to.push(vm.jobs[job].from[j])
-            j += 1
+        vm.heap.fuel -= 1
+        let stage = vm.jobs[j].sort_stage
+        if stage == 1 || stage == 2 {
+            let i = vm.jobs[j].sort_i
+            let child = vm.jobs[j].sort_child
+            let ai = if stage == 1 { child } else { i }
+            let bi = if stage == 1 { child + 1 } else { child }
+            let a = vm.heap.get_int(t, ai)
+            let b = vm.heap.get_int(t, bi)
+            match vm.sort_compare(order, a, b)? {
+                .Ask { func, a, b } => {
+                    vm.stack[base + 3] = func
+                    vm.stack[base + 4] = a
+                    vm.stack[base + 5] = b
+                    return .Call(Args { at: base + 3, n: 2, want: 2 })
+                },
+                .Done(yes) => {
+                    result = .Bool(yes)
+                    refreshed = true
+                    continue
+                },
+            }
+        } else if stage == 0 {
+            let i = vm.jobs[j].sort_i
+            let size = vm.jobs[j].sort_size
+            let child = i * 2
+            if child > size {
+                vm.jobs[j].sort_stage = 3
+                continue
+            }
+            vm.jobs[j].sort_child = child
+            vm.jobs[j].sort_stage = if child + 1 <= size { 1u8 } else { 2u8 }
+            continue
+        } else if stage == 3 {
+            if vm.jobs[j].sort_phase == 0 && vm.jobs[j].sort_build > 1 {
+                vm.jobs[j].sort_build -= 1
+                vm.jobs[j].sort_i = vm.jobs[j].sort_build
+                vm.jobs[j].sort_stage = 0
+                continue
+            }
+            if vm.jobs[j].sort_phase == 0 {
+                vm.jobs[j].sort_phase = 1
+                vm.jobs[j].sort_end = vm.jobs[j].sort_size
+            }
+            let end = vm.jobs[j].sort_end
+            if end <= 1 { return .Ret(0) }
+            let a = vm.heap.get_int(t, 1)
+            let b = vm.heap.get_int(t, end)
+            vm.heap.set_int(t, 1, b)?
+            vm.heap.set_int(t, end, a)?
+            vm.jobs[j].sort_end = end - 1
+            vm.jobs[j].sort_size = end - 1
+            vm.jobs[j].sort_i = 1
+            vm.jobs[j].sort_stage = 0
+            continue
+        } else {
+            return .Ret(0)
         }
-        lo = hi
-        if lo >= n {
-            std.mem.swap(mut vm.jobs[job].from, mut vm.jobs[job].to)
-            vm.jobs[job].to.clear()
-            lo = 0
-            width *= 2
-        }
-        i = lo
-        j = std.num.min(lo + width, n)
     }
-    vm.heap.work((steps + n) / 8)
-    let sorted = std.mem.take(mut vm.jobs[job].from)
-    let i2: u64 = 1
-    for x in sorted {
-        vm.heap.set_int(f.x, i2, x)?
-        i2 += 1
-    }
-    .Ret(0)
 }
 
 /// The generator behind `math.random`: the 48-bit one of POSIX.
@@ -268,8 +318,6 @@ fn Vm.math_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
         27 => std.f64.tanh(x),
         _ => std.f64.tan(x),
     }
-    // Processors make a negative NaN where there is no answer, and scripts can print the sign.
-    if r != r && id != 0 && id != 1 && id != 2 { r = std.f64.copysign(r, -1.0) }
     vm.ret(c, .Num(r))
 }
 

@@ -156,6 +156,11 @@ pub struct Vm {
     pub err: u32
     /// The seconds `os.clock` returns. The host sets it.
     pub clock: f64
+    /// Tests collect before every instruction and native call, to find missing roots.
+    pub gc_stress: bool = false
+    /// A tiny Lua function the interpreter calls to let the host check its turn during
+    /// long native work such as a sort without a comparator.
+    pub yield_fn: Value
 }
 
 /// A line of a chunk.
@@ -204,10 +209,14 @@ pub fn Vm.new(seed: u64) -> Vm fails { Raise } {
         heap: move heap, protos: Protos.new(), stack: [], frames: [], top: 0,
         threads: [blank_thread(.Running)], current: MAIN, globals, no_global: NONE, string_meta, names,
         roots: [], free_roots: [], nested: 0, strings: NONE, next: .Nil, inext: .Nil, random: 0x1234_abcd_330e, stack_bytes: 0,
-        jobs: [], err: NONE, json: Json {}, clock: 0.0, failed: Place { chunk: NONE, line: 0 },
+        jobs: [], err: NONE, json: Json {}, clock: 0.0, failed: Place { chunk: NONE, line: 0 }, gc_stress: false,
+        yield_fn: .Nil,
     }
     vm.room(0)?
     vm.open_libs()?
+    let ys = vm.heap.intern_limited("=yield")?
+    let yp = compile(mut vm.heap, mut vm.protos, b"local x=0 while x<1 do x=x+1 end return 1", ys, ys)?
+    vm.yield_fn = .Func(vm.heap.closure(yp, [])?)
     vm.collect()
     vm
 }
@@ -284,11 +293,9 @@ fn Vm.mark(mut vm: Vm, v: Value, mut todo: Vec<Value>) {
             let i = id.to_u64()
             if i < vm.heap.cells.len() && vm.heap.cells[i].mark == .White {
                 vm.heap.cells[i].mark = .Black
-                let inner = vm.heap.cells[i].value
-                match inner {
-                    .Nil | .Bool(_) | .Num(_) | .Null => {},
-                    _ => todo.push(inner),
-                }
+                // The cell's value must be marked through Vm.mark: pushing a table or function
+                // straight to `todo` would walk it without making it black, and sweep frees it.
+                vm.mark(vm.heap.cells[i].value, mut todo)
             }
         },
         _ => {},
@@ -323,6 +330,26 @@ fn stack_end(frames: Vec<Frame>, protos: Protos, top: u64) -> u64 {
 }
 
 /// Frees everything that can't be reached. Only call it between two instructions.
+///
+/// What is reached, and why:
+/// - the current globals table, the string metatable and the string table (Method lookup);
+/// - the names the VM tests in bytecode, the error, the chunk name of the error and the
+///   functions that `pairs` and `ipairs` return;
+/// - pinned roots: compiled scripts and functions, the other globals tables, the cjson
+///   array metatable and the constant strings of the VM's `Words`;
+/// - the values that `table.sort`, `string.gsub` and `load` keep in jobs while they wait
+///   for a callback, and the iteration keys `table.foreach` keeps in its frame;
+/// - the current and main threads, every reachable coroutine's stack and frames, including
+///   open arguments and varargs; a running coroutine's parent too;
+/// - each table's metatable, array values, and node keys and values (removed keys remain
+///   reachable through their nodes);
+/// - each function's bound value, prototype (code constants, strings, hints, upvalue names
+///   and nested prototypes) and upvalue cells; a cell reaches its value recursively through
+///   `Vm.mark`, which is what makes an upvalue table or function black before it is walked;
+/// - values held by native code in progress: arguments are in the caller's registers or the
+///   spare slots above the frames, and callback results stay in those slots until stored.
+/// Strings hold no references. Prototypes in use are reached through functions; PROTOS
+/// without a function are collected by `Protos.sweep`.
 pub fn Vm.collect(mut vm: Vm) {
     let todo: Vec<Value> = []
     let n = vm.names
@@ -331,7 +358,10 @@ pub fn Vm.collect(mut vm: Vm) {
     }
     vm.mark(.Table(vm.globals), mut todo)
     vm.mark(.Table(vm.string_meta), mut todo)
+    if vm.strings != NONE { vm.mark(.Table(vm.strings), mut todo) }
+    if vm.err != NONE { vm.mark(.Str(vm.err), mut todo) }
     vm.mark(vm.heap.err, mut todo)
+    vm.mark(vm.yield_fn, mut todo)
     if vm.failed.chunk != NONE { vm.mark_string(vm.failed.chunk) }
     vm.mark(vm.next, mut todo)
     vm.mark(vm.inext, mut todo)
@@ -342,7 +372,8 @@ pub fn Vm.collect(mut vm: Vm) {
     for i in 0..vm.roots.len() { vm.mark(vm.roots[i], mut todo) }
     vm.mark(.Thread(vm.current), mut todo)
     vm.mark(.Thread(MAIN), mut todo)
-    // The slots above the frames can hold arguments that are on their way.
+    // The slots above the frames can hold arguments that are on their way, including native
+    // arguments, metamethod arguments and results of callbacks not stored yet.
     let end = std.num.min(stack_end(vm.frames, vm.protos, vm.top) + SPARE, vm.stack.len())
     for i in 0..end { vm.mark(vm.stack[i], mut todo) }
     for i in 0..vm.frames.len() { vm.mark(.Func(vm.frames[i].func), mut todo) }
@@ -422,6 +453,9 @@ fn Vm.exec(mut vm: Vm) -> Exit fails { Raise } {
         let base = fr.base.to_u64()
         let pc = fr.pc.to_u64()
         let i = Instr { op: .Move }
+        let once = vm.gc_stress
+        let ran_fast = false
+        if once { vm.collect() }
         {
             let proto = vm.protos.at[fr.proto.to_u64()]
             let code: [Instr] = proto.code.view_of()
@@ -670,9 +704,14 @@ fn Vm.exec(mut vm: Vm) -> Exit fails { Raise } {
                     },
                     _ => break,
                 }
+                if once {
+                    ran_fast = true
+                    break
+                }
             }
         }
         vm.frames[depth].pc = pc.to_u32()
+        if ran_fast { continue }
         let a = base + i.a.to_u64()
         match i.op {
             .Loop | .ForNext => return .Tick,
@@ -754,7 +793,7 @@ fn Vm.begin(mut vm: Vm, args: Args, tail: bool) -> Began fails { Raise } {
             vm.enter(id, c, tail && c.at == args.at)?
             return .Running
         }
-        if vm.heap.wants_gc() {
+        if vm.gc_stress || vm.heap.wants_gc() {
             // The arguments may be above the registers of the frame.
             let top = vm.top
             vm.top = std.num.max(top, c.at + c.n + 1)
@@ -892,7 +931,7 @@ fn Vm.settle(mut vm: Vm, from: u64, count: u64, wanted: u32) -> Option<Exit> fai
                     },
                     .Ret(done) => {
                         let _ = vm.pop()
-                        vm.jobs.truncate(vm.jobs.len() - 1)
+                        vm.drop_job()
                         at = base
                         n = done
                         want = f.want
@@ -1039,7 +1078,12 @@ pub fn Vm.resume(mut vm: Vm, id: u32, c: Args, first: u64, kind: Kind) -> Did fa
     let t = id.to_u64()
     let status = vm.threads[t].status
     if status != .Suspended {
-        let msg = if status == .Dead { "cannot resume dead coroutine" } else { "cannot resume non-suspended coroutine" }
+        let msg = match status {
+            .Dead => "cannot resume dead coroutine",
+            .Running => "cannot resume running coroutine",
+            .Normal => "cannot resume normal coroutine",
+            _ => "cannot resume non-suspended coroutine",
+        }
         if kind == .Wrap { fail vm.heap.fail(msg) }
         vm.stack[c.at] = .Bool(false)
         vm.stack[c.at + 1] = .Str(vm.heap.intern(msg))
@@ -1150,7 +1194,7 @@ fn Vm.unwind(mut vm: Vm) -> Option<Exit> {
                 continue
             }
             let _ = vm.pop()
-            if f.kind == .Load || f.kind == .Gsub || f.kind == .Sort || f.kind == .Each { vm.jobs.truncate(vm.jobs.len() - 1) }
+            if f.kind == .Load || f.kind == .Gsub || f.kind == .Sort || f.kind == .Each { vm.drop_job() }
             // `load` returns the error of its reader.
             if f.kind == .Pcall || f.kind == .Xpcall || f.kind == .Handler || f.kind == .Load {
                 caught = .Some(f)
@@ -1576,6 +1620,7 @@ pub fn Vm.stop(mut vm: Vm) {
         let _ = from
     }
     vm.frames.clear()
+    for j in vm.jobs { vm.heap.untemp(j.cost) }
     vm.jobs.clear()
     vm.nested = 0
     vm.top = 0

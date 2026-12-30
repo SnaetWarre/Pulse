@@ -87,6 +87,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let buf = std.bytes.Bytes.new()
     try { while std.sys.Stdio.read_in(mut buf)? > 0 {} } catch { std.sys.IoError { .. } => return 1 }
     let vm = try { pulse.lua.Vm.new(5)? } catch { pulse.lua.Raise {} => return 1 }
+    if std.sys.Env.var("PULSE_LUA_GC_STRESS") is .Some(v) {
+        if v.len > 0 && v != "0" { vm.gc_stress = true }
+    }
     vm.seal()
     let many = false
     for a in std.os.args() { if a == "--many" { many = true } }

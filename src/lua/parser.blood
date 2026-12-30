@@ -107,6 +107,8 @@ pub struct Parser {
     stmts: Vec<Stmt>
     order: Vec<u32>
     blocks: Vec<Block>
+    /// Temporary parser memory charged to the heap, until finish or the end of compile.
+    charge: u64
 }
 
 const NO_KEY: u32 = 0xffff_ffff
@@ -116,6 +118,7 @@ const MAX_UPS: u64 = 60
 
 /// Compiles a chunk and returns the index of its prototype.
 pub fn compile(mut h: Heap, mut protos: Protos, src: [u8], source: u32, chunk: u32) -> u32 fails { Raise } {
+    h.compile_steps = 0
     let p = Parser {
         lx: Lexer { at: 0, line: 1, source, chunk, lexeme: [] },
         tok: token(.Eof, 0, 0),
@@ -124,27 +127,53 @@ pub fn compile(mut h: Heap, mut protos: Protos, src: [u8], source: u32, chunk: u
         last_line: 1,
         depth: 0,
         funcs: [],
-        exprs: [], nums: [], lists: [], stmts: [], order: [], blocks: [],
+        exprs: [], nums: [], lists: [], stmts: [], order: [], blocks: [], charge: 0,
     }
-    p.advance(mut h, src)?
-    p.funcs.push(new_func(0, true))
-    p.funcs[0].vararg = true
-    let body = p.block(mut h, mut protos, src)?
-    if p.tok.tok != .Eof { fail p.expected(mut h, src, .Eof) }
-    p.finish(mut h, mut protos, body, Mark0 {})?
+    p.pay(mut h, 256)?
+    let made: Option<u32> = try {
+        p.advance(mut h, src)?
+        p.funcs.push(new_func(0, true))
+        p.funcs[0].vararg = true
+        let body = p.block(mut h, mut protos, src)?
+        if p.tok.tok != .Eof { fail p.expected(mut h, src, .Eof) }
+        .Some(p.finish(mut h, mut protos, body, Mark0 {})?)
+    } catch { Raise {} => .None }
+    h.untemp(p.charge)
+    let .Some(id) = made else { fail Raise {} }
+    id
 }
 
 /// How much of the tree there was before a function began.
 @derive(Copy)
-struct Mark0 { exprs: u64 = 0, nums: u64 = 0, lists: u64 = 0, stmts: u64 = 0, order: u64 = 0, blocks: u64 = 0 }
+struct Mark0 { exprs: u64 = 0, nums: u64 = 0, lists: u64 = 0, stmts: u64 = 0, order: u64 = 0, blocks: u64 = 0, charge: u64 = 0 }
 
 fn new_func(line: u32, main: bool) -> FuncState {
     FuncState { vars: [], active: [], ups: [], protos: [], params: 0, vararg: false, line, loops: 0, main }
 }
 
+/// Charges parser memory and counts one syntax step.
+fn Parser.pay(mut p: Parser, mut h: Heap, n: u64) fails { Raise } {
+    h.temp(n)?
+    p.charge += n
+    h.compile_tick(1)?
+}
+
 /// Turns the innermost function into code and drops its tree.
 fn Parser.finish(mut p: Parser, mut h: Heap, mut protos: Protos, body: u32, mark: Mark0) -> u32 fails { Raise } {
-    let id = p.generate(mut h, mut protos, body)?
+    let n_expr = p.exprs.len() - mark.exprs
+    let n_stmt = p.stmts.len() - mark.stmts
+    let n_list = p.lists.len() - mark.lists
+    let n_num = p.nums.len() - mark.nums
+    let n_order = p.order.len() - mark.order
+    let n_block = p.blocks.len() - mark.blocks
+    let est = 512 + n_expr * 64 + n_stmt * 48 + n_list * 16 + n_num * 16 + n_order * 12 + n_block * 24
+    h.temp(est)?
+    let made: Option<u32> = try { .Some(p.generate(mut h, mut protos, body)?) } catch { Raise {} => .None }
+    h.untemp(est)
+    let .Some(id) = made else { fail Raise {} }
+    let used = p.charge - mark.charge
+    h.untemp(used)
+    p.charge = mark.charge
     p.exprs.truncate(mark.exprs)
     p.nums.truncate(mark.nums)
     p.lists.truncate(mark.lists)
@@ -159,6 +188,7 @@ fn Parser.finish(mut p: Parser, mut h: Heap, mut protos: Protos, body: u32, mark
 // Tokens and errors
 
 fn Parser.advance(mut p: Parser, mut h: Heap, s: [u8]) fails { Raise } {
+    h.compile_tick(1)?
     p.last_line = p.lx.line
     if p.has_ahead {
         p.tok = p.ahead
@@ -173,6 +203,7 @@ fn Parser.fail(p: Parser, mut h: Heap, s: [u8], msg: str) -> Raise {
     match p.tok.tok {
         .Eof => p.lx.fail(mut h, msg, "<eof>"),
         .Text => p.lx.fail(mut h, msg, p.lx.lexeme),
+        .Char(0) => p.lx.fail(mut h, msg, ""),
         .Char(c) => if c < 32 || c == 127 { p.lx.fail(mut h, msg, tok_text(p.tok.tok)) } else { p.lx.fail(mut h, msg, s[p.tok.from..p.tok.to]) },
         _ => p.lx.fail(mut h, msg, s[p.tok.from..p.tok.to]),
     }
@@ -227,19 +258,20 @@ fn Parser.over_limit(p: Parser, mut h: Heap, limit: u64, what: str) -> Raise {
 // The tree
 
 fn Parser.expr(mut p: Parser, mut h: Heap, kind: Ex, line: u32, a: u32, b: u32, c: u32) -> u32 fails { Raise } {
-    // A node with its token costs about 64 bytes until its function is done.
-    if p.exprs.len() % 1024 == 1023 { h.reserve(p.exprs.len() * 64)? }
+    p.pay(mut h, 48)?
     p.exprs.push(Expr { kind, line, a, b, c })
     (p.exprs.len() - 1).to_u32()
 }
 
-fn Parser.stmt(mut p: Parser, kind: St, line: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+fn Parser.stmt(mut p: Parser, mut h: Heap, kind: St, line: u32, a: u32, b: u32, c: u32, d: u32) -> u32 fails { Raise } {
+    p.pay(mut h, 48)?
     p.stmts.push(Stmt { kind, line, a, b, c, d })
     (p.stmts.len() - 1).to_u32()
 }
 
 /// Moves `items` to `lists` and returns where they are.
-fn Parser.list(mut p: Parser, items: Vec<u32>) -> u32 {
+fn Parser.list(mut p: Parser, mut h: Heap, items: Vec<u32>) -> u32 fails { Raise } {
+    p.pay(mut h, items.len() * 8)?
     let at = p.lists.len().to_u32()
     for x in items { p.lists.push(x) }
     at
@@ -249,7 +281,8 @@ fn Parser.list(mut p: Parser, items: Vec<u32>) -> u32 {
 // Names
 
 /// Makes a variable. It is in scope after `show`.
-fn Parser.declare(mut p: Parser, name: u32) -> u32 {
+fn Parser.declare(mut p: Parser, mut h: Heap, name: u32) -> u32 fails { Raise } {
+    p.pay(mut h, 16)?
     let f = p.funcs.len() - 1
     p.funcs[f].vars.push(Var { name, captured: false })
     (p.funcs[f].vars.len() - 1).to_u32()
@@ -258,6 +291,7 @@ fn Parser.declare(mut p: Parser, name: u32) -> u32 {
 fn Parser.show(mut p: Parser, mut h: Heap, var: u32) fails { Raise } {
     let f = p.funcs.len() - 1
     if p.funcs[f].active.len() >= MAX_LOCALS { fail p.over_limit(mut h, MAX_LOCALS, "local variables") }
+    p.pay(mut h, 8)?
     p.funcs[f].active.push(var)
 }
 
@@ -299,6 +333,7 @@ fn Parser.add_up(mut p: Parser, mut h: Heap, f: u64, d: UpDesc) -> u32 fails { R
         if u.local == d.local && u.index == d.index { return i.to_u32() }
     }
     if p.funcs[f].ups.len() >= MAX_UPS { fail p.over_limit(mut h, MAX_UPS, "upvalues") }
+    p.pay(mut h, 24)?
     p.funcs[f].ups.push(d)
     (p.funcs[f].ups.len() - 1).to_u32()
 }
@@ -408,6 +443,7 @@ fn Parser.simple(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> u32
     let t = p.tok
     match t.tok {
         .Number => {
+            p.pay(mut h, 16)?
             p.nums.push(t.num)
             let e = p.expr(mut h, .Num, line, (p.nums.len() - 1).to_u32(), 0, 0)?
             p.advance(mut h, s)?
@@ -464,13 +500,13 @@ fn Parser.suffixed(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> u
                 let name = p.name(mut h, s)?
                 let items: Vec<u32> = [name]
                 p.arguments(mut h, mut protos, s, mut items, line)?
-                let at = p.list(items)
+                let at = p.list(mut h, items)?
                 e = p.expr(mut h, .Method, line, e, at, (items.len() - 1).to_u32())?
             },
             .Char('(') | .Char('{') | .Text => {
                 let items: Vec<u32> = []
                 p.arguments(mut h, mut protos, s, mut items, line)?
-                let at = p.list(items)
+                let at = p.list(mut h, items)?
                 e = p.expr(mut h, .Call, line, e, at, items.len().to_u32())?
             },
             _ => return e,
@@ -524,7 +560,7 @@ fn Parser.table(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> u32 
         if !p.accept(mut h, s, .Char(','))? && !p.accept(mut h, s, .Char(';'))? { break }
     }
     p.close(mut h, s, .Char('}'), .Char('{'), line)?
-    let at = p.list(items)
+    let at = p.list(mut h, items)?
     p.expr(mut h, .Table, line, at, (items.len() / 2).to_u32(), 0)?
 }
 
@@ -532,11 +568,13 @@ fn Parser.table(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> u32 
 fn Parser.function(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8], line: u32, method: bool) -> u32 fails { Raise } {
     let mark = Mark0 {
         exprs: p.exprs.len(), nums: p.nums.len(), lists: p.lists.len(),
-        stmts: p.stmts.len(), order: p.order.len(), blocks: p.blocks.len(),
+        stmts: p.stmts.len(), order: p.order.len(), blocks: p.blocks.len(), charge: p.charge,
     }
+    p.pay(mut h, 128)?
     p.funcs.push(new_func(line, false))
     if method {
-        let v = p.declare(h.intern("self"))
+        let self_name = h.intern("self")
+        let v = p.declare(mut h, self_name)?
         p.show(mut h, v)?
     }
     p.expect(mut h, s, .Char('('))?
@@ -544,7 +582,7 @@ fn Parser.function(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8], line
         loop {
             if p.tok.tok == .Name {
                 let name = p.name(mut h, s)?
-                let v = p.declare(name)
+                let v = p.declare(mut h, name)?
                 p.show(mut h, v)?
             } else if p.tok.tok == .Dots {
                 p.advance(mut h, s)?
@@ -560,6 +598,7 @@ fn Parser.function(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8], line
     let body = p.block(mut h, mut protos, s)?
     p.close(mut h, s, .End, .Function, line)?
     let id = p.finish(mut h, mut protos, body, mark)?
+    p.pay(mut h, 8)?
     p.funcs[f - 1].protos.push(id)
     let index = (p.funcs[f - 1].protos.len() - 1).to_u32()
     p.expr(mut h, .Func, line, index, 0, 0)?
@@ -590,6 +629,7 @@ fn Parser.statements(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) ->
         if last { break }
     }
     p.depth -= 1
+    p.pay(mut h, items.len() * 8 + 16)?
     let from = p.order.len().to_u32()
     for x in items { p.order.push(x) }
     p.blocks.push(Block { from, count: items.len().to_u32() })
@@ -615,13 +655,13 @@ fn Parser.statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> 
             p.expect(mut h, s, .Do)?
             let body = p.loop_body(mut h, mut protos, s)?
             p.close(mut h, s, .End, .While, line)?
-            p.stmt(.While, line, cond, body, 0, 0)
+            p.stmt(mut h, .While, line, cond, body, 0, 0)?
         },
         .Do => {
             p.advance(mut h, s)?
             let body = p.block(mut h, mut protos, s)?
             p.close(mut h, s, .End, .Do, line)?
-            p.stmt(.Do, line, body, 0, 0, 0)
+            p.stmt(mut h, .Do, line, body, 0, 0, 0)?
         },
         .For => p.for_statement(mut h, mut protos, s)?,
         .Repeat => {
@@ -633,7 +673,7 @@ fn Parser.statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> 
             p.close(mut h, s, .Until, .Repeat, line)?
             let cond = p.expression(mut h, mut protos, s, 0)?
             p.funcs[f].active.truncate(scope)
-            p.stmt(.Repeat, line, cond, body, 0, 0)
+            p.stmt(mut h, .Repeat, line, cond, body, 0, 0)?
         },
         .Function => {
             p.advance(mut h, s)?
@@ -649,23 +689,23 @@ fn Parser.statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> 
                 if method { break }
             }
             let func = p.function(mut h, mut protos, s, line, method)?
-            let a = p.list([target])
-            let b = p.list([func])
-            p.stmt(.Assign, line, a, 1, b, 1)
+            let a = p.list(mut h, [target])?
+            let b = p.list(mut h, [func])?
+            p.stmt(mut h, .Assign, line, a, 1, b, 1)?
         },
         .Local => {
             p.advance(mut h, s)?
             if p.accept(mut h, s, .Function)? {
                 let name = p.name(mut h, s)?
-                let v = p.declare(name)
+                let v = p.declare(mut h, name)?
                 p.show(mut h, v)?
                 let func = p.function(mut h, mut protos, s, line, false)?
-                return p.stmt(.LocalFunc, line, v, func, 0, 0)
+                return p.stmt(mut h, .LocalFunc, line, v, func, 0, 0)?
             }
             let first = p.funcs[f].vars.len().to_u32()
             loop {
                 let name = p.name(mut h, s)?
-                let _ = p.declare(name)
+                let _ = p.declare(mut h, name)?
                 if p.funcs[f].vars.len() - first.to_u64() + p.funcs[f].active.len() > MAX_LOCALS {
                     fail p.over_limit(mut h, MAX_LOCALS, "local variables")
                 }
@@ -677,23 +717,23 @@ fn Parser.statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> 
             let n: u32 = 0
             if p.accept(mut h, s, .Char('='))? {
                 let items = p.exprs_list(mut h, mut protos, s)?
-                from = p.list(items)
+                from = p.list(mut h, items)?
                 n = items.len().to_u32()
             }
             for v in first..first + count { p.show(mut h, v)? }
-            p.stmt(.Local, line, first, count, from, n)
+            p.stmt(mut h, .Local, line, first, count, from, n)?
         },
         .Return => {
             p.advance(mut h, s)?
-            if ends_block(p.tok.tok) || p.is_char(';') { return p.stmt(.Return, line, 0, 0, 0, 0) }
+            if ends_block(p.tok.tok) || p.is_char(';') { return p.stmt(mut h, .Return, line, 0, 0, 0, 0)? }
             let items = p.exprs_list(mut h, mut protos, s)?
-            let from = p.list(items)
-            p.stmt(.Return, line, from, items.len().to_u32(), 0, 0)
+            let from = p.list(mut h, items)?
+            p.stmt(mut h, .Return, line, from, items.len().to_u32(), 0, 0)?
         },
         .Break => {
             p.advance(mut h, s)?
             if p.funcs[f].loops == 0 { fail p.fail(mut h, s, "no loop to break") }
-            p.stmt(.Break, line, 0, 0, 0, 0)
+            p.stmt(mut h, .Break, line, 0, 0, 0, 0)?
         },
         _ => p.call_or_assign(mut h, mut protos, s)?,
     }
@@ -703,7 +743,7 @@ fn Parser.call_or_assign(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]
     let line = p.lx.line
     let e = p.suffixed(mut h, mut protos, s)?
     let kind = p.exprs[e.to_u64()].kind
-    if kind == .Call || kind == .Method { return p.stmt(.Call, line, e, 0, 0, 0) }
+    if kind == .Call || kind == .Method { return p.stmt(mut h, .Call, line, e, 0, 0, 0)? }
     let targets: Vec<u32> = []
     loop {
         let k = p.exprs[e.to_u64()].kind
@@ -715,9 +755,9 @@ fn Parser.call_or_assign(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]
     }
     p.expect(mut h, s, .Char('='))?
     let items = p.exprs_list(mut h, mut protos, s)?
-    let a = p.list(targets)
-    let b = p.list(items)
-    p.stmt(.Assign, line, a, targets.len().to_u32(), b, items.len().to_u32())
+    let a = p.list(mut h, targets)?
+    let b = p.list(mut h, items)?
+    p.stmt(mut h, .Assign, line, a, targets.len().to_u32(), b, items.len().to_u32())?
 }
 
 fn Parser.if_statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> u32 fails { Raise } {
@@ -734,8 +774,8 @@ fn Parser.if_statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) 
     }
     if p.accept(mut h, s, .Else)? { other = p.block(mut h, mut protos, s)? }
     p.close(mut h, s, .End, .If, line)?
-    let at = p.list(items)
-    p.stmt(.If, line, at, (items.len() / 2).to_u32(), other, 0)
+    let at = p.list(mut h, items)?
+    p.stmt(mut h, .If, line, at, (items.len() / 2).to_u32(), other, 0)?
 }
 
 fn Parser.for_statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8]) -> u32 fails { Raise } {
@@ -750,20 +790,20 @@ fn Parser.for_statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8])
         p.expect(mut h, s, .Char(','))?
         items.push(p.expression(mut h, mut protos, s, 0)?)
         if p.accept(mut h, s, .Char(','))? { items.push(p.expression(mut h, mut protos, s, 0)?) }
-        let at = p.list(items)
+        let at = p.list(mut h, items)?
         p.expect(mut h, s, .Do)?
-        let v = p.declare(name)
+        let v = p.declare(mut h, name)?
         p.show(mut h, v)?
         let body = p.loop_body(mut h, mut protos, s)?
         p.funcs[f].active.truncate(scope)
         p.close(mut h, s, .End, .For, line)?
-        return p.stmt(.ForNum, line, v, at, items.len().to_u32(), body)
+        return p.stmt(mut h, .ForNum, line, v, at, items.len().to_u32(), body)?
     }
     if !p.is_char(',') && p.tok.tok != .In { fail p.fail(mut h, s, "'=' or 'in' expected") }
-    let first = p.declare(name)
+    let first = p.declare(mut h, name)?
     while p.accept(mut h, s, .Char(','))? {
         let next = p.name(mut h, s)?
-        let _ = p.declare(next)
+        let _ = p.declare(mut h, next)?
     }
     let count = p.funcs[f].vars.len().to_u32() - first
     p.expect(mut h, s, .In)?
@@ -775,6 +815,6 @@ fn Parser.for_statement(mut p: Parser, mut h: Heap, mut protos: Protos, s: [u8])
     p.close(mut h, s, .End, .For, line)?
     let n = items.len().to_u32()
     items.push(body)
-    let at = p.list(items)
-    p.stmt(.ForIn, line, first, count, at, n)
+    let at = p.list(mut h, items)?
+    p.stmt(mut h, .ForIn, line, first, count, at, n)?
 }

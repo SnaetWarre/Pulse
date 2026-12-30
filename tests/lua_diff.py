@@ -524,14 +524,16 @@ def main():
     shutil.copy(os.path.join(ROOT, 'package.blood'), os.path.join(ws, 'pulse'))
     shutil.copytree(os.path.join(ROOT, 'src'), os.path.join(ws, 'pulse', 'src'))
     with open(os.path.join(ws, 'pulse', 'package.blood')) as f:
-        pkg = f.read().replace('    test_deps: [Dep { name: "verify", source: .Blood }]\n', '').replace('    toolchain: "0.0.21"\n', '')
+        pkg = f.read().replace('    test_deps: [Dep { name: "verify", source: .Blood }]\n', '')
+        for line in ('    toolchain: "0.0.26"\n', '    toolchain: "0.0.21"\n'):
+            pkg = pkg.replace(line, '')
     with open(os.path.join(ws, 'pulse', 'package.blood'), 'w') as f:
         f.write(pkg)
     shutil.copytree(os.path.join(ROOT, 'tools', 'lua_cli'), os.path.join(ws, 'luacli'))
     with open(os.path.join(ws, 'luacli', 'package.blood'), 'w') as f:
         f.write('Package { name: "luacli", entry: "luacli.main", src: "src", deps: [Dep { name: "pulse", source: .Path { path: "../pulse" } }] }\n')
     with open(os.path.join(ws, 'workspace.blood'), 'w') as f:
-        f.write('Workspace { members: ["pulse", "luacli"], toolchain: "0.0.21" }\n')
+        f.write('Workspace { members: ["pulse", "luacli"], toolchain: "0.0.26" }\n')
     benv = dict(os.environ)
     # env21.sh wraps blood with a package-store HOME under .local/opt/pulse-tools/blood*/
     cand = os.path.dirname(os.path.dirname(os.path.dirname(blood)))

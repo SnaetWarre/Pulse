@@ -61,6 +61,158 @@ fn is_tie(x: f64, n: u64) -> bool {
     true
 }
 
+const BIG_BASE: u64 = 1_000_000_000
+
+/// An unsigned decimal number in base 1e9, least significant limb first.
+struct Big { limbs: Vec<u32> }
+
+fn Big.from_u64(x: u64) -> Big {
+    let b = Big { limbs: [] }
+    let v = x
+    while v > 0 {
+        b.limbs.push((v % BIG_BASE).to_u32())
+        v = v / BIG_BASE
+    }
+    if b.limbs.len() == 0 { b.limbs.push(0) }
+    b
+}
+
+fn Big.mul(mut b: Big, m: u64) {
+    let carry: u64 = 0
+    let i: u64 = 0
+    while i < b.limbs.len() {
+        let v = b.limbs[i].to_u64() * m + carry
+        b.limbs[i] = (v % BIG_BASE).to_u32()
+        carry = v / BIG_BASE
+        i += 1
+    }
+    while carry > 0 {
+        b.limbs.push((carry % BIG_BASE).to_u32())
+        carry = carry / BIG_BASE
+    }
+}
+
+fn Big.digits(b: Big) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = b.limbs.len()
+    let top = b.limbs[n - 1]
+    if top > 0 { push_int(mut out, top.to_i64()) } else { out.push('0') }
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let v = b.limbs[i].to_u64()
+        let d: u64 = 100_000_000
+        while d > 0 {
+            out.push('0' + ((v / d) % 10).to_u8())
+            d /= 10
+        }
+    }
+    out
+}
+
+/// The exact decimal digits of a finite positive number: value = digits * 10^dec_exp.
+struct Exact { digits: Vec<u8>, dec_exp: i64 }
+
+fn exact_decimal(x: f64) -> Exact {
+    let bits = x.to_bits()
+    let raw = ((bits >> 52) & 0x7ff).to_i64()
+    let frac = bits & 0x000f_ffff_ffff_ffff
+    let m: u64 = if raw == 0 { frac } else { frac | 0x0010_0000_0000_0000 }
+    let e: i64 = if raw == 0 { -1074 } else { raw - 1023 - 52 }
+    let b = Big.from_u64(m)
+    let scale: i64 = 0
+    if e >= 0 {
+        let n = e.to_u64()
+        let i: u64 = 0
+        while i < n { b.mul(2); i += 1 }
+        scale = 0
+    } else {
+        let n = (-e).to_u64()
+        let i: u64 = 0
+        while i < n { b.mul(5); i += 1 }
+        scale = e
+    }
+    Exact { digits: b.digits(), dec_exp: scale }
+}
+
+/// Adds one to a decimal digit string, keeping its length unless it grows.
+fn inc_digits(mut d: Vec<u8>) -> bool {
+    let i = d.len()
+    while i > 0 {
+        i -= 1
+        if d[i] < '9' {
+            d[i] += 1
+            return false
+        }
+        d[i] = '0'
+    }
+    d.insert(0, '1') ?? ()
+    true
+}
+
+struct Sig { digits: Vec<u8>, exp: i64 }
+
+/// Rounds a finite positive number to `n` significant digits, ties to even.
+fn exact_sig(x: f64, n: u64) -> Sig {
+    let ex = exact_decimal(x)
+    let len = ex.digits.len()
+    let exp = (len.to_i64() - 1) + ex.dec_exp
+    if len <= n {
+        let digits = ex.digits.clone()
+        while digits.len() < n { digits.push('0') }
+        return Sig { digits, exp }
+    }
+    let keep = ex.digits[0..n].to_vec()
+    let tail = ex.digits[n..len]
+    let first = tail[0]
+    let up = if first > '5' {
+        true
+    } else if first < '5' {
+        false
+    } else {
+        let rest_nonzero = false
+        for c in tail[1..tail.len()] { if c != '0' { rest_nonzero = true; break } }
+        if rest_nonzero { true } else { ((keep[n - 1] - '0') % 2) == 1 }
+    }
+    let e = if up {
+        if inc_digits(mut keep) {
+            keep.truncate(n)
+            exp + 1
+        } else { exp }
+    } else { exp }
+    Sig { digits: keep, exp: e }
+}
+
+/// Rounds digits / 10^m to whole, ties to even. `digits` has no leading zero.
+fn round_div_pow10(digits: [u8], m: u64) -> Vec<u8> {
+    let len = digits.len()
+    if len > m {
+        let keep_len = len - m
+        let keep = digits[0..keep_len].to_vec()
+        let tail = digits[keep_len..len]
+        let first = tail[0]
+        let up = if first > '5' {
+            true
+        } else if first < '5' {
+            false
+        } else {
+            let rest_nonzero = false
+            for c in tail[1..tail.len()] { if c != '0' { rest_nonzero = true; break } }
+            if rest_nonzero { true } else { ((keep[keep_len - 1] - '0') % 2) == 1 }
+        }
+        if up { let _ = inc_digits(mut keep) }
+        return keep
+    }
+    if len < m { return b"0".to_vec() }
+    // len == m: value is 0.<digits>
+    let first = digits[0]
+    if first > '5' { return b"1".to_vec() }
+    if first < '5' { return b"0".to_vec() }
+    let rest_nonzero = false
+    for c in digits[1..len] { if c != '0' { rest_nonzero = true; break } }
+    if rest_nonzero { b"1".to_vec() } else { b"0".to_vec() }
+}
+
 fn push_exp(mut out: Vec<u8>, exp: i64, upper: bool) {
     out.push(if upper { 'E' } else { 'e' })
     out.push(if exp < 0 { '-' } else { '+' })
@@ -86,21 +238,24 @@ pub fn push_g(mut out: Vec<u8>, x: f64, prec: u64, upper: bool, keep: bool) {
     let a = x.abs()
     if a == 0.0 {
         out.push('0')
-        if keep && n > 1 {
+        if keep {
             out.push('.')
-            for _ in 1..n { out.push('0') }
+            if n > 1 { for _ in 1..n { out.push('0') } }
         }
         return
     }
-    let d = digits_of(a, n)
-    let len = d.text.len()
-    if !keep { while len > 1 && d.text[len - 1] == '0' { len -= 1 } }
-    let t: [u8] = d.text[0..len]
+    let d = exact_sig(a, n)
+    let len = if keep { n } else {
+        let l = n
+        while l > 1 && d.digits[l - 1] == '0' { l -= 1 }
+        l
+    }
+    let t: [u8] = d.digits[0..len]
     if d.exp < -4 || d.exp >= n.to_i64() {
         out.push(t[0])
-        if len > 1 {
+        if len > 1 || keep {
             out.push('.')
-            out.push_bytes(t[1..len])
+            if len > 1 { out.push_bytes(t[1..len]) }
         }
         push_exp(mut out, d.exp, upper)
         return
@@ -115,6 +270,7 @@ pub fn push_g(mut out: Vec<u8>, x: f64, prec: u64, upper: bool, keep: bool) {
     if len <= whole {
         out.push_bytes(t)
         for _ in len..whole { out.push('0') }
+        if keep { out.push('.') }
         return
     }
     out.push_bytes(t[0..whole])
@@ -123,24 +279,63 @@ pub fn push_g(mut out: Vec<u8>, x: f64, prec: u64, upper: bool, keep: bool) {
 }
 
 /// `%.<prec>e`
-pub fn push_e(mut out: Vec<u8>, x: f64, prec: u64, upper: bool) {
+pub fn push_e(mut out: Vec<u8>, x: f64, prec: u64, upper: bool, alt: bool) {
     if push_special(mut out, x, upper) { return }
     if std.f64.copysign(1.0, x) < 0.0 { out.push('-') }
     let a = x.abs()
-    let d = if a == 0.0 { Digits { text: std.Vec.filled(prec + 1, '0'), exp: 0 } } else { digits_of(a, prec + 1) }
-    out.push(d.text[0])
-    if prec > 0 {
+    if a == 0.0 {
+        out.push('0')
+        if prec > 0 || alt {
+            out.push('.')
+            for _ in 0..prec { out.push('0') }
+        }
+        push_exp(mut out, 0, upper)
+        return
+    }
+    let d = exact_sig(a, prec + 1)
+    out.push(d.digits[0])
+    if prec > 0 || alt {
         out.push('.')
-        out.push_bytes(d.text[1..prec + 1])
+        if prec > 0 { out.push_bytes(d.digits[1..prec + 1]) }
     }
     push_exp(mut out, d.exp, upper)
 }
 
 /// `%.<prec>f`
-pub fn push_f(mut out: Vec<u8>, x: f64, prec: u64, upper: bool) {
+pub fn push_f(mut out: Vec<u8>, x: f64, prec: u64, upper: bool, alt: bool) {
     if push_special(mut out, x, upper) { return }
     if std.f64.copysign(1.0, x) < 0.0 { out.push('-') }
-    out.push_bytes(std.text.fmt_f64_fixed_ties_even(x.abs(), prec))
+    let a = x.abs()
+    if a == 0.0 {
+        out.push('0')
+        if prec > 0 {
+            out.push('.')
+            for _ in 0..prec { out.push('0') }
+        } else if alt { out.push('.') }
+        return
+    }
+    let ex = exact_decimal(a)
+    let shift = ex.dec_exp + prec.to_i64()
+    let r = if shift >= 0 {
+        let digits = ex.digits.clone()
+        for _ in 0..shift.to_u64() { digits.push('0') }
+        digits
+    } else {
+        round_div_pow10(ex.digits, (-shift).to_u64())
+    }
+    let rl = r.len()
+    if prec == 0 {
+        out.push_bytes(r)
+        if alt { out.push('.') }
+    } else if rl <= prec {
+        out.push_bytes(b"0.")
+        for _ in 0..prec - rl { out.push('0') }
+        out.push_bytes(r)
+    } else {
+        out.push_bytes(r[0..rl - prec])
+        out.push('.')
+        out.push_bytes(r[rl - prec..rl])
+    }
 }
 
 pub fn push_int(mut out: Vec<u8>, n: i64) {

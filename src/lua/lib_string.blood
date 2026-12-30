@@ -63,8 +63,16 @@ fn Vm.string_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             let size = len.saturating_mul(n.to_u64())
             vm.heap.reserve(size)?
             vm.heap.work(size / 64)
-            let out: Vec<u8> = Vec.with_capacity(size)
-            for _ in 0..n { out.push_bytes(vm.heap.bytes(s)) }
+            let out: Vec<u8> = Vec.filled(size, 0u8)
+            let b = vm.heap.bytes(s)
+            let head: [u8] = out.slice_mut(0, len)
+            std.slice.copy_from(mut head, b)
+            let have = len
+            while have < size {
+                let add = std.num.min(have, size - have)
+                out.copy_within(have, 0, add)
+                have += add
+            }
             vm.ret(c, vm.heap.str_move(move out)?)
         },
         // sub
@@ -73,7 +81,7 @@ fn Vm.string_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             let j = std.num.min(position_in(vm.opt_int(c, 3, -1)?, len), len.to_i64())
             if i > j { return vm.ret(c, .Str(vm.heap.intern(""))) }
             if i == 1 && j == len.to_i64() { return vm.ret(c, .Str(s)) }
-            let part = vm.heap.bytes(s)[i.to_u64() - 1..j.to_u64()].to_vec()
+            let part = copy_bytes(vm.heap.bytes(s)[i.to_u64() - 1..j.to_u64()])
             vm.ret(c, vm.heap.str_move(move part)?)
         },
     }
@@ -92,13 +100,13 @@ fn position_in(i: i64, len: u64) -> i64 {
 fn Vm.capture(mut vm: Vm, m: Match, s: u32, i: u64, a: u64, b: u64) -> Value fails { Raise } {
     if i >= m.level {
         if i > 0 { fail vm.heap.fail("invalid capture index") }
-        let whole = vm.heap.bytes(s)[a..b].to_vec()
+        let whole = copy_bytes(vm.heap.bytes(s)[a..b])
         return vm.heap.str_move(move whole)?
     }
     let cap = m.caps[i]
     if cap.len == POSITION { return .Num((cap.from + 1).to_f64()) }
     if cap.len == OPEN { fail vm.heap.fail("unfinished capture") }
-    let part = vm.heap.bytes(s)[cap.from..cap.from + cap.len].to_vec()
+    let part = copy_bytes(vm.heap.bytes(s)[cap.from..cap.from + cap.len])
     vm.heap.str_move(move part)?
 }
 
@@ -192,6 +200,7 @@ fn Vm.string_gsub(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
     let with = vm.str_arg(c, 3)?
     let most = vm.opt_int(c, 4, len.to_i64() + 1)?
     let out: Vec<u8> = []
+    vm.heap.reserve(len + 64)?
     let anchor = peek(vm.heap.bytes(p), 0) == '^'
     let m = Match.new()
     let i: u64 = 0
@@ -206,13 +215,17 @@ fn Vm.string_gsub(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
             vm.put_replacement(mut out, m, s, with, i, e)?
         }
         if e != FAILED && e > i { i = e } else if i < len {
+            vm.heap.reserve(out.len() + 1)?
             out.push(vm.heap.bytes(s)[i])
             i += 1
         } else { break }
         if anchor { break }
     }
     vm.check_match(mut m)?
-    if i < len { out.push_bytes(vm.heap.bytes(s)[i..len]) }
+    if i < len {
+        vm.heap.reserve(out.len() + len - i)?
+        out.push_bytes(vm.heap.bytes(s)[i..len])
+    }
     vm.stack[c.at] = vm.heap.str_move(move out)?
     vm.stack[c.at + 1] = .Num(n.to_f64())
     .Ret(2)
@@ -266,19 +279,33 @@ fn Vm.gsub_step(mut vm: Vm, f: Frame, first: Value) -> Did fails { Raise } {
             waiting = false
             let e = vm.jobs[j].end
             match v {
-                .Nil => vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..e]),
-                .Bool(b) if !b => vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..e]),
+                .Nil => {
+                    let n = e - i
+                    vm.job_charge(n)?
+                    vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..e])
+                },
+                .Bool(b) if !b => {
+                    let n = e - i
+                    vm.job_charge(n)?
+                    vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..e])
+                },
                 .Str(t) => {
-                    vm.heap.reserve(vm.jobs[j].text.len() + vm.heap.bytes(t).len())?
+                    let n = vm.heap.bytes(t).len()
+                    vm.job_charge(n)?
                     vm.jobs[j].text.push_bytes(vm.heap.bytes(t))
                 },
-                .Num(x) => push_number(mut vm.jobs[j].text, x),
+                .Num(x) => {
+                    let before = vm.jobs[j].text.len()
+                    push_number(mut vm.jobs[j].text, x)
+                    vm.job_charge(vm.jobs[j].text.len() - before)?
+                },
                 _ => {
                     let kind = type_name(v)
                     fail vm.heap.fail("invalid replacement value (a $kind)")
                 },
             }
             if e > i { i = e } else if i < len {
+                vm.job_charge(1)?
                 vm.jobs[j].text.push(vm.heap.bytes(s)[i])
                 i += 1
             } else { break }
@@ -291,6 +318,7 @@ fn Vm.gsub_step(mut vm: Vm, f: Frame, first: Value) -> Did fails { Raise } {
         vm.check_match(mut m)?
         if e == FAILED {
             if i >= len { break }
+            vm.job_charge(1)?
             vm.jobs[j].text.push(vm.heap.bytes(s)[i])
             i += 1
             if anchor { break }
@@ -325,7 +353,14 @@ fn Vm.gsub_step(mut vm: Vm, f: Frame, first: Value) -> Did fails { Raise } {
         }
         waiting = true
     }
-    if i < len { vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..len]) }
+    if i < len {
+        let n = len - i
+        vm.job_charge(n)?
+        vm.jobs[j].text.push_bytes(vm.heap.bytes(s)[i..len])
+    }
+    let cost = vm.jobs[j].cost
+    vm.jobs[j].cost = 0
+    vm.heap.untemp(cost)
     let text = std.mem.take(mut vm.jobs[j].text)
     vm.stack[base] = vm.heap.str_move(move text)?
     vm.stack[base + 1] = .Num(vm.jobs[j].count.to_f64())
@@ -456,9 +491,9 @@ fn Vm.string_format(mut vm: Vm, c: Args, f: u32) -> Did fails { Raise } {
                 let body: Vec<u8> = []
                 let a = v.abs()
                 match kind {
-                    'f' => push_f(mut body, a, prec, false),
+                    'f' => push_f(mut body, a, prec, false, sp.alt),
                     'g' | 'G' => push_g(mut body, a, prec, kind == 'G', sp.alt),
-                    _ => push_e(mut body, a, prec, kind == 'E'),
+                    _ => push_e(mut body, a, prec, kind == 'E', sp.alt),
                 }
                 let neg = std.f64.copysign(1.0, v) < 0.0
                 put_padded(mut out, sp, sign_of(neg, sp), body, sp.zero && v - v == 0.0)

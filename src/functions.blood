@@ -12,6 +12,7 @@ struct Head {
 fn head_of(code: [u8]) -> Option<Head> {
     let end = std.bytes.find_byte(code, 0, code.len(), '\n')
     if end == code.len() { return .None }
+    for i in 0..end { if code[i] == 0 { return .None } }
     let .Some(words) = pulse.config.words(code[0..end]) else { return .None }
     .Some(Head { end, words })
 }

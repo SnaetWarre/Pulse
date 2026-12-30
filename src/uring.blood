@@ -175,7 +175,9 @@ priv fn serve_uring(
             if finished(conns[idx]) {
                 leave(mut ctx, mut conns[idx])
                 close_raw(fd)
+                let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
                 conns[idx] = conn_dead()
+                if big { let _ = std.mem.trim_heap() }
                 client_count -= 1
             }
         }

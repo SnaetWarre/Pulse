@@ -93,6 +93,9 @@ fn peek(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
 /// A message with the chunk, the line and, unless it is empty, the text it is about.
 @cold
 fn Lexer.fail(lx: Lexer, mut h: Heap, msg: str, near: [u8]) -> Raise {
+    let need = h.bytes(lx.source).len() + msg.len + near.len + 64
+    let ok = try { h.temp(need)?; true } catch { Raise {} => false }
+    if !ok { return Raise {} }
     let out: Vec<u8> = []
     out.push_bytes(h.bytes(lx.source))
     out.push(':')
@@ -104,7 +107,10 @@ fn Lexer.fail(lx: Lexer, mut h: Heap, msg: str, near: [u8]) -> Raise {
         out.push_bytes(near)
         out.push('\'')
     }
-    h.throw(.Str(h.intern(out)))
+    let made: Option<u32> = try { .Some(h.intern_limited(out)?) } catch { Raise {} => .None }
+    h.untemp(need)
+    let .Some(id) = made else { return Raise {} }
+    h.throw(.Str(id))
 }
 
 fn Lexer.newline(mut lx: Lexer, s: [u8]) {
@@ -177,9 +183,16 @@ fn Lexer.next(mut lx: Lexer, mut h: Heap, s: [u8]) -> Token fails { Raise } {
                 }
                 let (a, b) = lx.long_text(mut h, s, level.to_u64(), false)?
                 lx.lexeme.clear()
+                h.reserve(lx.at - from)?
                 lx.lexeme.push_bytes(s[from..lx.at])
-                let id = if has_cr(s[a..b]) { h.str(one_newline(s[a..b]))? } else { h.str(s[a..b])? }
-                return text_token(id, from, lx.at)
+                let cost = lx.lexeme.len()
+                h.temp(cost)?
+                let made: Option<Value> = try {
+                    .Some(if has_cr(s[a..b]) { h.str(one_newline(s[a..b]))? } else { h.str(s[a..b])? })
+                } catch { Raise {} => .None }
+                h.untemp(cost)
+                let .Some(v) = made else { fail Raise {} }
+                return text_token(v, from, lx.at)
             },
             '"' | '\'' => return lx.quoted(mut h, s)?,
             '=' => return lx.pair(s, .Equal),
@@ -203,7 +216,7 @@ fn Lexer.next(mut lx: Lexer, mut h: Heap, s: [u8]) -> Token fails { Raise } {
                 let word: [u8] = s[from..lx.at]
                 let k = keyword(word)
                 if k != .Name { return token(k, from, lx.at) }
-                return Token { tok: .Name, text: h.intern(word), num: 0.0, from, to: lx.at }
+                return Token { tok: .Name, text: h.intern_limited(word)?, num: 0.0, from, to: lx.at }
             },
         }
     }
@@ -273,6 +286,7 @@ fn Lexer.quoted(mut lx: Lexer, mut h: Heap, s: [u8]) -> Token fails { Raise } {
         if c == '\n' || c == '\r' { fail lx.fail(mut h, "unfinished string", lx.lexeme) }
         lx.at += 1
         if c != '\\' {
+            h.reserve(lx.lexeme.len() + 1)?
             lx.lexeme.push(c)
             continue
         }
@@ -299,7 +313,11 @@ fn Lexer.quoted(mut lx: Lexer, mut h: Heap, s: [u8]) -> Token fails { Raise } {
         lx.lexeme.push(match e { 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => e })
     }
     lx.at += 1
-    let id = h.str(lx.lexeme.view_of()[1..lx.lexeme.len()])?
+    let cost = lx.lexeme.len()
+    h.temp(cost)?
+    let made: Option<Value> = try { .Some(h.str(lx.lexeme.view_of()[1..lx.lexeme.len()])?) } catch { Raise {} => .None }
+    h.untemp(cost)
+    let .Some(v) = made else { fail Raise {} }
     lx.lexeme.push(quote)
-    text_token(id, from, lx.at)
+    text_token(v, from, lx.at)
 }

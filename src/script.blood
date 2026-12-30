@@ -73,6 +73,8 @@ struct Run {
     oom: bool = false
     /// It ran a command that writes, so it can't be stopped halfway.
     wrote: bool = false
+    /// CPU seconds before this running part, for os.clock.
+    cpu_base: f64 = 0.0
     /// Its writes go to the append-only file.
     logged: bool = true
     function: bool = false
@@ -200,6 +202,10 @@ fn Engine.new(seed: u64) -> Engine fails { pulse.lua.Raise } {
         ("sha1hex", SHA1HEX), ("log", LOG), ("setresp", SETRESP), ("set_repl", SET_REPL), ("acl_check_cmd", ACL_CHECK_CMD)]
     let redis = redis_table(mut vm, common, ALL_NUMBERS)?
     let lib_globals = vm.new_globals(redis, false)?
+    // Redis functions don't see the script error handler, only EVAL scripts do.
+    if vm.heap.lookup("__redis__err__handler") is .Str(key) {
+        let _ = vm.heap.replace(lib_globals, .Str(key), .Nil)
+    }
     let _ = vm.pin(.Table(lib_globals))
     let early = redis_table(mut vm, [("log", LOG), ("register_function", REGISTER_FUNCTION)], LEVELS)?
     vm.strict(early)
@@ -230,7 +236,12 @@ pub fn take(mut ctx: pulse.ctx.Ctx) -> Option<Engine> {
     if ctx.scripts.engine.len() == 0 {
         let seed = ctx.rand()
         let made: Option<Engine> = try { .Some(Engine.new(seed)?) } catch { pulse.lua.Raise {} => .None }
-        return made
+        if made is .Some(e) {
+            let eng = e
+            eng.vm.gc_stress = ctx.lua_gc_stress
+            return .Some(eng)
+        }
+        return .None
     }
     ctx.scripts.engine.try_remove(0)
 }
@@ -260,7 +271,9 @@ fn begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut e: Engine, flags: u
     e.ses.tracking = ses.tracking
     e.ses.in_exec = true
     e.ses.script = true
-    e.vm.clock = e.run.began_ns.to_f64() / 1000000000.0
+    e.vm.clock = (ctx.process.main.user + ctx.process.main.sys).to_f64() / 1_000_000.0
+    e.run.cpu_base = e.vm.clock
+    e.run.began_ns = std.perf.now_ns()
     e.vm.heap.fuel = pulse.lua.SLICE
 }
 
@@ -357,7 +370,7 @@ fn go(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine, until: u64
             .Host { id, args } => next = host(mut ctx, mut eng, id, args),
             .Tick => {
                 let now = std.perf.now_ns()
-                eng.vm.clock = now.to_f64() / 1000000000.0
+                eng.vm.clock = eng.run.cpu_base + now.saturating_sub(eng.run.began_ns).to_f64() / 1_000_000_000.0
                 if now >= until {
                     suspend(mut ctx, ses, move eng)
                     return false
@@ -407,12 +420,14 @@ fn end(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
         let _ = eng.vm.heap.replace(eng.globals, .Str(eng.words.keys), .Nil)
         let _ = eng.vm.heap.replace(eng.globals, .Str(eng.words.argv), .Nil)
     }
+    let big = eng.vm.heap.short || eng.vm.heap.used > 16 * KEEP || eng.reply.cap() > 16 * KEEP
     eng.vm.stop()
     // Don't keep much garbage until the next script.
     let much = std.num.max(eng.vm.heap.kept * 2, 16 * KEEP)
     if eng.vm.heap.short || eng.vm.heap.used > much { eng.vm.clean() }
     if eng.args.cap() > KEEP { eng.args = std.bytes.Bytes.new() }
     if eng.reply.cap() > KEEP { eng.reply = std.bytes.Bytes.new() }
+    if big { let _ = std.mem.trim_heap() }
     ctx.scripts.kill = false
     if ctx.scripts.command.len() > 0 { ctx.scripts.command = [] }
     put(mut ctx, move eng)

@@ -30,6 +30,11 @@ pub fn Vm.new_globals(mut vm: Vm, redis: u32, bare: bool) -> u32 fails { Raise }
     g
 }
 
+/// Tables and metatables that outlive one script and are shared by every user: the globals
+/// tables and every library table, the string metatable and its `string` table, `_G`, the
+/// metatable that reports missing globals, the `redis` tables and the cjson array metatable.
+/// Each is sealed when made: `Vm.seal` walks from the base globals and the string metatable,
+/// `redis_table` seals its own table, and `fill_json` seals the cjson array metatable.
 pub fn Vm.seal_table(mut vm: Vm, t: u32) { vm.heap.tables[t.to_u64()].readonly = true }
 
 /// The metatable of `t` from now on makes reading a missing field an error.
@@ -61,7 +66,7 @@ pub fn Vm.keep(mut vm: Vm, text: str) -> u32 {
 /// A value in the text of an error.
 pub fn Vm.text_of(vm: Vm, v: Value) -> Vec<u8> {
     match v {
-        .Str(s) => vm.heap.bytes(s).to_vec(),
+        .Str(s) => vm.heap.bytes_owned(s),
         .Num(x) => {
             let b: Vec<u8> = []
             push_number(mut b, x)

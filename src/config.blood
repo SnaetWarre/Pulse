@@ -529,6 +529,8 @@ pub struct Start {
     pub aof: Option<str> = .None
     /// Use epoll even if io_uring works.
     pub epoll: bool = false
+    /// Collect Lua garbage before every instruction and native call, for tests.
+    pub gc_stress: bool = false
     /// The configuration file.
     pub file: str = ""
     /// Read more of it from the standard input.

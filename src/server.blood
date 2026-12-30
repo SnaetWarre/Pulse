@@ -147,6 +147,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     let start_ms = std.sys.Clock.wall().ns / 1_000_000
     let ctx = pulse.ctx.Ctx.new(move db, start_ms)
     if ctx.db.loaded.try_pop() is .Some(s) { ctx.scripts = move s }
+    ctx.lua_gc_stress = cfg.gc_stress
     ctx.aof_on = cfg.aof is .Some(_)
     if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
     ctx.process = pulse.process.Facts.read()
@@ -299,7 +300,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
                     leave(mut ctx, mut conns[idx])
                     close_registered(mut poll, fd)
                     closed_batch.push(fd)
+                    let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
                     conns[idx] = conn_dead()
+                    if big { let _ = std.mem.trim_heap() }
                     client_count -= 1
                 }
             }
@@ -336,7 +339,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
                 leave(mut ctx, mut conns[idx])
                 close_registered(mut poll, fd)
                 closed_batch.push(fd)
+                let big = conns[idx].outbox.cap() > 16 * 1_048_576 || conns[idx].inbox.cap() > 16 * 1_048_576
                 conns[idx] = conn_dead()
+                if big { let _ = std.mem.trim_heap() }
                 client_count -= 1
             }
         }
@@ -1234,6 +1239,8 @@ priv fn drop_client(mut c: Conn) {
     c.dropped = true
     c.closing = true
     c.paused = false
+    let big = c.outbox.cap() > 16 * 1_048_576 || c.inbox.cap() > 16 * 1_048_576
     c.outbox = std.bytes.Bytes.new()
     c.out_at = 0
+    if big { let _ = std.mem.trim_heap() }
 }

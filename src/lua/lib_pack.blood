@@ -42,23 +42,30 @@ fn Vm.msgpack_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
     vm.heap.work((len - from.to_u64()) / 8)
     let at = from.to_u64()
     let values: Vec<Value> = []
-    while at < len && values.len().to_i64() < limit {
-        if values.len() > 7_900 {
-            fail vm.heap.fail("stack overflow (too many return values at once; use unpack_one or unpack_limit instead.)")
+    let extra: u64 = UNPACK_DEPTH * 48 + 8_000 * 16
+    vm.heap.temp(extra)?
+    let done: Option<u64> = try {
+        while at < len && values.len().to_i64() < limit {
+            if values.len() > 7_900 {
+                fail vm.heap.fail("stack overflow (too many return values at once; use unpack_one or unpack_limit instead.)")
+            }
+            values.push(vm.unpack_value(s, mut at)?)
         }
-        values.push(vm.unpack_value(s, mut at)?)
-    }
-    vm.room(c.at + values.len() + 1)?
-    let j = c.at
-    if !all {
-        vm.stack[j] = .Num(if at < len { at.to_f64() } else { -1.0 })
-        j += 1
-    }
-    for v in values {
-        vm.stack[j] = v
-        j += 1
-    }
-    .Ret(j - c.at)
+        vm.room(c.at + values.len() + 1)?
+        let j = c.at
+        if !all {
+            vm.stack[j] = .Num(if at < len { at.to_f64() } else { -1.0 })
+            j += 1
+        }
+        for v in values {
+            vm.stack[j] = v
+            j += 1
+        }
+        .Some(j - c.at)
+    } catch { Raise {} => .None }
+    vm.heap.untemp(extra)
+    let .Some(n) = done else { fail Raise {} }
+    .Ret(n)
 }
 
 fn Vm.pack_value(mut vm: Vm, mut out: Vec<u8>, v: Value, depth: u32) fails { Raise } {
@@ -221,7 +228,8 @@ fn Vm.unpack_value(mut vm: Vm, s: u32, mut at: u64) -> Value fails { Raise } {
         }
         if text != std.u64.MAX {
             if vm.heap.bytes(s).len() - at < text { fail vm.heap.fail("Missing bytes in input.") }
-            let part = vm.heap.bytes(s)[at..at + text].to_vec()
+            vm.heap.reserve(text + 64)?
+            let part = copy_bytes(vm.heap.bytes(s)[at..at + text])
             at += text
             v = vm.heap.str_move(move part)?
         }
@@ -442,14 +450,14 @@ fn Vm.struct_unpack(mut vm: Vm, c: Args, s: u32) -> Did fails { Raise } {
                     if n < 0 || n.to_u64() > len - at { fail vm.bad_arg(c, 2, "data string too short") }
                     end = at + n.to_u64()
                 }
-                let part = vm.heap.bytes(d)[at..end].to_vec()
+                let part = copy_bytes(vm.heap.bytes(d)[at..end])
                 values.push(vm.heap.str_move(move part)?)
             },
             's' => {
                 end = at
                 while end < len && vm.heap.bytes(d)[end] != 0 { end += 1 }
                 if end == len { fail vm.heap.fail("unfinished string in data") }
-                let part = vm.heap.bytes(d)[at..end].to_vec()
+                let part = copy_bytes(vm.heap.bytes(d)[at..end])
                 values.push(vm.heap.str_move(move part)?)
                 end += 1
             },

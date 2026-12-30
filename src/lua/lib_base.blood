@@ -12,12 +12,45 @@ pub struct Job {
     limit: u64 = 0
     /// The first step has no result to look at.
     begun: bool = false
+    /// Temporary bytes this job holds, charged to the heap limit.
+    cost: u64 = 0
+    /// In-place heap sort state.
+    sort_size: u64 = 0
+    sort_i: u64 = 0
+    sort_build: u64 = 0
+    sort_end: u64 = 0
+    sort_child: u64 = 0
+    /// 0 build the heap, 1 take the largest off it.
+    sort_phase: u8 = 0
+    /// 0 look for children, 1 comparing two children, 2 comparing a parent with the larger
+    /// child, 3 a sift is done.
+    sort_stage: u8 = 0
+    /// The next result is from the yielding function, not a comparison.
+    sort_yield: bool = false
+}
+
+/// Drops the innermost job and gives its temporary memory back.
+fn Vm.drop_job(mut vm: Vm) {
+    if vm.jobs.try_pop() is .Some(j) { vm.heap.untemp(j.cost) }
+}
+
+/// Charges temporary bytes a job holds, to be given back when the job ends.
+fn Vm.job_charge(mut vm: Vm, n: u64) fails { Raise } {
+    if n == 0 { return }
+    vm.heap.temp(n)?
+    let j = vm.jobs.len() - 1
+    vm.jobs[j].cost += n
 }
 
 /// Starts such a function: pushes its frame and its job. `begin_job` runs the first step.
 fn Vm.push_job(mut vm: Vm, kind: Kind, c: Args, move job: Job, x: u32) -> Frame fails { Raise } {
+    let cost = job.cost
     let f = Frame { kind, base: c.at.to_u32(), at: c.at.to_u32(), want: c.want, x }
-    vm.wait(f)?
+    let ready = try { vm.wait(f)?; true } catch { Raise {} => false }
+    if !ready {
+        vm.heap.untemp(cost)
+        fail Raise {}
+    }
     vm.jobs.push(move job)
     f
 }
@@ -26,7 +59,7 @@ fn Vm.push_job(mut vm: Vm, kind: Kind, c: Args, move job: Job, x: u32) -> Frame 
 fn Vm.after_first(mut vm: Vm, step: Did) -> Did {
     if step is .Ret(_) {
         let _ = vm.pop()
-        vm.jobs.truncate(vm.jobs.len() - 1)
+        vm.drop_job()
     }
     step
 }
@@ -64,11 +97,11 @@ fn chunk_name(name: [u8]) -> Vec<u8> {
 const MAX_CHUNK_NAME: u64 = 63
 
 /// Compiles for `load` and `loadstring`: a function, or nil and the message.
-fn Vm.load_text(mut vm: Vm, c: Args, src: Vec<u8>, name: Vec<u8>) -> Did fails { Raise } {
+fn Vm.load_text(mut vm: Vm, c: Args, src: [u8], name: u32) -> Did fails { Raise } {
     vm.heap.work(src.len() * 4)
-    let source = vm.heap.intern(chunk_name(name))
-    let chunk = vm.heap.intern(name)
-    let r: Option<u32> = try { .Some(compile(mut vm.heap, mut vm.protos, src, source, chunk)?) } catch { Raise {} => .None }
+    let shown = chunk_name(vm.heap.bytes(name))
+    let source = vm.heap.intern(shown)
+    let r: Option<u32> = try { .Some(compile(mut vm.heap, mut vm.protos, src, source, name)?) } catch { Raise {} => .None }
     if r is .Some(proto) { return vm.ret(c, .Func(vm.heap.closure(proto, [])?)) }
     vm.stack[c.at + 1] = vm.heap.err
     vm.stack[c.at] = .Nil
@@ -83,12 +116,13 @@ fn Vm.load_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
     if vm.jobs[j].begun {
         if v is .Str(s) {
             more = vm.heap.bytes(s).len() > 0
-            vm.heap.reserve(vm.jobs[j].text.len() + vm.heap.bytes(s).len())?
+            vm.job_charge(vm.heap.bytes(s).len())?
             vm.jobs[j].text.push_bytes(vm.heap.bytes(s))
         } else if v is .Num(x) {
             more = true
+            let before = vm.jobs[j].text.len()
             push_number(mut vm.jobs[j].text, x)
-            vm.heap.reserve(vm.jobs[j].text.len())?
+            vm.job_charge(vm.jobs[j].text.len() - before)?
         } else if !(v is .Nil) {
             vm.stack[base] = .Nil
             vm.stack[base + 1] = vm.heap.str("reader function must return a string")?
@@ -100,8 +134,8 @@ fn Vm.load_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
     }
     if !more {
         let text = std.mem.take(mut vm.jobs[j].text)
-        let name: Vec<u8> = if vm.stack[base + 2] is .Str(s) { vm.heap.bytes(s).to_vec() } else { std.bytes.of_str("=(load)") }
-        return vm.load_text(Args { at: base, n: 2, want: 0 }, text, name)?
+        let name = if vm.stack[base + 2] is .Str(s) { s } else { vm.heap.intern("=(load)") }
+        return vm.load_text(Args { at: base, n: 2, want: 0 }, text.view_of(), name)?
     }
     vm.stack[base + 3] = vm.stack[base + 1]
     .Call(Args { at: base + 3, n: 0, want: 2 })
@@ -173,9 +207,14 @@ fn Vm.base_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             let v = vm.arg(c, 1)
             if level > 0 && (v is .Str(_) || v is .Num(_)) {
                 let s = vm.str_arg(c, 1)?
+                let msg_len = vm.heap.bytes(s).len()
                 let text = vm.position(level.to_u64())
+                vm.heap.temp(text.len() + msg_len)?
                 text.push_bytes(vm.heap.bytes(s))
-                v = .Str(vm.heap.intern(text))
+                let made: Option<u32> = try { .Some(vm.heap.intern_limited(text)?) } catch { Raise {} => .None }
+                vm.heap.untemp(text.len())
+                let .Some(msg_id) = made else { fail Raise {} }
+                v = .Str(msg_id)
             }
             fail vm.heap.throw(v)
         },
@@ -208,7 +247,12 @@ fn Vm.base_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
         7 => {
             let s = vm.str_arg(c, 1)?
             let name = if vm.arg(c, 2) is .Nil { s } else { vm.str_arg(c, 2)? }
-            vm.load_text(c, vm.heap.bytes(s).to_vec(), vm.heap.bytes(name).to_vec())?
+            let src = vm.heap.bytes_owned(s)
+            vm.heap.temp(src.len())?
+            let done: Option<Did> = try { .Some(vm.load_text(c, src, name)?) } catch { Raise {} => .None }
+            vm.heap.untemp(src.len())
+            let .Some(did) = done else { fail Raise {} }
+            did
         },
         8 => vm.next_entry(c)?,
         // pairs
@@ -298,10 +342,11 @@ fn Vm.base_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
         // unpack
         19 => {
             let t = vm.table_arg(c, 1)?
-            let i = vm.opt_int(c, 2, 1)?
-            let e = if vm.arg(c, 3) is .Nil { vm.heap.length(t).to_i64() } else { vm.int_arg(c, 3)? }
+            let i = vm.opt_int(c, 2, 1)?.to_i32().to_i64()
+            let e = if vm.arg(c, 3) is .Nil { vm.heap.length(t).to_i64() } else { vm.int_arg(c, 3)?.to_i32().to_i64() }
             if i > e { return .Ret(0) }
-            let n = e.saturating_sub(i)
+            // The reference has 32-bit ints here, so a difference past 2^31-1 wraps.
+            let n = (e - i).to_i32().to_i64()
             if n < 0 || n >= MAX_UNPACK { fail vm.heap.fail("too many results to unpack") }
             vm.room(c.at + n.to_u64() + 1)?
             vm.heap.work(n.to_u64() / 4)
@@ -309,13 +354,25 @@ fn Vm.base_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
             .Ret(n.to_u64() + 1)
         },
         // xpcall
-        _ => {
+        20 => {
             let _ = vm.some_arg(c, 2)?
             let f = vm.arg(c, 1)
             vm.stack[c.at] = vm.arg(c, 2)
             vm.stack[c.at + 1] = f
             vm.wait(Frame { kind: .Xpcall, base: c.at.to_u32(), at: c.at.to_u32(), want: c.want })?
             .Call(Args { at: c.at + 1, n: 0, want: 0 })
+        },
+        // __redis__err__handler
+        _ => {
+            let v = vm.arg(c, 1)
+            if v is .Table(_) { return vm.ret(c, v) }
+            let text = vm.show(v)?
+            let .Str(text_id) = text else { return vm.ret(c, text) }
+            let out: Vec<u8> = b"ERR ".to_vec()
+            out.push_bytes(vm.heap.bytes(text_id))
+            let t = vm.heap.table(0, 0)?
+            vm.heap.set_str(t, "err", vm.heap.str_move(move out)?)?
+            vm.ret(c, .Table(t))
         },
     }
 }

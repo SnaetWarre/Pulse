@@ -898,3 +898,53 @@ EVAL "return redis.call('bzmpop',0,1,'missing','z','MIN')" 0
 XADD s 1-1 f v
 EVAL "return redis.call('xread','block',0,'streams','s','0')" 0
 EVAL "return redis.call('xread','block',100,'streams','s','$')" 0
+
+# GC keeps values captured in upvalue cells alive, and read-only shared tables stay read-only.
+EVAL "local t={x=1} local function f() return t end collectgarbage('collect') return t.x" 0
+EVAL "local g=function() return 7 end local function f() return g() end collectgarbage('collect') return f()" 0
+EVAL "local o={} local function f() return o end for i=1,20000 do local x=tostring(i) end return #o" 0
+EVAL "local t={x=1} local function f() return t end local a={} for i=1,20000 do a[i]={i} end return t.x" 0
+EVAL "cjson.decode_array_with_array_mt(true) local a=cjson.decode('[1]') local mt=getmetatable(a) local ok,e=pcall(function() mt.__index=function() end end) return {ok,tostring(e)}" 0
+EVAL "cjson.decode_array_with_array_mt(true) local a=cjson.decode('[1]') local mt=getmetatable(a) local ok,e=pcall(function() mt.marker='LEAK' end) return {ok,tostring(e)}" 0
+EVAL "cjson.decode_array_with_array_mt(true) local a=cjson.decode('[1]') return tostring(getmetatable(a).marker)" 0
+EVAL "cjson.decode_array_with_array_mt(false) local a=cjson.decode('[1]') return tostring(getmetatable(a))" 0
+
+# Exact floating point formatting, NaN formatting and signs.
+EVAL "return {string.format('%.19e',1), string.format('%.20f',2^53), string.format('%.30g',1.2345), string.format('%#.0f',2), string.format('%#.0G',1e-7), string.format('%.99e',2^53)}" 0
+EVAL "return {string.format('%x',0/0), string.format('%X',0/0), string.format('%o',0/0), string.format('%u',0/0)}" 0
+EVAL "return {tostring(math.atan('NaN')), tostring(math.sin('NaN')), tostring(math.floor('NaN')), tostring(math.log10(-1)), tostring(math.sqrt(-1))}" 0
+
+# cjson nesting stops at the reference's stack depth, whatever the settings say.
+EVAL "cjson.decode_max_depth(200000) local ok,r=pcall(cjson.decode,string.rep('[',7998)..string.rep(']',7998)) return {ok,type(r)}" 0
+EVAL "cjson.decode_max_depth(200000) local ok,r=pcall(cjson.decode,string.rep('[',7999)..string.rep(']',7999)) return {ok,type(r),tostring(r)}" 0
+EVAL "cjson.decode_max_depth(200000) local ok,r=pcall(cjson.decode,string.rep('[',8000)..string.rep(']',8000)) return {ok,type(r),tostring(r)}" 0
+EVAL "cjson.encode_max_depth(200000) local t={} for i=1,7996 do t={t} end local ok,r=pcall(cjson.encode,t) return {ok,type(r),ok and #r or tostring(r)}" 0
+EVAL "cjson.encode_max_depth(200000) local t={} for i=1,7998 do t={t} end local ok,r=pcall(cjson.encode,t) return {ok,type(r),tostring(r)}" 0
+
+# Values and errors in the base library and coroutines.
+EVAL "return type(__redis__err__handler)" 0
+EVAL "local e=__redis__err__handler() return {type(e),tostring(e.err)}" 0
+EVAL "return select('#', __redis__err__handler())" 0
+EVAL "local e=__redis__err__handler('x') return {type(e),tostring(e.err)}" 0
+EVAL "local e=__redis__err__handler(123) return {type(e),tostring(e.err)}" 0
+EVAL "local t={err='x'} return __redis__err__handler(t)==t, tostring(__redis__err__handler(t).err)" 0
+EVAL "local t=setmetatable({},{__index={err='E x'}}) local e=__redis__err__handler(t) return {e==t,tostring(e.err)}" 0
+EVAL "local ok,r=pcall(unpack,{},-2^31,2^31) return {ok,r}" 0
+EVAL "local ok,r=pcall(unpack,{1,2},-2^31+1,2^31) return {ok,r}" 0
+EVAL "local co co=coroutine.create(function() return coroutine.resume(co) end) return {coroutine.resume(co)}" 0
+EVAL "local co co=coroutine.create(function() local co2=coroutine.create(function() return coroutine.resume(co) end) return coroutine.resume(co2) end) return {coroutine.resume(co)}" 0
+EVAL "return {math.random(2^32,2^32+10), math.random(2^32+5,2^32+10)}" 0
+
+# NUL bytes in shebangs and metadata.
+EVAL "#!lua\x00\nreturn 1" 0
+EVAL "#!lua flags=no-writes\x00\nreturn 1" 0
+EVAL "#!lua fla\x00gs=no-writes\nreturn 1" 0
+FUNCTION LOAD "#!lua name=a\x00\nredis.register_function('f',function() end)"
+FUNCTION LOAD "#!lua\x00 name=a\nredis.register_function('f',function() end)"
+FUNCTION LOAD "#!lua name=a\nredis.register_function('f',function() end)\x00"
+
+# Nested sorting reaches the reference's C stack limit.
+EVAL "local t={3,2,1} local d=0 local function c(a,b) d=d+1 if d<198 then table.sort(t,c) end return a<b end local ok,e=pcall(table.sort,t,c) return {ok,tostring(e)}" 0
+EVAL "local t={3,2,1} local d=0 local function c(a,b) d=d+1 if d<250 then table.sort(t,c) end return a<b end local ok,e=pcall(table.sort,t,c) return {ok,tostring(e)}" 0
+EVAL "local t={} for i=1,2000 do t[i]=(i*7919)%2000 end table.sort(t) return {t[1],t[1000],t[2000]}" 0
+EVAL "local t={} for i=1,2000 do t[i]=(i*7919)%2000 end table.sort(t,function(a,b) return a>b end) return {t[1],t[1000],t[2000]}" 0
