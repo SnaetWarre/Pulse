@@ -10925,8 +10925,9 @@ def cluster_stage1_routing(ctx):
     raw, _ = d.command("GET", "bar")
     assert raw == f"-MOVED 5061 127.0.0.1:{cports[0]}\r\n".encode(), raw
     assert d.command("READONLY")[0] == b"+OK\r\n"
+    _cluster2_wait(lambda: d.command("GET", "bar")[0] == reply_bulk(b"v1"), 5, "replica read after READONLY")
     raw, _ = d.command("GET", "bar")
-    assert raw == b"$-1\r\n", raw
+    assert raw == reply_bulk(b"v1"), raw
     raw, _ = d.command("SET", "bar", "x")
     assert raw == f"-MOVED 5061 127.0.0.1:{cports[0]}\r\n".encode(), raw
     assert d.command("READWRITE")[0] == b"+OK\r\n"

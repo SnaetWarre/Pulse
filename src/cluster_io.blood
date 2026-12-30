@@ -2036,8 +2036,9 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
     }
     compact_links(mut ctx)
     // Local failure detection.
-    let force_beat = ctx.cluster_io.beat_now
+    let was_beat_now = ctx.cluster_io.beat_now
     ctx.cluster_io.beat_now = false
+    let force_beat = was_beat_now
     for i in 1..ctx.cluster.nodes.len() {
         let n = ctx.cluster.nodes[i].clone()
         if (n.flags & pulse.cluster.HANDSHAKE) != 0 || n.id.len != 40 { continue }
@@ -2082,6 +2083,7 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
     if force_beat || now - ctx.cluster_io.last_beat_ms >= interval {
         ctx.cluster_io.last_beat_ms = now
         let self_id = ctx.cluster.nodes[0].id.clone()
+        let sent_any = ctx.cluster.nodes.len() <= 1
         let i: u64 = 1
         while i < ctx.cluster.nodes.len() {
             let n = ctx.cluster.nodes[i].clone()
@@ -2099,9 +2101,21 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
                     if queue_link(mut ctx, j, data, 0u16) { sent = true; break }
                 }
             }
-            if sent { ctx.cluster.nodes[i].ping_sent = now }
+            if !sent {
+                for j in 0..ctx.cluster_io.links.len() {
+                    let l = ctx.cluster_io.links[j]
+                    if l.fd >= 0 && !l.connecting && !l.remove && l.peer == n.id {
+                        if queue_link(mut ctx, j, data, 0u16) { sent = true; break }
+                    }
+                }
+            }
+            if sent {
+                ctx.cluster.nodes[i].ping_sent = now
+                sent_any = true
+            }
             i += 1
         }
+        if was_beat_now && !sent_any { ctx.cluster_io.beat_now = true }
     }
     reconcile_links(mut ctx, now)
     flush(mut ctx, now)
