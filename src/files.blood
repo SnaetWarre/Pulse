@@ -54,7 +54,7 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
             .RewriteConfig => rewrite_config(ctx),
             .Listen => match listen(mut ctx, wishes[i].changed.clone()) {
                 .None => .None,
-                .Some(text) => { undo(mut ctx, mut wishes, i); .Some(text) },
+                .Some(text) => { undo(mut ctx, mut wishes, i); reconcile(mut ctx); .Some(text) },
             },
             .Disk(ask) => pulse.save.Disk.perform(mut ctx, ask),
         }
@@ -153,6 +153,19 @@ fn undo(mut ctx: pulse.ctx.Ctx, mut wishes: Vec<Wish>, i: u64) {
             }
         }
     }
+}
+
+/// Puts every effect outside `Ctx.config` back to what the restored settings ask. A failed
+/// multi-setting `CONFIG SET` calls this after `undo`: listeners, append-only mode, and in a branch
+/// with TLS the TLS listeners, all follow the settings again.
+pub fn reconcile(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets } {
+    let want_aof = ctx.config_get(b"appendonly") == .Some("yes")
+    if want_aof != ctx.aof_on || want_aof && ctx.aof.is_none() {
+        let _ = pulse.save.Disk.perform(mut ctx, .Aof { on: want_aof })
+    }
+    let hosts = pulse.ears.words(ctx.config_get(b"bind") ?? "127.0.0.1")
+    let port = (pulse.cmd.parse_int(std.bytes.of_str(ctx.config_get(b"port") ?? "0")) ?? 0).to_u16()
+    let _ = pulse.ears.listen(mut ctx, move hosts, port, false)
 }
 
 /// Writes the settings to the configuration file. Gives the error, if any.

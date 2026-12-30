@@ -237,3 +237,22 @@ test "a rewritten log has the same keys and the changes since" {
         assert refused
     }
 }
+
+test "a snapshot child with no parent fails and removes its temporary file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, pulse.process.Sys } {
+        let td = std.r#test.TempDir.with_prefix("orphan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.join(td, "temp.rdb")?
+        let ctx = context()
+        let _ = say(mut ctx, "SET a b")
+        let style = Style { pipe: 999_999, parent: 0 }
+        let failed = try {
+            write_file(mut ctx, path, style)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        assert failed
+        assert !std.sys.Fs.exists(path)?
+    }
+}

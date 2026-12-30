@@ -4640,8 +4640,254 @@ def backup_online(ctx):
         raw, _ = c.command("BACKUP", "START")
         ctx.check("errors", raw == b"-ERR Backup directory backupdir is not empty, CLEANUP it first\r\n", repr(raw))
         expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
-        ctx.check("errors", not os.path.exists(os.path.join(bdir, "junk")))
+        ctx.check("errors", os.path.exists(os.path.join(bdir, "junk")))
     srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "backup_hardening",
+    checks=("names", "cleanup", "custom", "temps", "ttl"),
+    pulse_only=True,
+    timeout=90,
+)
+def backup_hardening(ctx):
+    """Backup names are validated, cleanup only removes Pulse's own files and huge ttls are safe."""
+    d0 = os.path.join(ctx.tmpdir, "backup-names")
+    os.mkdir(d0)
+    for value, why in (("", "backupdirname can't be empty"), ("a/b", "backupdirname can't be a path, just a dirname")):
+        rc, out, err = pulse_expect_exit(
+            ctx,
+            ["--host", "127.0.0.1", "--port", str(free_port()), "--save", "", "--dir", d0, "--backupdirname", value],
+            timeout=5.0,
+        )
+        text = (out + err).decode("utf-8", "replace")
+        ctx.check("names", rc != 0 and why in text, f"{value!r}: rc={rc} {text[-300:]!r}")
+
+    d = os.path.join(ctx.tmpdir, "backup-safety")
+    os.mkdir(d)
+    bdir = os.path.join(d, "backupdir")
+    os.mkdir(bdir)
+    keep = os.path.join(bdir, "keep.txt")
+    with open(keep, "w") as f:
+        f.write("mine")
+    victim = os.path.join(ctx.tmpdir, "symlink-victim")
+    with open(victim, "w") as f:
+        f.write("safe")
+    os.symlink(victim, os.path.join(bdir, "appendonly.aof.1.base.rdb"))
+    stale = os.path.join(bdir, "appendonly.aof.1.base.rdb.tmp")
+    stale2 = os.path.join(bdir, "appendonly.aof.manifest.tmp")
+    for path in (stale, stale2):
+        with open(path, "w") as f:
+            f.write("temp")
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+    ctx.check("cleanup", os.path.exists(keep) and os.path.exists(victim)
+              and os.path.islink(os.path.join(bdir, "appendonly.aof.1.base.rdb"))
+              and not os.path.exists(stale) and not os.path.exists(stale2), repr(os.listdir(bdir)))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    d2 = os.path.join(ctx.tmpdir, "backup-custom")
+    os.mkdir(d2)
+    cdir = os.path.join(d2, "mybacks")
+    os.mkdir(cdir)
+    with open(os.path.join(cdir, "appendonly.aof.1.base.rdb.tmp"), "w") as f:
+        f.write("stale")
+    srv = ctx.start_pulse(extra_args=in_dir(d2, "--backupdirname", "mybacks"))
+    ctx.check("custom", "no effect yet" not in srv.stderr_text(), srv.stderr_text())
+
+    def state(name):
+        raw, _ = c.command("BACKUP", "STATUS")
+        return b"$%d\r\n%s\r\n" % (len(name), name) in raw
+
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("temps", wait_until(lambda: state(b"incrementing"), 10.0)
+                  and not os.path.exists(os.path.join(cdir, "appendonly.aof.1.base.rdb.tmp")))
+        ctx.check("custom", os.path.isfile(os.path.join(cdir, "appendonly.aof.1.base.rdb")))
+        expect_raw(c, ("BACKUP", "ABORT"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+        expect_raw(c, ("CONFIG", "SET", "backup-sealed-ttl", "9223372036854775807"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("ttl", wait_until(lambda: state(b"incrementing"), 10.0))
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        time.sleep(0.35)
+        ctx.check("ttl", ping_ok("127.0.0.1", srv.port) and state(b"sealed"))
+        expect_raw(c, ("CONFIG", "SET", "backup-sealed-ttl", "0"), b"+OK\r\n")
+        expect_raw(c, ("BACKUP", "CLEANUP"), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "debug_reload_leaves_aof",
+    checks=("reloaded", "failed_load", "restarted"),
+    pulse_only=True,
+    timeout=60,
+)
+def debug_reload_leaves_aof(ctx):
+    """DEBUG RELOAD NOSAVE changes memory but leaves the append-only file alone."""
+    d = os.path.join(ctx.tmpdir, "reload-aof")
+    os.mkdir(d)
+    srv = ctx.start_pulse(extra_args=in_dir(d))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "old", "1"), b"+OK\r\n")
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    aof = os.path.join(d, "a.aof")
+    flags = in_dir(d, "--enable-debug-command", "yes", "--appendfsync", "always")
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k", "1"), b"+OK\r\n")
+        expect_raw(c, ("GET", "k"), reply_bulk(b"1"))
+        expect_raw(c, ("DEBUG", "RELOAD", "NOSAVE"), b"+OK\r\n")
+        expect_raw(c, ("GET", "k"), b"$-1\r\n")
+        expect_raw(c, ("GET", "old"), reply_bulk(b"1"))
+        expect_raw(c, ("SET", "last", "yes"), b"+OK\r\n")
+        with open(os.path.join(d, "dump.rdb"), "wb") as f:
+            f.write(b"broken")
+        raw = c.command("DEBUG", "RELOAD", "NOSAVE")[0]
+        ctx.check("failed_load", raw.startswith(b"-ERR Error trying to load"), repr(raw))
+        time.sleep(0.35)
+        with open(aof, "rb") as f:
+            data = f.read()
+        ctx.check("failed_load", b"last" in data and b"yes" in data, repr(data[-200:]))
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=aof, extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("GET", "old"), reply_bulk(b"1"))
+        expect_raw(c, ("GET", "k"), reply_bulk(b"1"))
+        expect_raw(c, ("GET", "last"), reply_bulk(b"yes"))
+        ctx.check("restarted", c.command("DBSIZE")[0] == b":3\r\n")
+        ctx.check("reloaded", True)
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "config_set_atomic_effects",
+    checks=("aof_failure", "port_failure"),
+    pulse_only=True,
+    timeout=60,
+)
+def config_set_atomic_effects(ctx):
+    """A failed CONFIG SET puts listeners and append-only mode back as they were."""
+    d = os.path.join(ctx.tmpdir, "config-rollback")
+    os.mkdir(d)
+    with open(os.path.join(d, "appendonlydir"), "w") as f:
+        f.write("not a dir")
+    srv = ctx.start_pulse(extra_args=in_dir(d, "--enable-protected-configs", "yes"))
+    oldport = srv.port
+    newport = free_port()
+    with ctx.conn(srv) as c:
+        raw, _ = c.command("CONFIG", "SET", "bind", "127.0.0.1", "port", str(newport), "appendonly", "yes")
+        ctx.check("aof_failure", b"appendonly" in raw and raw.startswith(b"-ERR"), repr(raw))
+        ctx.check("aof_failure", persistence_info(c)["aof_enabled"] == "0")
+        expect_raw(c, ("PING",), b"+PONG\r\n")
+    ctx.check("aof_failure", ping_ok("127.0.0.1", oldport))
+    try:
+        with socket.create_connection(("127.0.0.1", newport), timeout=0.5):
+            moved = True
+    except OSError:
+        moved = False
+    ctx.check("aof_failure", not moved, f"old listener still moved to {newport}")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+    d2 = os.path.join(ctx.tmpdir, "config-rollback-port")
+    os.mkdir(d2)
+    srv = ctx.start_pulse(extra_args=in_dir(d2, "--enable-protected-configs", "yes"))
+    oldport = srv.port
+    hold, taken = socket.socket(), free_port()
+    try:
+        hold.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        hold.bind(("127.0.0.1", taken))
+        hold.listen(1)
+        with ctx.conn(srv) as c:
+            raw, _ = c.command("CONFIG", "SET", "port", str(taken), "appendonly", "yes")
+            ctx.check("port_failure", raw.startswith(b"-ERR CONFIG SET failed"), repr(raw))
+            ctx.check("port_failure", persistence_info(c)["aof_enabled"] == "0")
+            expect_raw(c, ("PING",), b"+PONG\r\n")
+        ctx.check("port_failure", ping_ok("127.0.0.1", oldport))
+    finally:
+        hold.close()
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
+
+@test(
+    "persistence_file_modes",
+    checks=("save", "appendonly", "backup"),
+    pulse_only=True,
+    timeout=60,
+)
+def persistence_file_modes(ctx):
+    """New RDB and backup base files follow the umask, like Redis."""
+    d = os.path.join(ctx.tmpdir, "file-modes")
+    os.mkdir(d)
+    port = free_port()
+    script = 'umask 0002; exec "$0" --host 127.0.0.1 --port "$1" --dir "$2" --save "" --enable-protected-configs yes --enable-debug-command yes'
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d], cwd=d,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        with Conn("127.0.0.1", port, timeout=5.0) as c:
+            c.command("SET", "a", "b")
+            c.command("SAVE")
+            ctx.check("save", os.stat(os.path.join(d, "dump.rdb")).st_mode & 0o777 == 0o664)
+            expect_raw(c, ("CONFIG", "SET", "appendonly", "yes"), b"+OK\r\n")
+            ctx.check("appendonly", os.stat(os.path.join(d, "appendonlydir", "appendonly.aof")).st_mode & 0o777 == 0o664)
+            expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+            ctx.check("backup", wait_until(lambda: b"incrementing" in c.command("BACKUP", "STATUS")[0], 10.0))
+            expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+            rb = os.path.join(d, "backupdir")
+            mode = lambda suffix: os.stat(next(os.path.join(rb, f) for f in os.listdir(rb) if f.endswith(suffix))).st_mode & 0o777
+            ctx.check("backup", mode(".base.rdb") == 0o664 and mode(".incr.aof") == 0o644 and mode(".manifest") == 0o644,
+                      f"{mode('.base.rdb'):o} {mode('.incr.aof'):o} {mode('.manifest'):o}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+@test(
+    "aof_always_write_error",
+    checks=("closed", "exited", "not_confirmed"),
+    pulse_only=True,
+    timeout=30,
+)
+def aof_always_write_error(ctx):
+    """With appendfsync always a command whose log write fails is never confirmed."""
+    d = os.path.join(ctx.tmpdir, "always-error")
+    os.mkdir(d)
+    aof = os.path.join(d, "a.aof")
+    port = free_port()
+    script = "trap '' XFSZ; ulimit -f 1; exec \"$0\" --host 127.0.0.1 --port \"$1\" --dir \"$2\" --save '' --aof \"$3\" --appendfsync always"
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d, aof],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        c = Conn("127.0.0.1", port, timeout=5.0)
+        closed = False
+        error = None
+        try:
+            for i in range(200):
+                raw, _ = c.command("SET", f"k{i}", "x" * 100)
+                if raw != b"+OK\r\n":
+                    error = raw
+                    break
+        except (ConnClosed, OSError, socket.timeout):
+            closed = True
+        finally:
+            c.close()
+        ctx.check("not_confirmed", error is None, repr(error))
+        ctx.check("closed", closed or proc.poll() is not None)
+        wait_until(lambda: proc.poll() is not None, 5.0)
+        ctx.check("exited", proc.returncode != 0, f"rc={proc.returncode}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
 
 
 # ---------------------------------------------------------------------------

@@ -144,7 +144,7 @@ priv fn serve_uring(
         write_log(mut ctx)
         if ctx.shutdown { stopped = true }
         if ctx.aof.is_some() || pulse.backup.capturing(ctx) {
-            append_aof(mut ctx)
+            append_aof(mut ctx)?
         }
         let sync_now = ctx.aof.is_some() && (ctx.save.sync_always || ctx.sync_first || !ctx.save.sync_never && now_ns >= next_sync)
         if sync_now {
