@@ -8858,8 +8858,6 @@ def tls_fork_children_quiet(ctx):
             first = True
             while not stop.is_set():
                 for child in children():
-                    if seen.get(child):
-                        continue
                     try:
                         seen[child] = [os.readlink(f"/proc/{child}/fd/{fd}") for fd in os.listdir(f"/proc/{child}/fd")]
                     except OSError:
@@ -8867,7 +8865,7 @@ def tls_fork_children_quiet(ctx):
                 if first:
                     ready.set()
                     first = False
-                time.sleep(0.001)
+                time.sleep(0.0002)
 
         th = threading.Thread(target=scan)
         th.start()
