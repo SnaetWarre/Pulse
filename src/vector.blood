@@ -391,11 +391,35 @@ fn make_query(vs: VectorSet, input: [f32]) -> Query {
     }
     let norm0 = norm_of(src)
     let norm = if norm0 == 0.0f32 { 1.0f32 } else { norm0 }
-    let vec: Vec<f32> = Vec.with_capacity(vs.stride_f32)
+    let maxabs: f32 = 0.0f32
     let i: u64 = 0
-    while i < dim { vec.push(src[i] / norm); i += 1 }
+    while i < dim {
+        let a = std.f32.abs(src[i])
+        if a > maxabs { maxabs = a }
+        i += 1u64
+    }
+    let shadowed = vs.dim >= 64u64 && maxabs > 0.0f32 && std.f32.is_finite(maxabs) && std.f32.is_finite(norm)
+    let sh_scale: f32 = if shadowed { 127.0f32 / maxabs } else { 0.0f32 }
+    let vec: Vec<f32> = Vec.with_capacity(vs.stride_f32)
+    i = 0
+    while i < dim { vec.push(src[i] / norm); i += 1u64 }
     while vec.len() < vs.stride_f32 { vec.push(0.0f32) }
-    Query { is_bin: false, dim: dim, vec: move vec }
+    let q = Query { is_bin: false, dim: dim, vec: move vec }
+    if shadowed {
+        let sb: Vec<u8> = Vec.with_capacity(vs.stride_q8)
+        sb.resize_u8(vs.stride_q8, 0u8)
+        i = 0
+        while i < dim {
+            let r = std.f32.round(src[i] * sh_scale)
+            let qv: i32 = if std.f32.is_nan(r) { 0 } else if r > 127.0f32 { 127 } else if r < -127.0f32 { -127 } else { r.to_i32() }
+            sb[i] = qv.to_i8().to_u8()
+            i += 1u64
+        }
+        q.qbytes = move sb
+        q.qscale = (maxabs / norm) / 127.0f32
+        q.shadow = true
+    }
+    q
 }
 
 fn make_query_from_node(vs: VectorSet, slot: u32) -> Query {
@@ -439,6 +463,7 @@ fn make_query_from_node(vs: VectorSet, slot: u32) -> Query {
         while i < vs.stride_q8 { sb.push(vs.q8s[qbase + i]); i += 1u64 }
         q.qbytes = move sb
         q.qscale = vs.nodes[slot.to_u64()].rscale
+        if q.qscale > 0.0f32 { q.shadow = true }
     }
     q
 }
@@ -1043,7 +1068,6 @@ fn place_node(mut vs: VectorSet, slot: u32, move node: Node, name: [u8], was_new
 fn attach_node(mut vs: VectorSet, slot: u32, level: u8, ef: u64) {
     if slot == NO_SLOT { return }
     let q = make_query_from_node(vs, slot)
-    if vs.quant == Q_F32 && vs.dim >= 64u64 { q.shadow = true }
     if vs.count == 0 || vs.entry == NO_SLOT {
         vs.entry = slot
         vs.max_level = level
