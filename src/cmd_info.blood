@@ -84,7 +84,8 @@ fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     let hz = ctx.config_get(b"hz") ?? "10"
     b.push_str("# Server\r\nredis_version:8.12.2\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:standalone\r\n")
     b.push_str("os:${ctx.process.system}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:${ctx.network}\r\natomicvar_api:c11-builtin\r\ngcc_version:0.0.0\r\n")
-    b.push_str("process_id:${ctx.process.id}\r\nprocess_supervised:no\r\nrun_id:${ctx.run_id}\r\ntcp_port:${ctx.port}\r\nserver_time_usec:${ctx.now_us}\r\n")
+    let tcp_port = if ctx.port != 0 { ctx.port } else { ctx.tls_port }
+    b.push_str("process_id:${ctx.process.id}\r\nprocess_supervised:no\r\nrun_id:${ctx.run_id}\r\ntcp_port:$tcp_port\r\nserver_time_usec:${ctx.now_us}\r\n")
     b.push_str("uptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:$hz\r\nconfigured_hz:$hz\r\nlru_clock:${pulse.cmd_debug.lru_clock(ctx.now_ms)}\r\n")
     b.push_str("executable:${ctx.process.executable}\r\nconfig_file:${ctx.config_file}\r\nio_threads_active:0\r\n")
     listeners(mut b, ctx)
@@ -93,11 +94,26 @@ fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
 fn listeners(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     if ctx.tcp_ever {
         b.push_str("listener0:name=tcp")
-        // In the order of `bind`, without those that are missing.
-        for word in ctx.hosts {
-            for e in ctx.ears { if !e.unix && e.word == word { b.push_str(",bind=$word"); break } }
+        if ctx.port != 0 {
+            // In the order of `bind`, without those that are missing.
+            for word in ctx.hosts {
+                for e in ctx.ears { if !e.unix && !e.tls && e.word == word { b.push_str(",bind=$word"); break } }
+            }
+            b.push_str(",port=${ctx.port}")
         }
-        if ctx.port != 0 { b.push_str(",port=${ctx.port}") }
+        b.push_str("\r\n")
+    }
+    if ctx.tls_ever {
+        b.push_str("listener1:name=tls")
+        if ctx.tls_port != 0 {
+            // In the order of `bind`, without those that are missing.
+            for word in ctx.hosts {
+                for e in ctx.ears {
+                    if !e.unix && e.tls && e.word == word { b.push_str(",bind=$word"); break }
+                }
+            }
+            b.push_str(",port=${ctx.tls_port}")
+        }
         b.push_str("\r\n")
     }
     for e in ctx.ears { if e.unix { b.push_str("listener2:name=unix,bind=${e.word}\r\n") } }

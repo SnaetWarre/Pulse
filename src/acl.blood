@@ -148,9 +148,16 @@ pub fn Users.open(users: Users) -> bool { if users.all[0] is .Some(u) { u.on && 
 
 /// Whether `password` is one of the user in place `at`, who is on.
 pub fn Users.accepts(users: Users, at: u64, password: [u8]) -> bool {
+    users.admits(at, password, true)
+}
+
+/// Whether the user in place `at` may be logged in to now: the user must exist and be on,
+/// and when `check_password` is set, accept `password`. AUTH, HELLO AUTH and client
+/// certificate CN all decide whether to become a user through this rule.
+pub fn Users.admits(users: Users, at: u64, password: [u8], check_password: bool) -> bool {
     let .Some(u) = users.all[at] else { return false }
     if !u.on { return false }
-    if u.nopass { return true }
+    if !check_password || u.nopass { return true }
     let hash = hash_of(password)
     let found = false
     // Every password is compared, so that the time doesn't tell which one was close.

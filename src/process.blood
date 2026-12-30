@@ -165,6 +165,8 @@ pub fn split(top: i32) -> Side needs { Sys, std.os.Libc, std.sys.Fs } {
             for e in entries {
                 if pulse.cmd.parse_int(std.bytes.of_str(e.name)) is .Some(n) {
                     let fd = n.to_i32()
+                    // Raw close: a TLS connection or listener must not run SSL_shutdown or send
+                    // an alert or close_notify from the child.
                     if fd > 2 && fd != ends.write { let _ = Sys.close(fd) }
                 }
             }
