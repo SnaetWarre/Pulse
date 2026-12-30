@@ -1121,8 +1121,9 @@ fn update_node(mut ctx: pulse.ctx.Ctx, idx: u64, frame: pulse.cluster_bus.Frame,
         if shard.len > 0 && old_shard != shard { ctx.cluster.nodes[idx].shard_id = shard; changed = true }
     }
     if role == pulse.cluster.SLAVE {
+        // The epoch of its master.
         if frame.config_epoch != old_epoch { ctx.cluster.nodes[idx].config_epoch = frame.config_epoch; changed = true }
-    } else if frame.config_epoch > old_epoch {
+    } else if frame.config_epoch > old_epoch || (old_flags & pulse.cluster.SLAVE) != 0 {
         ctx.cluster.nodes[idx].config_epoch = frame.config_epoch
         changed = true
     }
@@ -1196,13 +1197,13 @@ fn drop_local_slot_keys(mut ctx: pulse.ctx.Ctx, slot: u16) {
     }
 }
 
-fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch_in: u64, now: i64) -> bool {
+/// Gives node `idx` the slots in `bits` that nobody else holds with the same or a newer epoch. `epoch` comes from
+/// the frame itself: one that was under way for a while must not count with what we learned about its sender since.
+fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch: u64, now: i64) -> bool {
     let _ = now
     if idx >= ctx.cluster.nodes.len() { return false }
     let changed = false
     if !ctx.cluster.nodes[idx].is_master() { return false }
-    let sender_epoch = if ctx.cluster.nodes[idx].config_epoch > epoch_in { ctx.cluster.nodes[idx].config_epoch } else { epoch_in }
-    let sender_id = ctx.cluster.nodes[idx].id.clone()
     for s in 0..pulse.cluster.SLOTS {
         let set = pulse.cluster_bus.bitmap_get(bits, s.to_u16())
         let raw = ctx.cluster.owners[s]
@@ -1212,9 +1213,7 @@ fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch_in: u64, now:
                 else {
                     let oi = raw.to_u64()
                     let oe = if oi < ctx.cluster.nodes.len() { ctx.cluster.nodes[oi].config_epoch } else { 0 }
-                    if sender_epoch > oe { true }
-                    else if sender_epoch < oe { false }
-                    else { sender_id < ctx.cluster.nodes[oi].id }
+                    epoch > oe
                 }
             if take {
                 if raw == 0u16 && idx != 0 && ctx.cluster.nodes[0].is_master() {

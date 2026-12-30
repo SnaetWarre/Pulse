@@ -2815,6 +2815,7 @@ pub fn Db.shell(db: Db) -> Db {
     out.tell_misses = db.tell_misses
     out.tell_new = db.tell_new
     out.replica = db.replica
+    if db.cluster is .Some(_) { out.enable_slot_index() }
     out
 }
 

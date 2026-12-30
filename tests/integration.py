@@ -11795,8 +11795,8 @@ def cluster_bus_reconnect(ctx):
 
 
 @test("cluster_slot_moves", checks=(
-    "exec", "keys", "asking", "nokey", "sort", "restart", "local", "down",
-), pulse_only=True, timeout=45, alone=True)
+    "exec", "keys", "asking", "nokey", "sort", "replica", "restart", "local", "down",
+), pulse_only=True, timeout=60, alone=True)
 def cluster_slot_moves(ctx):
     """What a client and an operator see while slots move, checked against Redis 8.12.2."""
     import binascii
@@ -11865,6 +11865,26 @@ def cluster_slot_moves(ctx):
         ok(a, "CLUSTER", "ADDSLOTS", "40")
         _cluster2_wait_state(conns, "ok")
 
+        # A replica knows the keys of each slot too, or a move after its promotion would leave them behind.
+        rport, rbus = _cluster_ports(2)
+        rdir = os.path.join(ctx.tmpdir, "cmv-replica")
+        os.makedirs(rdir, exist_ok=True)
+        rep = ServerProc("pulse", rport, rdir, extra_args=_cluster2_bus_args(rport, rbus, 1000))
+        ctx.servers.append(rep)
+        rep.start()
+        r = ctx.conn(rep, timeout=3.0)
+        extra.append(r)
+        ok(a, "SET", tags[60] + "synced", "1")
+        ok(r, "CLUSTER", "MEET", "127.0.0.1", str(cports[0]), str(bports[0]))
+        _cluster2_wait(lambda: ids[0].encode() in r.command("CLUSTER", "NODES")[0]
+                       and b"handshake" not in r.command("CLUSTER", "NODES")[0], 8, "replica knows its master")
+        ok(r, "CLUSTER", "REPLICATE", ids[0])
+        _cluster2_wait(lambda: b"master_link_status:up" in r.command("INFO", "replication")[0], 8, "replica in sync")
+        ok(a, "SET", tags[60] + "streamed", "1")
+        _cluster2_wait(lambda: r.command("CLUSTER", "COUNTKEYSINSLOT", "60")[0] == b":2\r\n", 5, "replica slot index")
+        ctx.check("replica", r.command("CLUSTER", "GETKEYSINSLOT", "60", "9")[0].startswith(b"*2\r\n"))
+        rep.stop()
+
         # Without its peer this node can't serve keys, and a client that waits for one hears it.
         bl = ctx.conn(srvs[0], timeout=8.0)
         extra.append(bl)
@@ -11884,6 +11904,37 @@ def cluster_slot_moves(ctx):
         ctx.check("restart", f"[30-<-{ids[0]}]".encode() in view, view)
     finally:
         for c in conns + extra:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
+@test("cluster_stale_claim", checks=("kept",), pulse_only=True, timeout=25, alone=True)
+def cluster_stale_claim(ctx):
+    """A frame that the old master sent before it lost to its replica arrives late. It once made the two
+    nodes replicas of each other."""
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 2, "csc")
+    try:
+        assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[1]), str(bports[1]))[0] == b"+OK\r\n"
+        _cluster2_wait_known(conns, ids)
+        old = ids.index(min(ids))
+        new = 1 - old
+        assert conns[new].command("CLUSTER", "ADDSLOTSRANGE", "0", "16383")[0] == b"+OK\r\n"
+        for _ in range(3):
+            conns[new].command("CLUSTER", "BUMPEPOCH")
+        _cluster2_wait_state(conns, "ok")
+        assert conns[old].command("CLUSTER", "REPLICATE", ids[new])[0] == b"+OK\r\n"
+        _cluster2_wait(lambda: "slave" in _cluster2_view(conns[new])[ids[old]]["flags"], 5, "replica")
+        time.sleep(0.5)
+        with socket.create_connection(("127.0.0.1", bports[new]), timeout=2) as s:
+            s.sendall(_cluster_bus_frame(0, ids[old], cports[old], bports[old], cepoch=1, epoch=1))
+            time.sleep(0.3)
+        view = _cluster2_view(conns[new])[ids[new]]
+        got = conns[new].command("SET", "a", "b")[0]
+        ctx.check("kept", "master" in view["flags"] and got == b"+OK\r\n", (view, got))
+    finally:
+        for c in conns:
             try:
                 c.close()
             except OSError:
