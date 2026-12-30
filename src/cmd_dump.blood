@@ -80,30 +80,35 @@ pub fn write_value(db: pulse.db.Db, i: u64, mut out: Vec<u8>, pack: bool) -> boo
                 }
             } else {
                 let h = db.hashes.at[id]
-                let n = h.map.len()
+                let all = h.map.len()
+                let hide = db.hide_now != 0 && h.map.has_expiries()
+                let n = if hide { db.hash_live_len_id(id) } else { all }
                 if h.ints {
                     let xs: Vec<i64> = Vec.with_capacity(n)
-                    for i in 0..n { xs.push(pulse.cmd.parse_int(h.map.at(i).0) ?? return false) }
+                    for i in 0..all { xs.push(pulse.cmd.parse_int(h.map.at(i).0) ?? return false) }
                     xs.sort()
                     pulse.rdb.write_intset(mut out, xs, pack)
                 } else if h.timed && !(values && h.big && !h.map.has_expiries()) {
                     let xs: Vec<pulse.rdb.HashField> = Vec.with_capacity(n)
-                    for i in 0..n {
+                    for i in 0..all {
                         let (field, value) = h.map.at(i)
+                        if hide && db.hash_field_expired(id, field) { continue }
                         xs.push(pulse.rdb.HashField { field: field.to_vec(), value: value.to_vec(), expire_ms: h.map.expiry_at(i) })
                     }
                     if h.big { pulse.rdb.write_timed(mut out, xs, values, pack) } else { pulse.rdb.write_compact_timed(mut out, xs, values, pack) }
                 } else if h.big {
                     pulse.rdb.push_len(mut out, n)
-                    for i in 0..n {
+                    for i in 0..all {
                         let (field, value) = h.map.at(i)
+                        if hide && db.hash_field_expired(id, field) { continue }
                         pulse.rdb.write_string(mut out, field, pack)
                         if values { pulse.rdb.write_string(mut out, value, pack) }
                     }
                 } else {
                     let lp = pulse.rdb.lp_new()
-                    for i in 0..n {
+                    for i in 0..all {
                         let (field, value) = h.map.at(i)
+                        if hide && db.hash_field_expired(id, field) { continue }
                         pulse.rdb.lp_push_bytes(mut lp, field)
                         if values { pulse.rdb.lp_push_bytes(mut lp, value) }
                     }

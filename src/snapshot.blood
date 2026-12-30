@@ -5,17 +5,18 @@ namespace pulse.snapshot
 pub struct Broken { pub why: str }
 
 /// What a file held.
-@derive(Copy)
 pub struct Loaded {
     pub keys: u64 = 0
     /// Keys left out because they had expired.
     pub expired: u64 = 0
     /// Where the RDB part ends.
     pub end: u64 = 0
+    /// The replication id and offset that the file names, if any.
+    pub repl_id: str = ""
+    pub repl_offset: i64 = -1
 }
 
 /// How to write a file.
-@derive(Copy)
 pub struct Style {
     /// Compress strings (`rdbcompression`).
     pub pack: bool = true
@@ -26,6 +27,10 @@ pub struct Style {
     /// For a child: where to tell how far it is, or -1, and who its parent is.
     pub pipe: i32 = -1
     pub parent: i32 = 0
+    /// Replication AUX fields, when they are known.
+    pub repl_id: str = ""
+    pub repl_offset: i64 = 0
+    pub repl_db: i64 = -1
 }
 
 const EOF: u8 = 255
@@ -46,7 +51,11 @@ const SYNC_EVERY: u64 = 8_388_608
 const TELL_NS: u64 = 500_000_000
 
 pub fn Style.of(ctx: pulse.ctx.Ctx, log: bool) -> Style {
-    Style { pack: ctx.config_get(b"rdbcompression") != .Some("no"), sum: ctx.config_get(b"rdbchecksum") != .Some("no"), log }
+    let id = if ctx.repl.role == pulse.repl.ROLE_REPLICA && ctx.repl.replid.len == 0 { ctx.replid.clone() } else { ctx.repl.replid.clone() }
+    Style {
+        pack: ctx.config_get(b"rdbcompression") != .Some("no"), sum: ctx.config_get(b"rdbchecksum") != .Some("no"), log,
+        repl_id: id, repl_offset: ctx.repl.offset, repl_db: ctx.db.active.to_i64(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -132,13 +141,23 @@ fn stay(style: Style) needs { pulse.process.Sys } fails { std.sys.IoError } {
 pub fn write(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, style: Style) -> u64 needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
     stay(style)?
     let home = ctx.db.active
-    defer { let _ = ctx.db.use_db(home) }
+    let old_hide = ctx.db.hide_now
+    if ctx.db.replica && ctx.now_ms > 0 { ctx.db.hide_now = ctx.now_ms }
+    defer {
+        ctx.db.hide_now = old_hide
+        let _ = ctx.db.use_db(home)
+    }
     let s = Sink { out: Vec.with_capacity(CHUNK * 2), told: std.perf.now_ns() }
     s.out.push_bytes(b"REDIS0017")
     aux(mut s.out, b"redis-ver", b"8.12.2")
     aux(mut s.out, b"redis-bits", b"64")
     aux_number(mut s.out, b"ctime", (ctx.now_ms / 1000).to_u64())
     aux_number(mut s.out, b"used-mem", ctx.db.used())
+    if style.repl_id.len > 0 {
+        aux_number(mut s.out, b"repl-stream-db", if style.repl_db < 0 { 0u64 } else { style.repl_db.to_u64() })
+        aux(mut s.out, b"repl-id", std.bytes.of_str(style.repl_id))
+        aux_number(mut s.out, b"repl-offset", style.repl_offset.to_u64())
+    }
     aux(mut s.out, b"aof-base", if style.log { b"1" } else { b"0" })
     // Redis keeps these when they matter to the policy.
     let access: u8 = match ctx.db.policy {
@@ -355,8 +374,10 @@ fn load_keys(mut ctx: pulse.ctx.Ctx, data: [u8], mut r: pulse.rdb.Rd, now: i64, 
             },
             AUX => {
                 r.start()
-                let _ = place(mut r, mut key_made)?
-                let _ = place(mut r, mut value_made)?
+                let key = if place(mut r, mut key_made)? is .Some((from, to)) { data[from..to] } else { key_made.view_of() }
+                let value = if place(mut r, mut value_made)? is .Some((from, to)) { data[from..to] } else { value_made.view_of() }
+                if key.eq(b"repl-id") { done.repl_id = pulse.ctx.bytes_to_str(value) }
+                else if key.eq(b"repl-offset") { done.repl_offset = pulse.cmd.parse_int(value) ?? -1 }
                 continue
             },
             EXPIRE_MS => { expire = std.bytes.load_u64_le(r.take(8)?, 0).to_i64(); continue },

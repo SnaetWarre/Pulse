@@ -20,7 +20,6 @@ pub struct State {
     incr_fd: i32 = -1
     incr_end: u64 = 0
     incr_cmds: u64 = 0
-    journal_from: u64 = 0
     own_journal: bool = false
     ttl_secs: u64 = 0
     base_path: str = ""
@@ -233,12 +232,10 @@ fn stop_child(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys } {
 }
 
 fn release_journal(mut ctx: pulse.ctx.Ctx) {
-    if ctx.backup[0].own_journal && ctx.aof.is_none() {
-        ctx.db.journaling = false
-        ctx.db.journal.clear()
-    }
+    ctx.db.journal_backup_on = false
+    if ctx.backup[0].own_journal && ctx.aof.is_none() { ctx.db.journaling = false }
     ctx.backup[0].own_journal = false
-    ctx.backup[0].journal_from = 0
+    pulse.repl.refresh_journaling(mut ctx)
 }
 
 fn forget(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
@@ -295,77 +292,34 @@ fn append_incr(mut ctx: pulse.ctx.Ctx, data: [u8]) needs { std.sys.Fs } {
             ctx.backup[0].phase = .Failed
             ctx.backup[0].error = "can't write the backup increment: ${pulse.save.io_reason(e.kind)}"
             ctx.backup[0].end_ms = 0
-            if ctx.aof.is_none() { ctx.db.journaling = false }
+            ctx.db.journal_backup_on = false
             ctx.backup[0].own_journal = false
+            pulse.repl.refresh_journaling(mut ctx)
         },
     }
 }
 
-/// Writes a captured `SET key value` to the backup increment without copying the value.
-pub fn capture_set(mut ctx: pulse.ctx.Ctx, key: [u8], value: [u8]) needs { std.sys.Fs } {
-    if ctx.backup.len() == 0 || !ctx.backup[0].capturing() { return }
-    let head = std.bytes.Bytes.with_capacity(64u64)
-    pulse.resp.array(mut head, 3u64)
-    pulse.resp.bulk(mut head, b"SET")
-    pulse.resp.bulk_length(mut head, key.len)
-    let tail = std.bytes.Bytes.with_capacity(32u64)
-    pulse.resp.bulk_length(mut tail, value.len)
-    let crlf: [u8] = [13u8, 10u8]
-    let at = ctx.backup[0].incr_end
-    let outcome: Option<std.sys.IoError> = try {
-        let pos = at
-        pos += write_all_raw(ctx.backup[0].incr_fd, pos, head.view_of())?
-        pos += write_all_raw(ctx.backup[0].incr_fd, pos, key)?
-        pos += write_all_raw(ctx.backup[0].incr_fd, pos, crlf)?
-        pos += write_all_raw(ctx.backup[0].incr_fd, pos, tail.view_of())?
-        pos += write_all_raw(ctx.backup[0].incr_fd, pos, value)?
-        pos += write_all_raw(ctx.backup[0].incr_fd, pos, crlf)?
-        .None
-    } catch {
-        e => .Some(e)
-    }
-    match outcome {
-        .None => {
-            ctx.backup[0].incr_end = at + head.len() + key.len + tail.len() + value.len() + 4u64
-            ctx.backup[0].incr_cmds = ctx.backup[0].incr_cmds.saturating_add(1u64)
-        },
-        .Some(e) => {
-            close_incr(mut ctx)
-            ctx.backup[0].phase = .Failed
-            ctx.backup[0].error = "can't write the backup increment: ${pulse.save.io_reason(e.kind)}"
-            ctx.backup[0].end_ms = 0
-            if ctx.aof.is_none() { ctx.db.journaling = false }
-            ctx.backup[0].own_journal = false
-        },
-    }
-}
-
-/// Copies the unflushed journal to the backup increment. Called before the journal is appended or
-/// cleared, and before a backup is sealed.
+/// Copies the journal bytes this backup has not seen to its increment. Called before the journal
+/// is appended, and before a backup is sealed. The bytes stay for the other consumers.
 pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    if ctx.db.journal_backup_on == false { return }
     if ctx.backup.len() == 0 || !ctx.backup[0].capturing() { return }
-    let held = std.mem.replace(mut ctx.db.journal, std.bytes.Bytes.new())
-    let len = held.len()
-    let from = if len < ctx.backup[0].journal_from { 0u64 } else { ctx.backup[0].journal_from }
-    // The journal is cleared right after this, either here or by Aof.append.
-    ctx.backup[0].journal_from = 0
-    if len <= from {
-        if ctx.aof.is_some() { ctx.db.journal = move held }
-        return
-    }
-    append_incr(mut ctx, held.view_of()[from..len])
-    if ctx.aof.is_some() { ctx.db.journal = move held }
-}
+    let end = ctx.db.journal_visible_end()
+    if end <= ctx.db.journal_backup_at { ctx.db.journal_trim(); return }
+    if ctx.db.journal_backup_at < ctx.db.journal_base { ctx.db.journal_backup_at = ctx.db.journal_base }
+    let bytes = ctx.db.journal_since(ctx.db.journal_backup_at).to_vec()
+    if bytes.len() == 0 { ctx.db.journal_trim(); return }
+    append_incr(mut ctx, bytes.view_of())
+    if ctx.db.journal_backup_on { ctx.db.journal_backup_at = end }
+    ctx.db.journal_trim()
 
-/// The journal was cleared after it went to the log, so the next bytes start at its beginning.
-pub fn reset_tap(mut ctx: pulse.ctx.Ctx) {
-    if ctx.backup.len() > 0 { ctx.backup[0].journal_from = 0u64 }
 }
 
 // ---------------------------------------------------------------------------
 // Starting, sealing, aborting and cleaning up
 
 fn begin_snapshot(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if !ctx.db.journal_safe_snapshot() { return .Some("a script has uncommitted writes") }
     let seq: u64 = if ctx.aof_on {
         let n = if ctx.backup[0].next_seq < 2 { 2u64 } else { ctx.backup[0].next_seq }
         ctx.backup[0].next_seq = n.saturating_add(1)
@@ -425,7 +379,9 @@ fn begin_snapshot(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std
         ctx.backup[0].own_journal = true
     }
     ctx.db.journal_db = std.u64.MAX
-    ctx.backup[0].journal_from = ctx.db.journal.len()
+    ctx.db.journaling = true
+    ctx.db.journal_backup_on = true
+    ctx.db.journal_backup_at = ctx.db.journal_visible_end()
     .None
 }
 
@@ -443,7 +399,6 @@ fn clear_run(mut ctx: pulse.ctx.Ctx) {
     ctx.backup[0].manifest_temp = ""
     ctx.backup[0].incr_end = 0
     ctx.backup[0].incr_cmds = 0
-    ctx.backup[0].journal_from = 0
 }
 
 pub fn start(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
@@ -494,6 +449,7 @@ pub fn start(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.L
 pub fn seal(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.process.Sys } {
     ensure(mut ctx)
     if !(ctx.backup[0].phase is .Incrementing) { return .Some("ERR No backup ready to seal (must be in the incrementing state)") }
+    if !ctx.db.journal_safe_snapshot() { return .Some("ERR Can't seal the backup while a script has uncommitted writes") }
     tap(mut ctx)
     if ctx.backup[0].incr_fd < 0 {
         ctx.backup[0].phase = .Failed
@@ -552,7 +508,6 @@ pub fn seal(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.pro
     ctx.backup[0].base_temp = ""
     ctx.backup[0].manifest_temp = ""
     release_journal(mut ctx)
-    ctx.backup[0].journal_from = 0
     .None
 }
 
@@ -590,7 +545,7 @@ pub fn cleanup(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.
 pub fn tend(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     if ctx.backup.len() == 0 { return }
     if ctx.backup[0].phase is .Pending {
-        if !ctx.save.running(.Save) && !ctx.save.running(.Rewrite) {
+        if !ctx.save.running(.Save) && !ctx.save.running(.Rewrite) && ctx.db.journal_safe_snapshot() {
             match begin_snapshot(mut ctx) {
                 .None => {},
                 .Some(why) => {

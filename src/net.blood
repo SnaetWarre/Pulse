@@ -1,0 +1,156 @@
+/// Outgoing TCP connections for replication and MIGRATE. One place where a TLS layer can plug in.
+namespace pulse.net
+
+/// How a non-blocking dial ended or began.
+@derive(Copy, Eq)
+pub enum Start {
+    /// The socket is connected already.
+    Connected
+    /// The handshake is in progress; wait for it to become writable.
+    Connecting
+    /// The host could not be resolved or named a bad address.
+    BadAddress
+    /// The socket could not be opened or the dial failed at once.
+    Failed
+}
+
+@derive(Copy)
+pub struct Opened {
+    pub status: Start = .Failed
+    pub fd: i32 = -1
+}
+
+/// What a layer of sockets does for the commands and the replication links.
+pub service Channels {
+    /// Starts a non-blocking connection to `host` on `port`.
+    fn connect(host: str, port: u16) -> Opened;
+    /// Finishes a dial started with `Connecting`: 0 failed, 1 still waiting, 2 connected.
+    fn finish(fd: i32) -> u8;
+    /// Sends `data[from..]` once: bytes moved, -1 for would block, -2 for a broken socket.
+    fn send(fd: i32, data: std.bytes.Bytes, from: u64) -> i64;
+    /// Reads once onto `into`: bytes read (0 for peer closed), -1 for would block, -2 for an error.
+    fn recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> i64;
+    /// Waits for readability or writability up to `timeout_ms` (-1 waits without end): 0 timeout,
+    /// 1 ready, 2 broken.
+    fn wait(fd: i32, writable: bool, timeout_ms: i64) -> u8;
+    fn close(fd: i32);
+    fn shutdown(fd: i32);
+    fn peer(fd: i32) -> str;
+    fn local_port(fd: i32) -> u16;
+}
+
+priv fn wait_fd(fd: i32, writable: bool, timeout_ms: i64) -> u8 needs { std.sys.Poll } {
+    let poll = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return 2u8 }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 1u64 }, interest)?
+    } catch {
+        std.sys.IoError { .. } => return 2u8
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let wait_ns: Option<u64> = if timeout_ms < 0 { .None } else { .Some(timeout_ms.to_u64() * 1_000_000u64) }
+    let n: u64 = try {
+        std.sys.Poll.wait(mut poll, mut ready, wait_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .Other { code: 4 } { 0u64 } else { return 2u8 }
+    }
+    if n == 0 { return 0u8 }
+    for i in 0..ready.len() {
+        if ready[i].error { return 2u8 }
+        if ready[i].readable || ready[i].writable || ready[i].hangup { return if ready[i].hangup && !ready[i].readable && !ready[i].writable { 2u8 } else { 1u8 } }
+    }
+    0u8
+}
+
+pub layer Live: Channels needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.os.Libc } {
+    fn connect(host: str, port: u16) -> Opened {
+        let hosts: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => return Opened { status: .BadAddress } }
+        if hosts.len() == 0 { return Opened { status: .BadAddress } }
+        for h in hosts {
+            let addr = try { std.sys.SocketAddr.parse_ip(h, port)? } catch { std.Malformed { .. } => continue }
+            let started: std.os.TcpConnectStart = try {
+                std.sys.Net.connect_start(addr)?
+            } catch {
+                std.sys.IoError { .. } => continue
+            }
+            match move started {
+                .Connected { fd } => return Opened { status: .Connected, fd: std.os.into_raw(move fd) },
+                .InProgress { fd } => return Opened { status: .Connecting, fd: std.os.into_raw(move fd) },
+            }
+        }
+        Opened { status: .Failed }
+    }
+
+    fn finish(fd: i32) -> u8 {
+        let ready = wait_fd(fd, true, 0)
+        if ready == 0 { return 1 }
+        if ready == 2 { return 0 }
+        let f = std.os.from_raw(fd)
+        let outcome: u8 = try {
+            std.sys.Net.connect_finish(f)?
+            2u8
+        } catch {
+            std.sys.IoError { .. } => 0u8
+        }
+        let _ = std.os.into_raw(move f)
+        outcome
+    }
+
+    fn send(fd: i32, data: std.bytes.Bytes, from: u64) -> i64 {
+        let f = std.os.from_raw(fd)
+        let got: i64 = try {
+            std.sys.Net.send_from(f, data, from)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { -1i64 } else { -2i64 }
+        }
+        let _ = std.os.into_raw(move f)
+        got
+    }
+
+    fn recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> i64 {
+        let f = std.os.from_raw(fd)
+        let got: i64 = try {
+            std.sys.Net.recv_upto(f, mut into, max)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { -1i64 } else { -2i64 }
+        }
+        let _ = std.os.into_raw(move f)
+        got
+    }
+
+    fn wait(fd: i32, writable: bool, timeout_ms: i64) -> u8 { wait_fd(fd, writable, timeout_ms) }
+
+    fn close(fd: i32) {
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+    }
+
+    fn shutdown(fd: i32) {
+        let f = std.os.from_raw(fd)
+        let _ = try { std.sys.Net.shutdown_write(f)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move f)
+    }
+
+    fn peer(fd: i32) -> str {
+        let sa = std.os.sockaddr_in(0u16, 0u32)
+        let len = std.os.SockLen { len: 128u32 }
+        let text = try {
+            let _ = std.os.Libc.getpeername(fd, mut sa, mut len)?
+            std.os.sockaddr_decode(sa, len.len)?.text()
+        } catch {
+            std.os.Errno { .. } => "?:0"
+        }
+        text
+    }
+
+    fn local_port(fd: i32) -> u16 {
+        let f = std.os.from_raw(fd)
+        let got: u16 = try {
+            std.sys.Net.local_port(f)?
+        } catch {
+            std.sys.IoError { .. } => 0u16
+        }
+        let _ = std.os.into_raw(move f)
+        got
+    }
+}

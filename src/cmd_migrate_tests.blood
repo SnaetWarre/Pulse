@@ -1,0 +1,80 @@
+/// Tests for MIGRATE parsing and its captured job.
+namespace pulse.cmd_migrate
+
+priv fn new_ctx(now: i64) -> pulse.ctx.Ctx {
+    pulse.ctx.Ctx.new(pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])), now)
+}
+
+priv fn send(mut ctx: pulse.ctx.Ctx, args: Vec<Vec<u8>>, now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let req = pulse.cmd.rqb(args)
+    let p = pulse.resp.Parser.new()
+    assert p.next(req.view_of()) is .Ready
+    ctx.db.set_clock(now)
+    let ses = pulse.ctx.Session.new()
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req.view_of(), now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn args(words: [str]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for w in words { out.push(std.bytes.of_str(w)) }
+    out
+}
+
+test "migrate errors and NOKEY" {
+    let ctx = new_ctx(1000)
+    assert std.bytes.eq(send(mut ctx, args(["MIGRATE", "127.0.0.1", "1", "missing", "0", "10"]), 1000).view_of(), b"+NOKEY\r\n")
+    assert std.bytes.eq(send(mut ctx, args(["MIGRATE", "127.0.0.1", "1", "k", "abc", "10"]), 1000).view_of(), b"-ERR value is not an integer or out of range\r\n")
+    assert std.bytes.eq(send(mut ctx, args(["MIGRATE", "127.0.0.1", "1", "k", "0", "abc"]), 1000).view_of(), b"-ERR value is not an integer or out of range\r\n")
+    assert std.bytes.eq(send(mut ctx, args(["MIGRATE", "127.0.0.1", "1", "k", "0", "10", "BOGUS"]), 1000).view_of(), b"-ERR syntax error\r\n")
+    assert std.bytes.eq(send(mut ctx, args(["MIGRATE", "127.0.0.1", "1", "k", "0", "10", "AUTH"]), 1000).view_of(), b"-ERR syntax error\r\n")
+    assert std.bytes.eq(send(mut ctx, args(["MIGRATE", "127.0.0.1", "1", "k", "0", "10", "KEYS", "a"]), 1000).view_of(), b"-ERR When using MIGRATE KEYS option, the key argument must be set to the empty string\r\n")
+}
+
+test "migrate captures keys, ttl, options and the auth merge" {
+    let ctx = new_ctx(1000)
+    assert std.bytes.eq(send(mut ctx, args(["SET", "a", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, args(["SET", "b", "2"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, args(["PEXPIREAT", "b", "60000"]), 1000).view_of(), b":1\r\n")
+    let out = send(mut ctx, args(["MIGRATE", "h", "6380", "", "5", "100", "COPY", "REPLACE", "AUTH2", "u", "p", "AUTH", "q", "KEYS", "a", "missing", "b"]), 1000)
+    assert std.bytes.eq(out.view_of(), b"+OK\r\n")
+    assert ctx.wishes.len() == 1
+    let job = ctx.migrate.jobs[0]
+    assert job.host.eq(b"h")
+    assert job.port == 6380
+    assert job.db == 5
+    assert job.timeout_ms == 100
+    assert job.copy
+    assert job.replace
+    assert job.has_auth
+    assert job.username is .Some(u) && u.eq(b"u")
+    assert job.password.eq(b"q")
+    assert job.keys.len() == 2
+    assert job.keys[0].key.eq(b"a")
+    assert job.keys[1].key.eq(b"b")
+    assert job.keys[0].ttl == 0
+    assert job.keys[1].ttl == 59000
+    assert job.keys[0].payload.len() > 10
+}
+
+test "migrate keeps REPLACE and COPY after KEYS as key names" {
+    let ctx = new_ctx(1000)
+    assert std.bytes.eq(send(mut ctx, args(["SET", "REPLACE", "x"]), 1000).view_of(), b"+OK\r\n")
+    let out = send(mut ctx, args(["MIGRATE", "h", "1", "", "0", "10", "KEYS", "REPLACE"]), 1000)
+    assert std.bytes.eq(out.view_of(), b"+OK\r\n")
+    let job = ctx.migrate.jobs[0]
+    assert !job.replace && !job.copy
+    assert job.keys.len() == 1 && job.keys[0].key.eq(b"REPLACE")
+}
+test "huge MIGRATE timeout does not overflow" {
+    let ctx = new_ctx(1000)
+    let deadline = deadline_from(std.i64.MAX)
+    assert deadline > std.perf.now_ns()
+    assert remaining_ms(deadline) > 0
+    assert parse_port(b"65536") == 65536
+    assert parse_port(b"-1") == -1
+    assert parse_port(b"999999999999999999999999") == std.i64.MAX
+    let _ = ctx
+}

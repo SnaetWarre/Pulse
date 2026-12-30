@@ -4426,9 +4426,11 @@ def aof_wait_for_disk(ctx):
         c.send(resp("MULTI") + resp("SET", "k", "w") + resp("WAITAOF", "1", "1", "0") + resp("EXEC"))
         raw = [c.read_reply_raw()[0] for _ in range(4)][3]
         ctx.check("reply", raw == b"*2\r\n+OK\r\n" + done, repr(raw))
+        expect_raw(c, ("CONFIG", "SET", "appendfsync", "no"), b"+OK\r\n")
         start = time.time()
         raw = c.command("WAITAOF", "1", "1", "200")[0]
-        ctx.check("timeout", raw == done and time.time() - start >= 0.19, f"{raw!r} after {time.time() - start}")
+        ctx.check("timeout", raw == b"*2\r\n:0\r\n:0\r\n" and time.time() - start >= 0.19,
+                  f"{raw!r} after {time.time() - start}")
     # Syncing /dev/null fails, and Pulse stops then. So a reply here was sent before the sync.
     # A server locks its file, so runs of this test on the same machine take turns.
     with open(os.path.join(tempfile.gettempdir(), "pulse-dev-null.lock"), "a") as turn:
@@ -8135,6 +8137,1695 @@ def dump_restore_hostile(ctx):
 
 
 
+@test("replication_pair", checks=("sync", "write", "wait", "readonly", "reconnect"), timeout=60)
+def replication_pair(ctx):
+    """A master and its replica sync, stream, wait for ACKs and reconnect after a cut."""
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    try:
+        expect_raw(m, ("SET", "pre", "value"), b"+OK\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        synced = False
+        while time.monotonic() < deadline:
+            if r.command("GET", "pre")[0] == b"$5\r\nvalue\r\n":
+                synced = True
+                break
+            time.sleep(0.03)
+        ctx.check("sync", synced, "initial data did not arrive")
+        expect_raw(m, ("SET", "streamed", "1"), b"+OK\r\n")
+        ctx.check("wait", m.command("WAIT", "1", "3000")[0] == b":1\r\n", "WAIT did not see the replica")
+        ctx.check("write", r.command("GET", "streamed")[0] == b"$1\r\n1\r\n", "streamed write missing")
+        expect_raw(r, ("SET", "local", "x"), b"-READONLY You can't write against a read only replica.\r\n")
+        ctx.check("readonly", True)
+        m.command("CLIENT", "KILL", "TYPE", "replica")
+        time.sleep(0.15)
+        expect_raw(m, ("SET", "after", "2"), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if r.command("GET", "after")[0] == b"$1\r\n2\r\n":
+                ctx.check("reconnect", True)
+                break
+            time.sleep(0.05)
+        else:
+            ctx.check("reconnect", False, "write after the cut did not arrive")
+    finally:
+        m.close()
+        r.close()
+
+
+@test("script_replication", checks=("eval", "fcall", "rdb", "readonly"), timeout=60)
+def script_replication(ctx):
+    """Script and function writes stream to replicas and functions travel in the snapshot."""
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    fresh = ctx.start_target()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    f = ctx.conn(fresh)
+    try:
+        expect_raw(m, ("SET", "pre", "value"), b"+OK\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and r.command("GET", "pre")[0] != b"$5\r\nvalue\r\n":
+            time.sleep(0.03)
+        script = "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], ARGV[2]); return 1"
+        expect_raw(m, ("EVAL", script, "2", "e1", "e2", "a", "b"), b":1\r\n")
+        expect_raw(m, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("eval", r.command("GET", "e1")[0] == b"$1\r\na\r\n" and r.command("GET", "e2")[0] == b"$1\r\nb\r\n",
+                  "EVAL writes did not replicate")
+        lib = ("#!lua name=replscript\n"
+               "redis.register_function('setpair', function(keys, args) "
+               "redis.call('SET', keys[1], args[1]); redis.call('SET', keys[2], args[2]); return 1 end)")
+        expect_raw(m, ("FUNCTION", "LOAD", "REPLACE", lib), b"$10\r\nreplscript\r\n")
+        expect_raw(m, ("FCALL", "setpair", "2", "f1", "f2", "u", "v"), b":1\r\n")
+        expect_raw(m, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("fcall", r.command("GET", "f1")[0] == b"$1\r\nu\r\n" and r.command("GET", "f2")[0] == b"$1\r\nv\r\n",
+                  "FCALL writes did not replicate")
+        expect_raw(f, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and f.command("GET", "pre")[0] != b"$5\r\nvalue\r\n":
+            time.sleep(0.03)
+        listed = f.command("FUNCTION", "LIST")[0]
+        ctx.check("rdb", b"replscript" in listed and f.command("GET", "f2")[0] == b"$1\r\nv\r\n",
+                  "snapshot did not carry functions or data")
+        expect_raw(f, ("FCALL", "setpair", "2", "x", "y", "1", "2"),
+                   b"-READONLY You can't write against a read only replica.\r\n")
+        ctx.check("readonly", f.command("FCALL", "setpair", "2", "x", "y", "1", "2")[0] ==
+                  b"-READONLY You can't write against a read only replica.\r\n", "FCALL write gate differs")
+    finally:
+        m.close()
+        r.close()
+        f.close()
+
+
+@test("migrate_pair", checks=("move", "delete", "ttl", "busy", "nokey"), timeout=60)
+def migrate_pair(ctx):
+    """MIGRATE moves values, TTLs and deletes the source keys."""
+    source = ctx.start_target()
+    dest = ctx.start_target()
+    s = ctx.conn(source)
+    d = ctx.conn(dest)
+    try:
+        expect_raw(s, ("SET", "one", "1"), b"+OK\r\n")
+        expect_raw(s, ("RPUSH", "list", "a", "b"), b":2\r\n")
+        expect_raw(s, ("PEXPIRE", "one", "60000"), b":1\r\n")
+        expect_raw(s, ("MIGRATE", "127.0.0.1", dest.port, "one", "0", "2000"), b"+OK\r\n")
+        ctx.check("move", d.command("GET", "one")[0] == b"$1\r\n1\r\n", "value did not arrive")
+        ctx.check("delete", s.command("GET", "one")[0] == b"$-1\r\n", "source key stayed")
+        ttl = d.command("PTTL", "one")[0]
+        ctx.check("ttl", ttl.startswith(b":") and int(ttl[1:-2]) > 1000, f"bad TTL {ttl!r}")
+        expect_raw(s, ("MIGRATE", "127.0.0.1", dest.port, "list", "0", "2000", "REPLACE"), b"+OK\r\n")
+        ctx.check("busy", d.command("LRANGE", "list", "0", "-1")[0] == b"*2\r\n$1\r\na\r\n$1\r\nb\r\n", "list did not move")
+        expect_raw(s, ("MIGRATE", "127.0.0.1", dest.port, "missing", "0", "2000"), b"+NOKEY\r\n")
+        ctx.check("nokey", True)
+    finally:
+        s.close()
+        d.close()
+
+
+@test("vector_replication", checks=("p_sync", "p_stream", "redis_sync", "redis_stream", "redis_to_pulse", "migrate"),
+      pulse_only=True, timeout=90)
+def vector_replication(ctx):
+    """Vector sets replicate, full sync and MIGRATE between Pulse and Redis."""
+    def vcheck(c, key, want):
+        for name, attr in want.items():
+            if c.command("VISMEMBER", key, name)[0] != b":1\r\n":
+                return False
+            if attr is not None and c.command("VGETATTR", key, name)[0] != b"$" + str(len(attr)).encode() + b"\r\n" + attr.encode() + b"\r\n":
+                return False
+            if attr is None and c.command("VGETATTR", key, name)[0] not in (b"$-1\r\n", b"_\r\n"):
+                return False
+        return c.command("VCARD", key)[0] == b":" + str(len(want)).encode() + b"\r\n"
+    def waitv(c, key, want, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if vcheck(c, key, want):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.03)
+        return False
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    redis_replica = ctx.start_redis(["--repl-diskless-sync", "no"])
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    rr = ctx.conn(redis_replica)
+    try:
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "a", "NOQUANT", "SETATTR", '{"tag":"a"}'), b":1\r\n")
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "0", "1", "0", "1", "b", "NOQUANT"), b":1\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        ctx.check("p_sync", waitv(r, "v", {"a": '{"tag":"a"}', "b": None}), "vector snapshot did not reach Pulse replica")
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "1", "0", "1", "0", "c", "NOQUANT", "SETATTR", '{"tag":"c"}'), b":1\r\n")
+        expect_raw(m, ("VREM", "v", "a"), b":1\r\n")
+        expect_raw(m, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("p_stream", vcheck(r, "v", {"b": None, "c": '{"tag":"c"}'}), "vector stream write missing on Pulse replica")
+        expect_raw(rr, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        ctx.check("redis_sync", waitv(rr, "v", {"b": None, "c": '{"tag":"c"}'}), "vector snapshot did not reach Redis replica")
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "0", "0", "1", "1", "d", "NOQUANT"), b":1\r\n")
+        expect_raw(m, ("VSETATTR", "v", "b", '{"n":2}'), b":1\r\n")
+        expect_raw(m, ("VREM", "v", "b"), b":1\r\n")
+        expect_raw(m, ("WAIT", "2", "4000"), b":2\r\n")
+        ctx.check("redis_stream", vcheck(rr, "v", {"c": '{"tag":"c"}', "d": None}), "vector stream write missing on Redis replica")
+        # Redis as master, Pulse as replica.
+        rmaster = ctx.start_redis()
+        ps = ctx.start_target()
+        rm = ctx.conn(rmaster)
+        ps_c = ctx.conn(ps)
+        try:
+            expect_raw(rm, ("VADD", "rv", "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "x", "NOQUANT", "SETATTR", '{"r":1}'), b":1\r\n")
+            expect_raw(rm, ("VADD", "rv", "REDUCE", "2", "VALUES", "4", "0", "1", "0", "1", "y", "NOQUANT"), b":1\r\n")
+            expect_raw(ps_c, ("REPLICAOF", "127.0.0.1", rmaster.port), b"+OK\r\n")
+            ok = waitv(ps_c, "rv", {"x": '{"r":1}', "y": None})
+            expect_raw(rm, ("VADD", "rv", "REDUCE", "2", "VALUES", "4", "1", "0", "1", "0", "z", "NOQUANT"), b":1\r\n")
+            expect_raw(rm, ("WAIT", "1", "3000"), b":1\r\n")
+            ctx.check("redis_to_pulse", ok and vcheck(ps_c, "rv", {"x": '{"r":1}', "y": None, "z": None}),
+                      "Redis vector replication to Pulse failed")
+        finally:
+            rm.close()
+            ps_c.close()
+        # MIGRATE vectors Pulse -> Pulse, Pulse -> Redis and Redis -> Pulse.
+        src = ctx.start_target()
+        pdest = ctx.start_target()
+        rdest = ctx.start_redis()
+        sc = ctx.conn(src)
+        pc = ctx.conn(pdest)
+        rc = ctx.conn(rdest)
+        try:
+            for key, target, conn_t in (("mv1", pdest, pc), ("mv2", rdest, rc)):
+                expect_raw(sc, ("VADD", key, "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "a", "NOQUANT", "SETATTR", '{"m":1}'), b":1\r\n")
+                expect_raw(sc, ("VADD", key, "REDUCE", "2", "VALUES", "4", "0", "1", "0", "1", "b", "NOQUANT"), b":1\r\n")
+                expect_raw(sc, ("MIGRATE", "127.0.0.1", target.port, key, "0", "3000"), b"+OK\r\n")
+                ctx.check("migrate", sc.command("EXISTS", key)[0] == b":0\r\n" and
+                          vcheck(conn_t, key, {"a": '{"m":1}', "b": None}), f"vector MIGRATE to {target.port} failed")
+            rsrc = ctx.start_redis()
+            rsc = ctx.conn(rsrc)
+            try:
+                expect_raw(rsc, ("VADD", "mv3", "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "a", "NOQUANT", "SETATTR", '{"m":3}'), b":1\r\n")
+                expect_raw(rsc, ("MIGRATE", "127.0.0.1", pdest.port, "mv3", "0", "3000"), b"+OK\r\n")
+                ctx.check("migrate", rsc.command("EXISTS", "mv3")[0] == b":0\r\n" and
+                          vcheck(pc, "mv3", {"a": '{"m":3}'}), "Redis to Pulse vector MIGRATE failed")
+            finally:
+                rsc.close()
+        finally:
+            sc.close()
+            pc.close()
+            rc.close()
+    finally:
+        m.close()
+        r.close()
+        rr.close()
+
+
+@test("tls_replication", checks=("sync", "stream", "announce", "override", "wrong_ca", "wrong_name"),
+      pulse_only=True, timeout=90)
+def tls_replication(ctx):
+    """Pulse to Pulse replication over TLS, announced ports, and bad certificates refused."""
+    files = tls_files(ctx)
+    ports = []
+    while len(ports) < 8:
+        p = free_port()
+        if p not in ports:
+            ports.append(p)
+    mport, mtls, rport, rtls, badport, badtls, badname_port, badname_tls = ports
+    m = ctx.start_pulse(port=mport, extra_args=tls_server_args(ctx, mtls, auth="no") + ["--tls-replication", "yes"])
+    mc = ctx.conn(m)
+    big = "x" * 200000
+    expect_raw(mc, ("SET", "pre", "v"), b"+OK\r\n")
+    expect_raw(mc, ("SET", "big", big), b"+OK\r\n")
+    r = ctx.start_pulse(port=rport, extra_args=tls_server_args(ctx, rtls, auth="no") + ["--tls-replication", "yes"])
+    rc = ctx.conn(r)
+    try:
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(mtls)), b"+OK\r\n")
+        deadline = time.monotonic() + 10.0
+        synced = False
+        while time.monotonic() < deadline:
+            try:
+                info = rc.command("INFO", "replication")[0]
+                if b"master_link_status:up" in info and rc.command("GET", "pre")[0] == b"$1\r\nv\r\n":
+                    synced = rc.command("STRLEN", "big")[0] == b":200000\r\n"
+                    if synced:
+                        break
+            except Exception:
+                pass
+            time.sleep(0.05)
+        ctx.check("sync", synced, "initial snapshot did not arrive over TLS")
+        info = rc.command("INFO", "replication")[0]
+        ctx.check("sync", b"master_port:" + str(mtls).encode() in info, info[:200])
+        expect_raw(mc, ("SET", "streamed", "1"), b"+OK\r\n")
+        expect_raw(mc, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("stream", rc.command("GET", "streamed")[0] == b"$1\r\n1\r\n", "streamed write missing over TLS")
+        minfo = mc.command("INFO", "replication")[0].decode()
+        slave = [l for l in minfo.splitlines() if l.startswith("slave0:")]
+        ctx.check("announce", any(f"port={rtls}," in l and "state=online" in l for l in slave), slave)
+        expect_raw(rc, ("CONFIG", "SET", "replica-announce-port", "22222"), b"+OK\r\n")
+        mc.command("CLIENT", "KILL", "TYPE", "replica")
+        deadline = time.monotonic() + 8.0
+        seen = False
+        while time.monotonic() < deadline:
+            minfo = mc.command("INFO", "replication")[0].decode()
+            slave = [l for l in minfo.splitlines() if l.startswith("slave0:")]
+            if any("port=22222," in l and "state=online" in l for l in slave):
+                seen = True
+                break
+            time.sleep(0.05)
+        ctx.check("override", seen, "replica-announce-port was not used")
+        # Wrong CA: the server certificate is signed by root.pem, not other.pem.
+        bad = ctx.start_pulse(port=badport, extra_args=tls_server_args(ctx, badtls, ca="other.pem", auth="no") +
+                              ["--tls-replication", "yes"])
+        bc = ctx.conn(bad)
+        try:
+            expect_raw(bc, ("REPLICAOF", "127.0.0.1", str(mtls)), b"+OK\r\n")
+            time.sleep(0.8)
+            binfo = bc.command("INFO", "replication")[0]
+            ctx.check("wrong_ca", bc.command("PING")[0] == b"+PONG\r\n" and b"master_link_status:up" not in binfo
+                      and bc.command("GET", "pre")[0] == b"$-1\r\n", "wrong CA was accepted")
+        finally:
+            bc.close()
+        # Wrong host name passed by tls-expected-peer-name.
+        named = ctx.start_pulse(port=badname_port, extra_args=tls_server_args(ctx, badname_tls, auth="no") +
+                                ["--tls-replication", "yes", "--tls-expected-peer-name", "wrong.example"])
+        nc = ctx.conn(named)
+        try:
+            expect_raw(nc, ("REPLICAOF", "127.0.0.1", str(mtls)), b"+OK\r\n")
+            time.sleep(0.8)
+            ninfo = nc.command("INFO", "replication")[0]
+            ctx.check("wrong_name", nc.command("PING")[0] == b"+PONG\r\n" and b"master_link_status:up" not in ninfo
+                      and nc.command("GET", "pre")[0] == b"$-1\r\n", "wrong peer name was accepted")
+        finally:
+            nc.close()
+    finally:
+        mc.close()
+        rc.close()
+
+
+def enc(*args):
+    out = b"*%d\r\n" % len(args)
+    for a in args:
+        b = a if isinstance(a, bytes) else str(a).encode()
+        out += b"$%d\r\n" % len(b) + b + b"\r\n"
+    return out
+
+
+@test("journal_consumers", checks=("aof", "backup", "offsets"), pulse_only=True, timeout=60)
+def journal_consumers(ctx):
+    """Pipelined writes before the journal owner changes are not dropped for replicas."""
+    master = ctx.start_pulse()
+    replica = ctx.start_pulse()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    try:
+        expect_raw(m, ("SET", "pre", "v"), b"+OK\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and r.command("GET", "pre")[0] != b"$1\r\nv\r\n":
+            time.sleep(0.03)
+        m.send(enc("SET", "racekey", "raceval") + enc("CONFIG", "SET", "appendonly", "yes"))
+        assert m.read_reply_raw()[0].startswith(b"+OK")
+        assert m.read_reply_raw()[0].startswith(b"+OK")
+        expect_raw(m, ("WAIT", "1", "2000"), b":1\r\n")
+        ctx.check("aof", r.command("GET", "racekey")[0] == b"$7\r\nraceval\r\n", "AOF switch dropped a pipelined write")
+        expect_raw(m, ("CONFIG", "SET", "appendonly", "no"), b"+OK\r\n")
+        expect_raw(m, ("BACKUP", "START"), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if b"incrementing" in m.command("BACKUP", "INFO")[0]:
+                break
+            time.sleep(0.03)
+        m.send(enc("SET", "racebackup", "vb") + enc("BACKUP", "SEAL"))
+        assert m.read_reply_raw()[0].startswith(b"+OK")
+        assert m.read_reply_raw()[0].startswith(b"+OK")
+        expect_raw(m, ("WAIT", "1", "2000"), b":1\r\n")
+        ctx.check("backup", r.command("GET", "racebackup")[0] == b"$2\r\nvb\r\n", "BACKUP seal dropped a pipelined write")
+        expect_raw(m, ("SET", "last", "1"), b"+OK\r\n")
+        expect_raw(m, ("WAIT", "1", "2000"), b":1\r\n")
+        mi = m.command("INFO", "replication")[0].decode()
+        ri = r.command("INFO", "replication")[0].decode()
+        mo = re.search(r"master_repl_offset:(\d+)", mi).group(1)
+        ro = re.search(r"slave_repl_offset:(\d+)", ri).group(1)
+        ctx.check("offsets", mo == ro, f"{mo} != {ro}")
+    finally:
+        m.close()
+        r.close()
+
+
+@test("wait_aof_sync", checks=("everysec", "no", "always"), pulse_only=True, timeout=60)
+def wait_aof_sync(ctx):
+    """WAITAOF local counts only fsynced bytes for every appendfsync mode."""
+    def two(reply, a, b):
+        return reply == f"*2\r\n:{a}\r\n:{b}\r\n".encode()
+    for mode, key in (("everysec", "everysec"), ("no", "no"), ("always", "always")):
+        d = os.path.join(ctx.tmpdir, "aof-" + mode)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "appendonly.aof")
+        srv = ctx.start_pulse(aof=path, extra_args=["--appendfsync", mode])
+        c = ctx.conn(srv)
+        try:
+            before = c.command("WAITAOF", "0", "0", "0")[0]
+            assert two(before, 1, 0), (mode, before)
+            expect_raw(c, ("SET", "a", "1"), b"+OK\r\n")
+            imm = c.command("WAITAOF", "0", "0", "0")[0]
+            if mode == "always":
+                ctx.check(key, two(imm, 1, 0), imm)
+            else:
+                ctx.check(key, two(imm, 0, 0), imm)
+                waited = c.command("WAITAOF", "1", "0", "100")[0]
+                ctx.check(key, two(waited, 0, 0), waited)
+                time.sleep(1.15)
+                later = c.command("WAITAOF", "0", "0", "0")[0]
+                if mode == "everysec":
+                    ctx.check(key, two(later, 1, 0), later)
+                else:
+                    ctx.check(key, two(later, 0, 0), later)
+        finally:
+            c.close()
+
+
+@test("migrate_edges", checks=("huge", "port", "partial"), pulse_only=True, timeout=40)
+def migrate_edges(ctx):
+    """MIGRATE rejects huge port numbers, accepts huge timeouts, and deletes keys only once confirmed."""
+    source = ctx.start_pulse()
+    dest = ctx.start_pulse()
+    s = ctx.conn(source)
+    d = ctx.conn(dest)
+    try:
+        expect_raw(s, ("SET", "k", "v"), b"+OK\r\n")
+        expect_raw(s, ("MIGRATE", "127.0.0.1", str(dest.port), "k", "0", str(2**63 - 1)), b"+OK\r\n")
+        ctx.check("huge", d.command("GET", "k")[0] == b"$1\r\nv\r\n" and s.command("GET", "k")[0] == b"$-1\r\n",
+                  "huge timeout migration failed")
+        expect_raw(s, ("SET", "wrap", "v"), b"+OK\r\n")
+        raw = s.command("MIGRATE", "127.0.0.1", str(65536 + dest.port), "wrap", "0", "1000")[0]
+        ctx.check("port", raw.startswith(b"-IOERR error or timeout writing to target instance") and
+                  d.command("GET", "wrap")[0] == b"$-1\r\n" and s.command("GET", "wrap")[0] == b"$1\r\nv\r\n", raw)
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(1)
+        fake_port = ls.getsockname()[1]
+        def fake():
+            try:
+                cs, _ = ls.accept()
+                time.sleep(0.05)
+                try:
+                    while True:
+                        got = cs.recv(65536)
+                        if not got or b"RESTORE" in got:
+                            break
+                except Exception:
+                    pass
+                cs.sendall(b"+OK\r\n+OK\r\n")
+                time.sleep(0.05)
+                cs.close()
+            finally:
+                ls.close()
+        t = threading.Thread(target=fake, daemon=True)
+        t.start()
+        expect_raw(s, ("SET", "a", "va"), b"+OK\r\n")
+        expect_raw(s, ("SET", "b", "vb"), b"+OK\r\n")
+        raw = s.command("MIGRATE", "127.0.0.1", str(fake_port), "", "0", "800", "KEYS", "a", "b")[0]
+        ctx.check("partial", raw == b"-IOERR error or timeout reading to target instance\r\n" and
+                  s.command("GET", "a")[0] == b"$-1\r\n" and s.command("GET", "b")[0] == b"$2\r\nvb\r\n", raw)
+        t.join(1)
+    finally:
+        s.close()
+        d.close()
+
+
+def _fake_master_once(ready, reply_bytes, stop):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    s.listen(8)
+    s.settimeout(0.05)
+    ready.append(s.getsockname()[1])
+    try:
+        while not stop.is_set():
+            try:
+                c, _ = s.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                c.settimeout(0.05)
+                buf = b""
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and b"PSYNC" not in buf and not stop.is_set():
+                    try:
+                        got = c.recv(4096)
+                    except socket.timeout:
+                        got = b""
+                    if got:
+                        buf += got
+                if b"PSYNC" in buf:
+                    c.sendall(b"+PONG\r\n+OK\r\n+OK\r\n" + reply_bytes)
+            except Exception:
+                pass
+            finally:
+                c.close()
+    finally:
+        s.close()
+
+
+@test("full_sync_edges", checks=("flushdb", "truncated", "temp", "buffer_limit"), pulse_only=True, timeout=60)
+def full_sync_edges(ctx):
+    """Failed full syncs keep old data and remove temp files; buffer limit falls back to disk."""
+    stop = threading.Event()
+    threads = []
+    try:
+        for mode, frame in (("flushdb", b"$EOF:" + b"a" * 40 + b"\r\nREDIS0017" + b"x" * 40),
+                            ("disabled", b"$200\r\nREDIS0017" + b"x" * 40)):
+            ready = []
+            t = threading.Thread(target=_fake_master_once, args=(ready, frame, stop), daemon=True)
+            threads.append(t)
+            t.start()
+            while not ready:
+                time.sleep(0.02)
+            srv = ctx.start_pulse(extra_args=["--repl-diskless-load", mode])
+            c = ctx.conn(srv)
+            try:
+                expect_raw(c, ("SET", "old", "keep"), b"+OK\r\n")
+                expect_raw(c, ("REPLICAOF", "127.0.0.1", str(ready[0])), b"+OK\r\n")
+                time.sleep(0.6)
+                ctx.check("flushdb" if mode == "flushdb" else "truncated",
+                          c.command("GET", "old")[0] == b"$4\r\nkeep\r\n" and c.command("PING")[0] == b"+PONG\r\n",
+                          "truncated full sync destroyed old data")
+            finally:
+                c.close()
+            left = [n for n in os.listdir(srv.tmpdir) if n.startswith("temp-")]
+            ctx.check("temp", len(left) == 0, left)
+        stop.set()
+        for t in threads:
+            t.join(1.0)
+        # Buffer limit spills to disk instead of failing the sync.
+        master = ctx.start_pulse()
+        mc = ctx.conn(master)
+        val = "".join(random.choice("0123456789abcdef") for _ in range(4000))
+        for i in range(80):
+            mc.command("SET", f"big{i}", val)
+        replica = ctx.start_pulse(extra_args=["--repl-diskless-load", "swapdb", "--replica-full-sync-buffer-limit", "64kb"])
+        rc = ctx.conn(replica)
+        try:
+            expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+            deadline = time.monotonic() + 10.0
+            synced = False
+            while time.monotonic() < deadline:
+                if rc.command("GET", "big79")[0] == f"$4000\r\n{val}\r\n".encode() and rc.command("DBSIZE")[0] == b":80\r\n":
+                    synced = True
+                    break
+                time.sleep(0.05)
+            ctx.check("buffer_limit", synced, "buffer limit blocked the full sync")
+        finally:
+            mc.close()
+            rc.close()
+    finally:
+        stop.set()
+
+
+def _start_same_pulse(ctx, port, d, extra_args=None):
+    srv = ServerProc("pulse", port, d, extra_args=extra_args)
+    ctx.servers.append(srv)
+    srv.start()
+    return srv
+
+
+def _fake_handshake_to_psync(c):
+    buf = b""
+    while True:
+        while b"\r\n" not in buf:
+            got = c.recv(4096)
+            if not got:
+                raise EOFError
+            buf += got
+        line, buf = buf.split(b"\r\n", 1)
+        if not line.startswith(b"*"):
+            continue
+        n = int(line[1:])
+        args = []
+        for _ in range(n):
+            while b"\r\n" not in buf:
+                got = c.recv(4096)
+                if not got:
+                    raise EOFError
+                buf += got
+            h, buf = buf.split(b"\r\n", 1)
+            ln = int(h[1:])
+            while len(buf) < ln + 2:
+                got = c.recv(4096)
+                if not got:
+                    raise EOFError
+                buf += got
+            args.append(buf[:ln])
+            buf = buf[ln + 2:]
+        name = args[0].upper()
+        if name == b"PSYNC":
+            return
+        c.sendall(b"+PONG\r\n" if name == b"PING" else b"+OK\r\n")
+
+
+def _wait_get(conn, key, value, timeout=8.0):
+    want = value if isinstance(value, bytes) else str(value).encode()
+    return wait_until(lambda: conn.command("GET", key)[0] == reply_bulk(want), timeout)
+
+
+@test(
+    "full_sync_aof_durability",
+    checks=("old_data", "restart", "load_kill", "rewrite_kill", "disk_full", "backup", "modes", "subreplica", "switch_on"),
+    pulse_only=True,
+    timeout=150,
+    alone=True,
+)
+def full_sync_aof_durability(ctx):
+    """A replica with AOF starts its log from the full-sync snapshot, atomically and for every consumer."""
+    dbg = ["--enable-debug-command", "yes"]
+    master = ctx.start_pulse(extra_args=dbg)
+    mc = ctx.conn(master, timeout=30)
+    try:
+        for i in range(100):
+            expect_raw(mc, ("SET", f"k{i}", f"v{i}"), b"+OK\r\n")
+        expect_raw(mc, ("HSET", "h", "a", "1"), b":1\r\n")
+        # Old AOF data is removed by a full sync and the new snapshot survives SIGKILL.
+        d = os.path.join(ctx.tmpdir, "fsobj")
+        os.mkdir(d)
+        port = free_port()
+        srv = _start_same_pulse(ctx, port, d, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        expect_raw(rc, ("SET", "old0", "x"), b"+OK\r\n")
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+        ctx.check("old_data", _wait_get(rc, "k99", "v99", 12.0), "full sync did not arrive")
+        expect_raw(rc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        expect_raw(mc, ("SET", "after", "yes"), b"+OK\r\n")
+        expect_raw(mc, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("old_data", _wait_get(rc, "after", "yes", 5.0) and
+                  rc.command("EXISTS", "old0")[0] == b":0\r\n" and
+                  rc.command("HGET", "h", "a")[0] == b"$1\r\n1\r\n",
+                  "live replica kept old data or lost the snapshot")
+        rc.close()
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+        srv = _start_same_pulse(ctx, port, d, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        ctx.check("restart", rc.command("GET", "k99")[0] == b"$3\r\nv99\r\n" and
+                  rc.command("GET", "after")[0] == b"$3\r\nyes\r\n" and
+                  rc.command("HGET", "h", "a")[0] == b"$1\r\n1\r\n" and
+                  rc.command("EXISTS", "old0")[0] == b":0\r\n",
+                  "restarted replica lost synced keys or resurrected old ones")
+        expect_raw(rc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        rc.close()
+        srv.kill_now()
+
+        # SIGKILL while the RDB is still arriving leaves the old log whole.
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(2)
+        fport = ls.getsockname()[1]
+        sent = threading.Event()
+        hold = threading.Event()
+        def partial_master():
+            try:
+                c, _ = ls.accept()
+                c.settimeout(2.0)
+                _fake_handshake_to_psync(c)
+                c.sendall(b"+FULLRESYNC " + b"a" * 40 + b" 0\r\n$100000\r\nREDIS0017" + b"x" * 50)
+                sent.set()
+                hold.wait(5.0)
+                c.close()
+            except Exception:
+                pass
+            finally:
+                ls.close()
+        t = threading.Thread(target=partial_master, daemon=True)
+        t.start()
+        dl = os.path.join(ctx.tmpdir, "fsload")
+        os.mkdir(dl)
+        lport = free_port()
+        srv = _start_same_pulse(ctx, lport, dl, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        expect_raw(rc, ("SET", "old0", "x"), b"+OK\r\n")
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(fport)), b"+OK\r\n")
+        ctx.check("load_kill", sent.wait(3.0) and wait_until(lambda: info_of(rc).get("master_sync_in_progress") == "1", 3.0),
+                  "partial snapshot did not start")
+        rc.close()
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+        hold.set()
+        t.join(2.0)
+        srv = _start_same_pulse(ctx, lport, dl, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        ctx.check("load_kill", rc.command("GET", "old0")[0] == b"$1\r\nx\r\n" and
+                  rc.command("GET", "k99")[0] == b"$-1\r\n", "kill during load mixed or lost the log")
+        rc.close()
+        srv.kill_now()
+
+        # SIGKILL while the new base is being written leaves the old log whole.
+        big = b"R" * (32 * 1024 * 1024)
+        expect_raw(mc, ("SET", "big", big), b"+OK\r\n", "big master value")
+        dw = os.path.join(ctx.tmpdir, "fsrewrite")
+        os.mkdir(dw)
+        wport = free_port()
+        srv = _start_same_pulse(ctx, wport, dw, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        expect_raw(rc, ("SET", "old0", "x"), b"+OK\r\n")
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+        saw_temp = False
+        deadline = time.monotonic() + 20.0
+        ad = os.path.join(dw, "appendonlydir")
+        while time.monotonic() < deadline:
+            try:
+                if any(n.endswith(".rewrite") for n in os.listdir(ad)):
+                    saw_temp = True
+                    break
+            except OSError:
+                pass
+            time.sleep(0.001)
+        rc.close()
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+        ctx.check("rewrite_kill", saw_temp, "rewrite temp was not observed")
+        srv = _start_same_pulse(ctx, wport, dw, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        ctx.check("rewrite_kill", rc.command("GET", "old0")[0] == b"$1\r\nx\r\n" and
+                  rc.command("EXISTS", "big")[0] == b":0\r\n", "kill during rewrite mixed or lost the log")
+        rc.close()
+        srv.kill_now()
+        expect_raw(mc, ("DEL", "big"), b":1\r\n")
+
+        # A full disk during the snapshot rewrite keeps the old data whole live and after restart.
+        dfbig = b"Q" * 2_000_000
+        expect_raw(mc, ("SET", "dfbig", dfbig), b"+OK\r\n")
+        dd = os.path.join(ctx.tmpdir, "fsdisk")
+        os.mkdir(dd)
+        dport = free_port()
+        script = "trap '' XFSZ; ulimit -f 100; exec \"$0\" --host 127.0.0.1 --port \"$1\" --dir \"$2\" --save '' --appendonly yes --appendfsync always --repl-diskless-load swapdb --enable-debug-command yes"
+        if NETWORK == "epoll":
+            script += " --epoll"
+        procs = []
+        def limited_start():
+            p = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(dport), dd],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=dd)
+            procs.append(p)
+            assert wait_until(lambda: ping_ok("127.0.0.1", dport), 10.0), "limited replica did not start"
+            return p
+        p = limited_start()
+        try:
+            with Conn("127.0.0.1", dport, timeout=30.0) as c:
+                expect_raw(c, ("SET", "old0", "x"), b"+OK\r\n")
+                expect_raw(c, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+                assert wait_until(lambda: info_of(c).get("master_total_sync_attempts", "0") >= "2", 8.0)
+                ctx.check("disk_full", c.command("GET", "old0")[0] == b"$1\r\nx\r\n" and
+                          c.command("EXISTS", "dfbig")[0] == b":0\r\n" and
+                          info_of(c).get("master_link_status") == "down",
+                          "full disk mixed old and new data")
+            p.kill()
+            p.wait(timeout=5.0)
+            p = limited_start()
+            with Conn("127.0.0.1", dport, timeout=30.0) as c:
+                ctx.check("disk_full", c.command("GET", "old0")[0] == b"$1\r\nx\r\n" and
+                          c.command("EXISTS", "dfbig")[0] == b":0\r\n", "restart after full disk lost old data")
+                try:
+                    c.command("SHUTDOWN", "NOSAVE")
+                except Exception:
+                    pass
+            p.wait(timeout=5.0)
+        finally:
+            for q in procs:
+                if q.poll() is None:
+                    q.kill()
+                    q.wait(timeout=5.0)
+        expect_raw(mc, ("DEL", "dfbig"), b":1\r\n")
+
+        # Every repl-diskless-load mode starts the AOF from the new data.
+        for mode in ("disabled", "on-empty-db", "swapdb", "flushdb"):
+            dm = os.path.join(ctx.tmpdir, "fsmode-" + mode)
+            os.mkdir(dm)
+            mp = free_port()
+            srv = _start_same_pulse(ctx, mp, dm, ["--appendonly", "yes", "--repl-diskless-load", mode] + dbg)
+            rc = ctx.conn(srv, timeout=30)
+            expect_raw(rc, ("SET", "old0", "x"), b"+OK\r\n")
+            expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+            assert _wait_get(rc, "k99", "v99", 12.0), mode
+            expect_raw(mc, ("SET", "late_" + mode, mode), b"+OK\r\n")
+            expect_raw(mc, ("WAIT", "1", "3000"), b":1\r\n")
+            assert _wait_get(rc, "late_" + mode, mode, 5.0), mode
+            expect_raw(rc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+            rc.close()
+            srv.signal_and_wait(signal.SIGKILL, 3.0)
+            srv = _start_same_pulse(ctx, mp, dm, ["--appendonly", "yes"] + dbg)
+            rc = ctx.conn(srv, timeout=30)
+            ctx.check("modes", rc.command("GET", "k99")[0] == b"$3\r\nv99\r\n" and
+                      rc.command("GET", "late_" + mode)[0] == reply_bulk(mode.encode()) and
+                      rc.command("EXISTS", "old0")[0] == b":0\r\n", mode)
+            rc.close()
+            srv.kill_now()
+
+        # BACKUP running on the replica restarts over the new snapshot and restores it.
+        dbk = os.path.join(ctx.tmpdir, "fsbackup")
+        os.mkdir(dbk)
+        bp = free_port()
+        srv = _start_same_pulse(ctx, bp, dbk, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        expect_raw(rc, ("SET", "old0", "x"), b"+OK\r\n")
+        expect_raw(rc, ("BACKUP", "START"), b"+OK\r\n")
+        assert wait_until(lambda: b"incrementing" in rc.command("BACKUP", "STATUS")[0], 8.0)
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+        assert _wait_get(rc, "k99", "v99", 12.0)
+        expect_raw(mc, ("SET", "back_after", "yes"), b"+OK\r\n")
+        expect_raw(mc, ("WAIT", "1", "3000"), b":1\r\n")
+        assert _wait_get(rc, "back_after", "yes", 5.0)
+        assert wait_until(lambda: b"incrementing" in rc.command("BACKUP", "STATUS")[0], 10.0)
+        expect_raw(rc, ("BACKUP", "SEAL"), b"+OK\r\n")
+        rc.close()
+        srv.kill_now()
+        bdir = os.path.join(dbk, "backupdir")
+        names = os.listdir(bdir)
+        base_files = sorted(n for n in names if n.endswith(".rdb"))
+        incr_files = sorted(n for n in names if n.endswith(".incr.aof"))
+        ctx.check("backup", len(base_files) == 1 and len(incr_files) == 1 and
+                  any(n.endswith(".manifest") for n in names), repr(names))
+        combined = os.path.join(dbk, "combined.aof")
+        with open(combined, "wb") as f:
+            f.write(open(os.path.join(bdir, base_files[0]), "rb").read())
+            f.write(open(os.path.join(bdir, incr_files[0]), "rb").read())
+        rest = ctx.start_pulse(aof=combined, extra_args=dbg)
+        rc = ctx.conn(rest, timeout=30)
+        ctx.check("backup", rc.command("GET", "k99")[0] == b"$3\r\nv99\r\n" and
+                  rc.command("GET", "back_after")[0] == b"$3\r\nyes\r\n" and
+                  rc.command("EXISTS", "old0")[0] == b":0\r\n", "backup over full sync does not restore")
+        rc.close()
+        rest.kill_now()
+
+        # A replica of a replica restarts both copies from their own logs.
+        dm = os.path.join(ctx.tmpdir, "fsmid")
+        dlf = os.path.join(ctx.tmpdir, "fsleaf")
+        os.mkdir(dm)
+        os.mkdir(dlf)
+        mp = free_port()
+        lp = free_port()
+        mid = _start_same_pulse(ctx, mp, dm, ["--appendonly", "yes"] + dbg)
+        leaf = _start_same_pulse(ctx, lp, dlf, ["--appendonly", "yes"] + dbg)
+        rm = ctx.conn(mid, timeout=30)
+        rl = ctx.conn(leaf, timeout=30)
+        expect_raw(rm, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+        assert _wait_get(rm, "k99", "v99", 12.0)
+        expect_raw(rl, ("REPLICAOF", "127.0.0.1", str(mp)), b"+OK\r\n")
+        assert _wait_get(rl, "k99", "v99", 12.0)
+        expect_raw(mc, ("SET", "sub_after", "yes"), b"+OK\r\n")
+        expect_raw(mc, ("WAIT", "1", "3000"), b":1\r\n")
+        assert _wait_get(rl, "sub_after", "yes", 8.0)
+        expect_raw(rm, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        expect_raw(rl, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        rm.close()
+        rl.close()
+        mid.signal_and_wait(signal.SIGKILL, 3.0)
+        leaf.signal_and_wait(signal.SIGKILL, 3.0)
+        mid = _start_same_pulse(ctx, mp, dm, ["--appendonly", "yes"] + dbg)
+        leaf = _start_same_pulse(ctx, lp, dlf, ["--appendonly", "yes"] + dbg)
+        rm = ctx.conn(mid, timeout=30)
+        rl = ctx.conn(leaf, timeout=30)
+        ctx.check("subreplica", rm.command("GET", "k99")[0] == b"$3\r\nv99\r\n" and
+                  rm.command("GET", "sub_after")[0] == b"$3\r\nyes\r\n" and
+                  rl.command("GET", "k99")[0] == b"$3\r\nv99\r\n" and
+                  rl.command("GET", "sub_after")[0] == b"$3\r\nyes\r\n" and
+                  rl.command("HGET", "h", "a")[0] == b"$1\r\n1\r\n", "replica chain restart lost data")
+        rm.close()
+        rl.close()
+        mid.kill_now()
+        leaf.kill_now()
+
+        # appendonly enabled while the snapshot is still arriving still starts the log from it.
+        rdb = _save_test_rdb(ctx)
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(2)
+        sport = ls.getsockname()[1]
+        half = len(rdb) // 2
+        split = rdb[:half]
+        rest_bytes = rdb[half:]
+        partial = threading.Event()
+        release = threading.Event()
+        marker = b"m" * 40
+        def staged():
+            try:
+                c, _ = ls.accept()
+                c.settimeout(2.0)
+                _fake_handshake_to_psync(c)
+                c.sendall(b"+FULLRESYNC " + b"a" * 40 + b" 0\r\n$EOF:" + marker + b"\r\n" + split)
+                partial.set()
+                release.wait(5.0)
+                c.sendall(rest_bytes + marker)
+                time.sleep(2.0)
+                c.close()
+            except Exception:
+                pass
+            finally:
+                ls.close()
+        t = threading.Thread(target=staged, daemon=True)
+        t.start()
+        ds = os.path.join(ctx.tmpdir, "fsswitch")
+        os.mkdir(ds)
+        sp = free_port()
+        srv = _start_same_pulse(ctx, sp, ds, dbg)
+        rc = ctx.conn(srv, timeout=30)
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", str(sport)), b"+OK\r\n")
+        assert partial.wait(3.0) and wait_until(lambda: info_of(rc).get("master_sync_in_progress") == "1", 3.0)
+        expect_raw(rc, ("CONFIG", "SET", "appendonly", "yes"), b"+OK\r\n")
+        release.set()
+        assert _wait_get(rc, "old", "keep", 8.0), "switched-on log missed the snapshot"
+        expect_raw(rc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        rc.close()
+        srv.signal_and_wait(signal.SIGKILL, 3.0)
+        t.join(3.0)
+        srv = _start_same_pulse(ctx, sp, ds, ["--appendonly", "yes"] + dbg)
+        rc = ctx.conn(srv, timeout=30)
+        ctx.check("switch_on", rc.command("GET", "old")[0] == b"$4\r\nkeep\r\n",
+                  "appendonly switched on during sync did not persist the snapshot")
+        rc.close()
+        srv.kill_now()
+    finally:
+        mc.close()
+
+
+@test("repl_timeout_states", checks=("silent", "slow_rdb", "trickle"), pulse_only=True, timeout=50, alone=True)
+def repl_timeout_states(ctx):
+    """repl-timeout covers handshake and snapshot states, with received bytes counting as progress."""
+    def silent():
+        ls, port = make_listener()
+        stop = threading.Event()
+        conns = []
+        def accept_loop():
+            ls.settimeout(0.05)
+            while not stop.is_set():
+                try:
+                    c, _ = ls.accept()
+                    c.settimeout(0.05)
+                    conns.append(c)
+                except socket.timeout:
+                    pass
+                except OSError:
+                    break
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            try:
+                ls.close()
+            except OSError:
+                pass
+        t = threading.Thread(target=accept_loop, daemon=True)
+        t.start()
+        srv = ctx.start_pulse(extra_args=["--repl-timeout", "1"])
+        c = ctx.conn(srv)
+        try:
+            expect_raw(c, ("REPLICAOF", "127.0.0.1", str(port)), b"+OK\r\n")
+            ctx.check("silent", wait_until(lambda: int(info_of(c).get("master_total_sync_attempts", "0")) >= 2, 4.5) and
+                      info_of(c).get("master_link_status") == "down" and
+                      info_of(c).get("master_sync_in_progress") == "0", "stalled handshake did not time out")
+        finally:
+            c.close()
+            stop.set()
+            t.join(2.0)
+            srv.kill_now()
+
+    def slow_rdb():
+        ls, port = make_listener()
+        stop = threading.Event()
+        conns = []
+        def accept_loop():
+            while not stop.is_set():
+                try:
+                    c, _ = ls.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    c.settimeout(0.2)
+                    try:
+                        _fake_handshake_to_psync(c)
+                        c.sendall(b"+FULLRESYNC " + b"a" * 40 + b" 0\r\n$100000\r\nREDIS0017" + b"x" * 100)
+                        conns.append(c)
+                        try:
+                            ls.close()
+                        except OSError:
+                            pass
+                        break
+                    except (EOFError, OSError, socket.timeout):
+                        pass
+                except Exception:
+                    pass
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            stop.wait(5.0)
+            for c in conns:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            try:
+                ls.close()
+            except OSError:
+                pass
+        t = threading.Thread(target=accept_loop, daemon=True)
+        t.start()
+        srv = ctx.start_pulse(extra_args=["--repl-timeout", "1"])
+        c = ctx.conn(srv)
+        try:
+            expect_raw(c, ("REPLICAOF", "127.0.0.1", str(port)), b"+OK\r\n")
+            ctx.check("slow_rdb", wait_until(lambda: int(info_of(c).get("master_total_sync_attempts", "0")) >= 2, 4.5) and
+                      info_of(c).get("master_link_status") == "down" and
+                      info_of(c).get("master_sync_in_progress") == "0", "stalled snapshot did not time out")
+            left = [n for n in os.listdir(srv.tmpdir) if n.startswith("temp-")]
+            ctx.check("slow_rdb", len(left) == 0, repr(left))
+        finally:
+            c.close()
+            stop.set()
+            t.join(2.0)
+            srv.kill_now()
+
+    def trickle():
+        ls, port = make_listener()
+        stop_send = threading.Event()
+        close_all = threading.Event()
+        started = threading.Event()
+        marker = b"m" * 40
+        body = b"REDIS0017" + b"x" * 16
+        def sender():
+            try:
+                c, _ = ls.accept()
+                c.settimeout(2.0)
+                _fake_handshake_to_psync(c)
+                c.sendall(b"+FULLRESYNC " + b"a" * 40 + b" 0\r\n$EOF:" + marker + b"\r\n")
+                started.set()
+                for b in body:
+                    if stop_send.wait(0.35):
+                        break
+                    c.sendall(bytes([b]))
+                close_all.wait(5.0)
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    ls.close()
+                except OSError:
+                    pass
+        t = threading.Thread(target=sender, daemon=True)
+        t.start()
+        srv = ctx.start_pulse(extra_args=["--repl-timeout", "1"])
+        c = ctx.conn(srv)
+        try:
+            expect_raw(c, ("REPLICAOF", "127.0.0.1", str(port)), b"+OK\r\n")
+            assert started.wait(3.0) and wait_until(lambda: info_of(c).get("master_sync_in_progress") == "1", 3.0)
+            time.sleep(1.5)
+            before = int(info_of(c).get("master_total_sync_attempts", "0"))
+            stop_send.set()
+            ctx.check("trickle", before == 1, f"trickled snapshot was timed out: attempts={before}")
+            ctx.check("trickle", wait_until(lambda: int(info_of(c).get("master_total_sync_attempts", "0")) >= 2 and
+                                            info_of(c).get("master_sync_in_progress") == "0", 3.0),
+                      "stalled snapshot after trickle did not time out")
+        finally:
+            c.close()
+            stop_send.set()
+            close_all.set()
+            t.join(2.0)
+            srv.kill_now()
+
+    silent()
+    slow_rdb()
+    trickle()
+
+
+@test("expired_hidden_on_replica", checks=("hash", "set", "meta", "snapshot"), pulse_only=True, timeout=40)
+def expired_hidden_on_replica(ctx):
+    """Reading expired hash fields or set members on a replica hides them without deleting."""
+    master = ctx.start_pulse()
+    replica = ctx.start_pulse()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    try:
+        expect_raw(m, ("HSET", "h1", "f", "v"), b":1\r\n")
+        expect_raw(m, ("HPEXPIRE", "h1", "60", "FIELDS", "1", "f"), b"*1\r\n:1\r\n")
+        expect_raw(m, ("SADD", "s1", "a"), b":1\r\n")
+        expect_raw(m, ("SPEXPIRE", "s1", "60", "MEMBERS", "1", "a"), b"*1\r\n:1\r\n")
+        expect_raw(m, ("HSET", "h2", "f", "v", "g", "w"), b":2\r\n")
+        expect_raw(m, ("HPEXPIRE", "h2", "60", "FIELDS", "1", "g"), b"*1\r\n:1\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", str(master.port)), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if r.command("DBSIZE")[0] == b":3\r\n":
+                break
+            time.sleep(0.03)
+        expect_raw(m, ("WAIT", "1", "3000"), b":1\r\n")
+        os.kill(master.proc.pid, signal.SIGSTOP)
+        try:
+            time.sleep(0.35)
+            info1 = r.command("INFO", "keyspace")[0]
+            before = r.command("DBSIZE")[0]
+            ctx.check("hash", r.command("HGETALL", "h1")[0] in (b"*0\r\n", b"%0\r\n") and
+                      r.command("HGET", "h1", "f")[0] in (b"$-1\r\n", b"_\r\n"), "expired hash field visible")
+            ctx.check("set", r.command("SMEMBERS", "s1")[0] in (b"*0\r\n", b"~0\r\n") and
+                      r.command("SISMEMBER", "s1", "a")[0] == b":0\r\n", "expired set member visible")
+            ctx.check("meta", r.command("DBSIZE")[0] == before and before == b":3\r\n" and
+                      r.command("EXISTS", "h1", "s1")[0] == b":2\r\n" and
+                      b"keys=3" in info1 and b"subexpiry=3" in info1 and
+                      r.command("INFO", "keyspace")[0] == info1, "expired fields deleted or hidden wrong")
+            ctx.check("hash", r.command("HGETALL", "h2")[0] == b"*2\r\n$1\r\nf\r\n$1\r\nv\r\n" or
+                      r.command("HGETALL", "h2")[0] == b"%1\r\n$1\r\nf\r\n$1\r\nv\r\n", "partial hash read wrong")
+            expect_raw(r, ("SAVE",), b"+OK\r\n")
+            ctx.check("snapshot", r.command("DBSIZE")[0] == before and r.command("INFO", "keyspace")[0] == info1,
+                      "snapshot mutated expired fields")
+        finally:
+            os.kill(master.proc.pid, signal.SIGCONT)
+    finally:
+        m.close()
+        r.close()
+
+
+@test("psync_storm", checks=("latency", "alive"), pulse_only=True, timeout=40, alone=True)
+def psync_storm(ctx):
+    """A burst of simultaneous PSYNCs shares one snapshot and does not stall PING."""
+    master = ctx.start_pulse()
+    mc = ctx.conn(master)
+    for i in range(20):
+        mc.command("SET", f"k{i}", "v")
+    socks = []
+    try:
+        for i in range(200):
+            s = socket.create_connection(("127.0.0.1", master.port), timeout=3)
+            s.settimeout(0.5)
+            s.sendall(enc("PING") + enc("REPLCONF", "listening-port", str(40000 + i)) +
+                      enc("REPLCONF", "capa", "eof", "capa", "psync2") + enc("PSYNC", "?", "-1"))
+            socks.append(s)
+        c = ctx.conn(master)
+        worst = 0.0
+        for _ in range(60):
+            t = time.monotonic()
+            if c.command("PING")[0] != b"+PONG\r\n":
+                raise AssertionError("PING failed")
+            worst = max(worst, time.monotonic() - t)
+            time.sleep(0.01)
+        ctx.check("latency", worst < 0.5, f"worst PING {worst:.3f}s")
+        ctx.check("alive", c.command("SET", "after", "1")[0] == b"+OK\r\n")
+        c.close()
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except Exception:
+                pass
+        mc.close()
+
+
+@test("stream_large_tx", checks=("large", "redis_master", "bigtx", "restart", "proto"), pulse_only=True, timeout=90)
+def stream_large_tx(ctx):
+    """Large streamed transactions apply whole, survive AOF restart and ignore replica bulk limits."""
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    try:
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not (info_of(r).get("master_link_status") == "up"):
+            time.sleep(0.03)
+        big = enc("MULTI") + b"".join(enc("SET", f"t{i}", str(i)) for i in range(5000)) + enc("EXEC")
+        m.send(big)
+        for _ in range(5002):
+            m.read_reply_raw()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if info_of(r).get("slave_repl_offset") == info_of(m).get("master_repl_offset") and r.command("GET", "t4999")[0] == b"$4\r\n4999\r\n":
+                break
+            time.sleep(0.05)
+        ctx.check("large", m.command("DBSIZE")[0] == b":5000\r\n" and r.command("DBSIZE")[0] == b":5000\r\n" and
+                  r.command("GET", "t4096")[0] == b"$4\r\n4096\r\n" and r.command("GET", "t4999")[0] == b"$4\r\n4999\r\n",
+                  "large transaction was cut off on the replica")
+    finally:
+        m.close()
+        r.close()
+    # Redis master, Pulse replica.
+    rmaster = ctx.start_redis()
+    pr = ctx.start_target()
+    rm = ctx.conn(rmaster)
+    pc = ctx.conn(pr)
+    try:
+        expect_raw(pc, ("REPLICAOF", "127.0.0.1", rmaster.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and info_of(pc).get("master_link_status") != "up":
+            time.sleep(0.03)
+        rm.send(enc("MULTI") + b"".join(enc("SET", f"u{i}", str(i)) for i in range(5000)) + enc("EXEC"))
+        for _ in range(5002):
+            rm.read_reply_raw()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if info_of(pc).get("slave_repl_offset") == info_of(rm).get("master_repl_offset") and pc.command("GET", "u4999")[0] == b"$4\r\n4999\r\n":
+                break
+            time.sleep(0.05)
+        ctx.check("redis_master", rm.command("DBSIZE")[0] == b":5000\r\n" and pc.command("DBSIZE")[0] == b":5000\r\n" and
+                  pc.command("GET", "u4096")[0] == b"$4\r\n4096\r\n", "Redis master large transaction was cut off")
+    finally:
+        rm.close()
+        pc.close()
+    # 17 MB transaction with AOF on the replica, then restart from that AOF.
+    aof = os.path.join(ctx.tmpdir, "bigtx.aof")
+    m2s = ctx.start_target()
+    r2s = ctx.start_pulse(aof=aof)
+    m2 = ctx.conn(m2s)
+    r2 = ctx.conn(r2s)
+    try:
+        expect_raw(r2, ("REPLICAOF", "127.0.0.1", m2s.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and info_of(r2).get("master_link_status") != "up":
+            time.sleep(0.03)
+        bigval = "x" * 17_000_000
+        m2.send(enc("MULTI") + enc("SET", "bigk", bigval) + enc("SET", "afterbig", "yes") + enc("EXEC"))
+        for _ in range(4):
+            m2.read_reply_raw()
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if info_of(r2).get("slave_repl_offset") == info_of(m2).get("master_repl_offset") and r2.command("GET", "afterbig")[0] == b"$3\r\nyes\r\n":
+                break
+            time.sleep(0.05)
+        ctx.check("bigtx", r2.command("STRLEN", "bigk")[0] == b":17000000\r\n" and r2.command("GET", "afterbig")[0] == b"$3\r\nyes\r\n",
+                  "large value transaction missing on replica")
+        try:
+            r2s.proc.send_signal(signal.SIGTERM)
+            r2s.proc.wait(timeout=5)
+        except Exception:
+            r2s.kill_now()
+    finally:
+        m2.close()
+        r2.close()
+    again = ctx.start_pulse(aof=aof)
+    ac = ctx.conn(again)
+    try:
+        ctx.check("restart", ac.command("STRLEN", "bigk")[0] == b":17000000\r\n" and ac.command("GET", "afterbig")[0] == b"$3\r\nyes\r\n",
+                  "AOF restart cut the large transaction")
+    finally:
+        ac.close()
+    # A replica's proto-max-bulk-len must not make it drop streamed writes.
+    ms = ctx.start_target()
+    rs = ctx.start_pulse(extra_args=["--proto-max-bulk-len", "1048576"])
+    mc = ctx.conn(ms)
+    rc = ctx.conn(rs)
+    try:
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", ms.port), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and info_of(rc).get("master_link_status") != "up":
+            time.sleep(0.03)
+        expect_raw(mc, ("APPEND", "k", "y" * 2_000_000), b":2000000\r\n")
+        expect_raw(mc, ("SET", "c", "3"), b"+OK\r\n")
+        expect_raw(mc, ("WAIT", "1", "5000"), b":1\r\n")
+        ctx.check("proto", rc.command("STRLEN", "k")[0] == b":2000000\r\n" and rc.command("GET", "c")[0] == b"$1\r\n3\r\n",
+                  "stream was rejected by the replica's proto-max-bulk-len")
+    finally:
+        mc.close()
+        rc.close()
+
+
+def info_of(conn):
+    raw = conn.command("INFO", "replication")[0]
+    out = {}
+    for line in raw.decode().splitlines():
+        if ":" in line and not line.startswith("#"):
+            k, v = line.split(":", 1)
+            out[k] = v
+    return out
+
+
+def _save_test_rdb(ctx):
+    srv = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    c = ctx.conn(srv)
+    expect_raw(c, ("SET", "old", "keep"), b"+OK\r\n")
+    c.command("SAVE")
+    path = os.path.join(srv.tmpdir, "dump.rdb")
+    with open(path, "rb") as f:
+        rdb = f.read()
+    c.close()
+    srv.stop()
+    return rdb
+
+
+def _staged_master(rdb, port, stage_events, stream=None):
+    ready = threading.Event()
+    error = []
+    def run():
+        ls = socket.socket()
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            ls.bind(("127.0.0.1", port))
+            ls.listen(2)
+            ls.settimeout(5)
+            ready.set()
+            c, _ = ls.accept()
+            c.settimeout(5)
+            def next_cmd():
+                hdr = b""
+                while not hdr.endswith(b"\r\n"):
+                    hdr += c.recv(1)
+                if not hdr.startswith(b"*"):
+                    return [hdr.strip()]
+                args = []
+                for _ in range(int(hdr[1:-2])):
+                    h = b""
+                    while not h.endswith(b"\r\n"):
+                        h += c.recv(1)
+                    n = int(h[1:-2])
+                    data = b""
+                    while len(data) < n + 2:
+                        data += c.recv(n + 2 - len(data))
+                    args.append(data[:-2])
+                return args
+            while True:
+                args = next_cmd()
+                name = args[0].upper() if args else b""
+                if name == b"PSYNC":
+                    break
+                c.sendall(b"+PONG\r\n" if name == b"PING" else b"+OK\r\n")
+            c.sendall(b"+FULLRESYNC " + b"a" * 40 + b" 0\r\n$EOF:" + b"m" * 40 + b"\r\n" + rdb + b"m" * 40)
+            if stream is not None:
+                time.sleep(0.2)
+                c.sendall(stream)
+                time.sleep(0.8)
+                return
+            c.sendall(enc("MULTI"))
+            stage_events["saw_multi"].set()
+            if not stage_events["send_tx"].wait(5):
+                return
+            c.sendall(enc("SET", "txa", "1") + enc("SET", "txb", "2") + enc("EXEC"))
+            if stage_events.get("saw_data"):
+                pass
+            time.sleep(1.0)
+            c.close()
+        except Exception as e:
+            error.append(e)
+        finally:
+            try:
+                ls.close()
+            except Exception:
+                pass
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    ready.wait(3)
+    return t, error
+
+
+@test("stream_group_boundaries", checks=("aof_mid_tx", "backup_mid_tx", "aof_script", "backup_script", "skipped"), pulse_only=True, timeout=90)
+def stream_group_boundaries(ctx):
+    """Consumers start at whole-group boundaries and suspended scripts journal each byte once."""
+    rdb = _save_test_rdb(ctx)
+    # AOF starts between a streamed MULTI and EXEC.
+    port = free_port()
+    ev = {"saw_multi": threading.Event(), "send_tx": threading.Event()}
+    t, errs = _staged_master(rdb, port, ev)
+    rd = os.path.join(ctx.tmpdir, "midtx-aof")
+    os.makedirs(rd, exist_ok=True)
+    aof_path = os.path.join(rd, "appendonlydir", "appendonly.aof")
+    rsrv = ctx.start_pulse(extra_args=in_dir(rd))
+    rc = ctx.conn(rsrv)
+    try:
+        expect_raw(rc, ("REPLICAOF", "127.0.0.1", port), b"+OK\r\n")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and rc.command("GET", "old")[0] != b"$4\r\nkeep\r\n":
+            time.sleep(0.03)
+        ctx.check("aof_mid_tx", ev["saw_multi"].wait(3), "streamed MULTI did not start")
+        expect_raw(rc, ("CONFIG", "SET", "appendonly", "yes"), b"+OK\r\n")
+        ev["send_tx"].set()
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and rc.command("GET", "txb")[0] != b"$1\r\n2\r\n":
+            time.sleep(0.03)
+        expect_raw(rc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        ctx.check("aof_mid_tx", rc.command("GET", "txa")[0] == b"$1\r\n1\r\n" and rc.command("GET", "txb")[0] == b"$1\r\n2\r\n",
+                  "transaction not applied")
+        try:
+            rc.command("SHUTDOWN", "NOSAVE")
+        except Exception:
+            pass
+        rsrv.proc.wait(timeout=5)
+    finally:
+        rc.close()
+    again = ctx.start_pulse(aof=aof_path)
+    ac = ctx.conn(again)
+    try:
+        ctx.check("aof_mid_tx", ac.command("GET", "old")[0] == b"$4\r\nkeep\r\n" and
+                  ac.command("GET", "txa")[0] == b"$1\r\n1\r\n" and ac.command("GET", "txb")[0] == b"$1\r\n2\r\n",
+                  "AOF started mid transaction is corrupt or missing keys")
+    finally:
+        ac.close()
+    # BACKUP starts between a streamed MULTI and EXEC.
+    port = free_port()
+    ev = {"saw_multi": threading.Event(), "send_tx": threading.Event()}
+    t, errs = _staged_master(rdb, port, ev)
+    bd = os.path.join(ctx.tmpdir, "midtx-backup")
+    os.makedirs(bd, exist_ok=True)
+    bsrv = ctx.start_pulse(extra_args=in_dir(bd))
+    bc = ctx.conn(bsrv)
+    try:
+        expect_raw(bc, ("REPLICAOF", "127.0.0.1", port), b"+OK\r\n")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and bc.command("GET", "old")[0] != b"$4\r\nkeep\r\n":
+            time.sleep(0.03)
+        ctx.check("backup_mid_tx", ev["saw_multi"].wait(3), "streamed MULTI did not start")
+        expect_raw(bc, ("BACKUP", "START"), b"+OK\r\n")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and b"incrementing" not in bc.command("BACKUP", "STATUS")[0]:
+            time.sleep(0.03)
+        ev["send_tx"].set()
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and bc.command("GET", "txb")[0] != b"$1\r\n2\r\n":
+            time.sleep(0.03)
+        expect_raw(bc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        expect_raw(bc, ("BACKUP", "SEAL"), b"+OK\r\n")
+        bdir = os.path.join(bd, "backupdir")
+        names = os.listdir(bdir)
+        base = [n for n in names if n.endswith(".rdb")][0]
+        incr = [n for n in names if n.endswith(".incr.aof")][0]
+        combined = os.path.join(bd, "combined.aof")
+        with open(combined, "wb") as f:
+            f.write(open(os.path.join(bdir, base), "rb").read())
+            f.write(open(os.path.join(bdir, incr), "rb").read())
+        try:
+            bc.command("SHUTDOWN", "NOSAVE")
+        except Exception:
+            pass
+        bsrv.proc.wait(timeout=5)
+    finally:
+        bc.close()
+    brestore = ctx.start_pulse(aof=combined)
+    brc = ctx.conn(brestore)
+    try:
+        ctx.check("backup_mid_tx", brc.command("GET", "old")[0] == b"$4\r\nkeep\r\n" and
+                  brc.command("GET", "txa")[0] == b"$1\r\n1\r\n" and brc.command("GET", "txb")[0] == b"$1\r\n2\r\n",
+                  "backup started mid transaction is corrupt or missing keys")
+    finally:
+        brc.close()
+    # Suspended script with WAIT writes its bytes once for AOF and for BACKUP.
+    script = "redis.call('INCR',KEYS[1]); redis.call('WAIT','0','0'); local x=0; for i=1,3000000 do x=x+i end; redis.call('SET',KEYS[2],'end'); return x"
+    for mode in ("aof", "backup"):
+        sdir = os.path.join(ctx.tmpdir, "script-" + mode)
+        os.makedirs(sdir, exist_ok=True)
+        aof = os.path.join(sdir, "appendonly.aof") if mode == "aof" else None
+        args = ["--busy-reply-threshold", "10", "--enable-debug-command", "yes"]
+        if aof:
+            args += ["--appendfsync", "always"]
+        msrv = ctx.start_pulse(aof=aof, extra_args=in_dir(sdir, *args))
+        rsrv = ctx.start_pulse()
+        mc = ctx.conn(msrv)
+        rc = ctx.conn(rsrv)
+        try:
+            expect_raw(rc, ("REPLICAOF", "127.0.0.1", msrv.port), b"+OK\r\n")
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and info_of(rc).get("master_link_status") != "up":
+                time.sleep(0.03)
+            if mode == "backup":
+                expect_raw(mc, ("BACKUP", "START"), b"+OK\r\n")
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and b"incrementing" not in mc.command("BACKUP", "STATUS")[0]:
+                    time.sleep(0.03)
+            mc.command("EVAL", script, "2", "sc", "sk")
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and mc.command("GET", "sk")[0] != b"$3\r\nend\r\n":
+                time.sleep(0.05)
+            expect_raw(mc, ("WAIT", "1", "5000"), b":1\r\n")
+            expect_raw(mc, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+            key = "aof_script" if mode == "aof" else "backup_script"
+            ctx.check(key, mc.command("GET", "sc")[0] == b"$1\r\n1\r\n" and
+                      rc.command("GET", "sc")[0] == b"$1\r\n1\r\n" and
+                      rc.command("GET", "sk")[0] == b"$3\r\nend\r\n",
+                      "suspended script duplicated or lost writes")
+            if mode == "backup":
+                expect_raw(mc, ("BACKUP", "SEAL"), b"+OK\r\n")
+                bdir = os.path.join(sdir, "backupdir")
+                names = os.listdir(bdir)
+                base = [n for n in names if n.endswith(".rdb")][0]
+                incr = [n for n in names if n.endswith(".incr.aof")][0]
+                combined = os.path.join(sdir, "combined.aof")
+                with open(combined, "wb") as f:
+                    f.write(open(os.path.join(bdir, base), "rb").read())
+                    f.write(open(os.path.join(bdir, incr), "rb").read())
+                restore_aof = combined
+            else:
+                restore_aof = aof
+            try:
+                mc.command("SHUTDOWN", "NOSAVE")
+            except Exception:
+                pass
+            msrv.proc.wait(timeout=5)
+        finally:
+            mc.close()
+            rc.close()
+        rest = ctx.start_pulse(aof=restore_aof)
+        rcc = ctx.conn(rest)
+        try:
+            ctx.check(key, rcc.command("GET", "sc")[0] == b"$1\r\n1\r\n" and
+                      rcc.command("GET", "sk")[0] == b"$3\r\nend\r\n",
+                      "restored log duplicated suspended script writes")
+        finally:
+            rcc.close()
+    # A skipped stream command drops the link instead of moving the offset past it.
+    bad_port = free_port()
+    t2, errs2 = _staged_master(rdb, bad_port, {}, stream=enc("FOO", "bar") + enc("SET", "a", "1"))
+    srv = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    c = ctx.conn(srv)
+    try:
+        expect_raw(c, ("REPLICAOF", "127.0.0.1", str(bad_port)), b"+OK\r\n")
+        time.sleep(0.5)
+        expect_raw(c, ("DEBUG", "JOURNAL"), b"+OK\r\n")
+        oldv = c.command("GET", "old")[0]
+        av = c.command("GET", "a")[0]
+        st = info_of(c)
+        ctx.check("skipped", oldv == b"$4\r\nkeep\r\n" and av in (b"$-1\r\n", b"_\r\n") and
+                  st.get("slave_repl_offset") == "0",
+                  f"bytes were skipped while advancing the offset old={oldv!r} a={av!r} off={st.get('slave_repl_offset')} link={st.get('master_link_status')}")
+    finally:
+        c.close()
+        t2.join(2)
+
+
+@test("connect_edges", checks=("closed", "unresolved", "unreachable", "vanish", "migrate", "tls"), pulse_only=True, timeout=90)
+def connect_edges(ctx):
+    """Unavailable masters, MIGRATE targets and TLS dials fail cleanly and retry without spinning."""
+    def ticks(proc):
+        with open(f"/proc/{proc.pid}/stat") as f:
+            parts = f.read().split()
+        return int(parts[13]) + int(parts[14])
+    # Closed port, then the master starts later.
+    port = free_port()
+    r = ctx.start_pulse()
+    c = ctx.conn(r)
+    try:
+        expect_raw(c, ("REPLICAOF", "127.0.0.1", str(port)), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(r.proc)
+        time.sleep(0.4)
+        used = ticks(r.proc) - t0
+        ctx.check("closed", used < 15 and c.command("PING")[0] == b"+PONG\r\n", f"closed port used {used} ticks")
+        m = ctx.start_pulse(port=port)
+        mc = ctx.conn(m)
+        mc.command("SET", "late", "yes")
+        deadline = time.monotonic() + 8.0
+        up = False
+        while time.monotonic() < deadline:
+            if info_of(c).get("master_link_status") == "up" and c.command("GET", "late")[0] == b"$3\r\nyes\r\n":
+                up = True
+                break
+            time.sleep(0.05)
+        ctx.check("closed", up, "replica did not connect after the master started")
+        mc.close()
+    finally:
+        c.close()
+    # A name that does not resolve.
+    r2 = ctx.start_pulse()
+    c2 = ctx.conn(r2)
+    try:
+        expect_raw(c2, ("REPLICAOF", "no-such-master.invalid", "6379"), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(r2.proc)
+        time.sleep(0.4)
+        used = ticks(r2.proc) - t0
+        ctx.check("unresolved", used < 15 and c2.command("PING")[0] == b"+PONG\r\n" and
+                  info_of(c2).get("master_link_status") != "up", f"unresolved name used {used} ticks")
+    finally:
+        c2.close()
+    # Unreachable address with a short timeout.
+    r3 = ctx.start_pulse(extra_args=["--repl-timeout", "1"])
+    c3 = ctx.conn(r3)
+    try:
+        expect_raw(c3, ("REPLICAOF", "203.0.113.1", "6379"), b"+OK\r\n")
+        time.sleep(0.2)
+        t0 = ticks(r3.proc)
+        time.sleep(0.4)
+        used = ticks(r3.proc) - t0
+        ctx.check("unreachable", used < 15 and c3.command("PING")[0] == b"+PONG\r\n", f"unreachable address used {used} ticks")
+    finally:
+        c3.close()
+    # A listener that accepts and closes during the dial.
+    ls = socket.socket()
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(8)
+    ls.settimeout(0.1)
+    bad_port = ls.getsockname()[1]
+    stop = threading.Event()
+    def vanish():
+        while not stop.is_set():
+            try:
+                cs, _ = ls.accept()
+                cs.close()
+            except Exception:
+                pass
+    vt = threading.Thread(target=vanish, daemon=True)
+    vt.start()
+    r4 = ctx.start_pulse()
+    c4 = ctx.conn(r4)
+    try:
+        expect_raw(c4, ("REPLICAOF", "127.0.0.1", str(bad_port)), b"+OK\r\n")
+        time.sleep(0.2)
+        t0 = ticks(r4.proc)
+        time.sleep(0.4)
+        used = ticks(r4.proc) - t0
+        ctx.check("vanish", used < 15 and c4.command("PING")[0] == b"+PONG\r\n" and
+                  info_of(c4).get("master_link_status") != "up", f"vanishing master used {used} ticks")
+    finally:
+        c4.close()
+        stop.set()
+        vt.join(1)
+        ls.close()
+    # MIGRATE to closed, unresolved and unreachable targets returns promptly and leaves the key.
+    srv = ctx.start_pulse()
+    sc = ctx.conn(srv)
+    try:
+        expect_raw(sc, ("SET", "mk", "v"), b"+OK\r\n")
+        dead = free_port()
+        start = time.monotonic()
+        raw = sc.command("MIGRATE", "127.0.0.1", str(dead), "mk", "0", "1000")[0]
+        ctx.check("migrate", raw.startswith(b"-IOERR") and time.monotonic() - start < 3.0 and
+                  sc.command("GET", "mk")[0] == b"$1\r\nv\r\n" and sc.command("PING")[0] == b"+PONG\r\n", raw)
+        raw = sc.command("MIGRATE", "no-such-target.invalid", "6379", "mk", "0", "1000")[0]
+        ctx.check("migrate", raw.startswith(b"-IOERR") and sc.command("GET", "mk")[0] == b"$1\r\nv\r\n", raw)
+        raw = sc.command("MIGRATE", "203.0.113.1", "6379", "mk", "0", "100")[0]
+        ctx.check("migrate", raw.startswith(b"-IOERR") and sc.command("GET", "mk")[0] == b"$1\r\nv\r\n" and
+                  sc.command("PING")[0] == b"+PONG\r\n", raw)
+    finally:
+        sc.close()
+    # TLS replication to a closed port, then to a master that starts later.
+    files = tls_files(ctx)
+    tick = 0
+    ports = [0, 0, 0]
+    while 0 in ports:
+        p = free_port()
+        if p not in ports:
+            ports[ports.index(0)] = p
+    rport, rtls, mtls = ports
+    tr = ctx.start_pulse(port=rport, extra_args=tls_server_args(ctx, rtls, auth="no") + ["--tls-replication", "yes", "--repl-timeout", "1"])
+    tc = ctx.conn(tr)
+    try:
+        expect_raw(tc, ("REPLICAOF", "127.0.0.1", str(mtls)), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(tr.proc)
+        time.sleep(0.4)
+        used = ticks(tr.proc) - t0
+        ctx.check("tls", used < 15 and tc.command("PING")[0] == b"+PONG\r\n", f"TLS closed port used {used} ticks")
+        expect_raw(tc, ("REPLICAOF", "no-such-tls-master.invalid", str(mtls)), b"+OK\r\n")
+        time.sleep(0.15)
+        t0 = ticks(tr.proc)
+        time.sleep(0.4)
+        used = ticks(tr.proc) - t0
+        ctx.check("tls", used < 15 and tc.command("PING")[0] == b"+PONG\r\n", f"TLS unresolved name used {used} ticks")
+        expect_raw(tc, ("REPLICAOF", "203.0.113.1", str(mtls)), b"+OK\r\n")
+        time.sleep(0.2)
+        t0 = ticks(tr.proc)
+        time.sleep(0.4)
+        used = ticks(tr.proc) - t0
+        ctx.check("tls", used < 15 and tc.command("PING")[0] == b"+PONG\r\n", f"TLS unreachable address used {used} ticks")
+        expect_raw(tc, ("REPLICAOF", "127.0.0.1", str(mtls)), b"+OK\r\n")
+        tm = ctx.start_pulse(extra_args=tls_server_args(ctx, mtls, auth="no") + ["--tls-replication", "yes"])
+        tmc = ctx.conn(tm)
+        tmc.command("SET", "tlsdone", "1")
+        deadline = time.monotonic() + 10.0
+        ok = False
+        while time.monotonic() < deadline:
+            if info_of(tc).get("master_link_status") == "up" and tc.command("GET", "tlsdone")[0] == b"$1\r\n1\r\n":
+                ok = True
+                break
+            time.sleep(0.05)
+        ctx.check("tls", ok, "TLS replica did not connect after the master started")
+        tmc.close()
+    finally:
+        tc.close()
+
+
+@test("streamed_rdb_waits_ack", checks=("marker", "paused", "stream"), pulse_only=True, timeout=40, alone=True)
+def streamed_rdb_waits_ack(ctx):
+    """A streamed RDB is followed by no command bytes until the replica's first ACK, as Redis expects."""
+    master = ctx.start_pulse()
+    mc = ctx.conn(master)
+    s = socket.create_connection(("127.0.0.1", master.port), timeout=3)
+    s.settimeout(0.25)
+    try:
+        expect_raw(mc, ("SET", "pre", "v"), b"+OK\r\n")
+        s.sendall(enc("PING") + enc("REPLCONF", "listening-port", "43210") +
+                  enc("REPLCONF", "capa", "eof", "capa", "psync2") + enc("PSYNC", "?", "-1"))
+        buf = b""
+        deadline = time.monotonic() + 5.0
+        marker = None
+        offset = None
+        while time.monotonic() < deadline:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+            if marker is None and b"$EOF:" in buf:
+                h = buf.index(b"$EOF:")
+                e = buf.find(b"\r\n", h)
+                if e >= 0:
+                    marker = buf[h + 5:e]
+                    fr = buf.index(b"+FULLRESYNC ")
+                    offset = int(buf[fr:buf.index(b"\r\n", fr)].split()[-1])
+            if marker is not None:
+                h = buf.index(b"$EOF:")
+                e = buf.find(b"\r\n", h)
+                if e >= 0 and buf.find(marker, e + 2) >= 0:
+                    break
+        ctx.check("marker", marker is not None and len(marker) == 40 and offset is not None, repr(buf[:200]))
+        expect_raw(mc, ("SET", "streamed", "1"), b"+OK\r\n")
+        paused = True
+        try:
+            extra = s.recv(65536)
+            if extra:
+                paused = False
+        except socket.timeout:
+            pass
+        ctx.check("paused", paused, "command stream arrived before the replica ACK")
+        s.sendall(enc("REPLCONF", "ACK", str(offset)))
+        got = b""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and b"streamed" not in got:
+            try:
+                got += s.recv(65536)
+            except socket.timeout:
+                pass
+        ctx.check("stream", b"SET" in got and b"streamed" in got, repr(got[:200]))
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+        mc.close()
+
+
 @test(
     "vector_sets",
     checks=("vadd", "card", "dim", "mem", "scores", "attrs", "filter", "range", "dump", "expire", "copy"),
@@ -8349,6 +10040,7 @@ def vector_persistence(ctx):
     with ctx.conn(srv) as c:
         ctx.check("backup_r2p", data(c) == rdata2, "Pulse restore of Redis backup differs")
     srv.signal_and_wait(signal.SIGTERM, 3.0)
+
 
 
 def crc64_jones(data):

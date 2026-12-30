@@ -171,10 +171,6 @@ pub struct Scripts {
     pub command: Vec<Vec<u8>> = []
     /// The rest of the EXEC that runs the script.
     pub exec: Option<pulse.cmd_tx.Rest> = .None
-    /// Where in the journal the writes begin that belong together: those of a script or an EXEC.
-    pub mark: u64 = 0
-    /// They wait here while the script does.
-    pub held: std.bytes.Bytes = std.bytes.Bytes.new()
     /// How long the script ran so far, for the statistics of a script in an EXEC.
     pub spent: u64 = 0
     /// The error reply of the script comes from a command, which counted it.
@@ -262,7 +258,6 @@ fn why(e: Engine) -> Vec<u8> {
 fn begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut e: Engine, flags: u32, function: bool, now: i64) {
     let oom = ctx.db.over() && !ctx.make_room(ses.id)
     e.run = Run { flags, oom, function, began_ns: std.perf.now_ns(), now, now_us: ctx.now_us }
-    if !ses.in_exec { ctx.scripts.mark = ctx.db.journal.len() }
     e.ses.id = ses.id
     e.ses.user = ses.user
     e.ses.slot = ses.slot
@@ -271,6 +266,7 @@ fn begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut e: Engine, flags: u
     e.ses.resp = 2
     e.ses.no_touch = ses.no_touch
     e.ses.tracking = ses.tracking
+    e.ses.from_master = ses.from_master
     e.ses.in_exec = true
     e.ses.script = true
     e.vm.clock = (ctx.process.main.user + ctx.process.main.sys).to_f64() / 1_000_000.0
@@ -321,7 +317,7 @@ pub fn run(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move e: Engine, j
         end(mut ctx, ses, move eng)
         return .Continue
     }
-    if !ses.in_exec { eng.run.journal = pulse.cmd.journal_begin(ctx) ?? std.u64.MAX }
+    if !ses.in_exec { eng.run.journal = pulse.cmd.journal_begin(mut ctx) ?? std.u64.MAX }
     let until = if ctx.busy_ns == 0 { std.u64.MAX } else { eng.run.began_ns.saturating_add(ctx.busy_ns) }
     if go(mut ctx, ses, move eng, until, mut out) { return .Continue }
     if job.function { for i in 0..p.argc() { ctx.scripts.command.push(p.arg(buf, i).to_vec()) } }
@@ -338,11 +334,6 @@ pub fn go_on(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.
     ctx.scripts.busy = false
     ctx.db.limit = eng.run.limit
     ctx.db.journaling = eng.run.journaling
-    ctx.scripts.mark = ctx.db.journal.len()
-    if ctx.scripts.mark == 0 { std.mem.swap(mut ctx.db.journal, mut ctx.scripts.held) } else { ctx.db.journal.push_bytes(ctx.scripts.held.view_of()) }
-    ctx.scripts.held.clear()
-    // The bytes before the script may have gone to the log meanwhile; its writes start here now.
-    if eng.run.journal != std.u64.MAX { eng.run.journal = ctx.scripts.mark }
     if ctx.scripts.kill {
         eng.vm.failed = eng.vm.place()
         let b = std.bytes.Bytes.new()
@@ -402,12 +393,7 @@ fn suspend(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
     ctx.scripts.busy = true
     ctx.scripts.owner = ses.id
     ctx.scripts.owner_fd = ses.fd
-    // What it wrote so far goes to the append-only file together with the rest.
-    let mark = ctx.scripts.mark
-    if mark == 0 { std.mem.swap(mut ctx.db.journal, mut ctx.scripts.held) } else {
-        ctx.scripts.held.push_bytes(ctx.db.journal.view_of()[mark..ctx.db.journal.len()])
-        ctx.db.journal.truncate(mark)
-    }
+    // Its bytes stay in the open journal group until the script ends or resumes.
     eng.run.journaling = ctx.db.journaling
     ctx.db.journaling = false
     // With no memory left, no command takes the short path that doesn't look at `busy`.
@@ -473,8 +459,10 @@ fn push_place(mut b: std.bytes.Bytes, e: Engine) {
 /// The reply for the error that ended the script.
 fn fail_reply(mut ctx: pulse.ctx.Ctx, mut e: Engine, mut out: std.bytes.Bytes) {
     let b = std.bytes.Bytes.new()
-    b.push_bytes(error_text(mut ctx, e))
-    push_place(mut b, e)
+    let msg = error_text(mut ctx, e)
+    let plain = e.run.function && (msg.view_of().starts_with(b"READONLY ") || msg.view_of().starts_with(b"NOREPLICAS "))
+    b.push_bytes(msg.view_of())
+    if !plain { push_place(mut b, e) }
     pulse.resp.error(mut out, b.view_of())
 }
 
@@ -728,6 +716,13 @@ fn refusal(mut ctx: pulse.ctx.Ctx, mut e: Engine, found: Option<u64>) -> Option<
     if flags & pulse.table.FLAG_NOSCRIPT != 0 { return .Some(b"ERR This Redis command is not allowed from script".to_vec()) }
     if e.run.flags & NO_WRITES != 0 && pulse.cmd.writes(id) {
         return .Some(b"ERR Write commands are not allowed from read-only scripts.".to_vec())
+    }
+    let changes = pulse.cmd.writes(id) && id != pulse.table.C_PUBLISH && id != pulse.table.C_SPUBLISH && !e.ses.from_master
+    if changes && pulse.repl.is_replica_ro(ctx) {
+        return .Some(b"READONLY You can't write against a read only replica.".to_vec())
+    }
+    if changes && pulse.repl.under_min_replicas(ctx) {
+        return .Some(b"NOREPLICAS Not enough good replicas to write.".to_vec())
     }
     if !ctx.users.is_free(e.ses.user) && pulse.cmd_acl.denied(mut ctx, e.ses, e.p, e.args.view_of(), id) is .Some(r) {
         let text = pulse.cmd_acl.no_permission(ctx, e.ses, id, r)

@@ -260,6 +260,27 @@ pub struct Db {
     lfu_rng: u64 = 0x9e37_79b9_7f4a_7c15
     /// Whether changes are recorded in `journal`.
     pub journaling: bool = false
+    /// During a read on a replica, field expiries at or before this time are hidden, never removed.
+    pub hide_now: i64 = 0
+    pub hide_saved: i64 = 0
+    pub hook_journal: u64 = 0
+    /// A replica hides expired keys without removing or logging them.
+    pub replica: bool = false
+    /// The absolute position of `journal[0]` in the shared stream. Consumers keep absolute positions.
+    pub journal_base: u64 = 0
+    /// The consumers of the journal, with their own absolute read positions.
+    pub journal_aof_on: bool = false
+    pub journal_aof_at: u64 = 0
+    /// Absolute position through which the current append-only file was really fsynced.
+    pub journal_aof_synced: u64 = 0
+    pub journal_repl_on: bool = false
+    pub journal_repl_at: u64 = 0
+    pub journal_backup_on: bool = false
+    pub journal_backup_at: u64 = 0
+    /// An open group (script, transaction or streamed MULTI). Consumers see only complete groups.
+    pub journal_group: u8 = 0
+    pub journal_group_start: u64 = 0
+    pub journal_group_live: bool = false
     /// The database that the last request of the log runs in.
     pub journal_db: u64 = 0
     /// About how much memory the keys and values of all databases take. A value that is a collection
@@ -711,7 +732,9 @@ pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
     let hash = hash_of(db, k)
     let flags = 0u8
     let used: Option<u32> = .None
-    if seek(db, k, hash) is .Some(i) && late(db, i) { drop_expired(mut db, k, i) }
+    if seek(db, k, hash) is .Some(i) && late(db, i) {
+        if db.replica { remove_at(mut db, i) } else { drop_expired(mut db, k, i) }
+    }
     if seek(db, k, hash) is .Some(i) {
         flags = db.entries[i].flags & KEY_NO_EVICT
         used = .Some(db.entries[i].access)
@@ -914,6 +937,7 @@ pub fn Db.average_ttl(db: Db, n: u64, now: i64) -> i64 {
 /// Makes the log's next request run in the active database.
 @inline(always)
 pub fn Db.journal_here(mut db: Db) {
+    if db.journal_group != 0 && db.journaling { db.journal_group_live = true }
     if db.journal_db != db.active { journal_select(mut db) }
 }
 
@@ -924,6 +948,141 @@ priv fn journal_select(mut db: Db) {
     pulse.resp.array(mut db.journal, 2)
     pulse.resp.bulk(mut db.journal, "SELECT")
     pulse.resp.bulk(mut db.journal, n.view_of())
+}
+
+/// Appends a plain `SET key value` for a captured large string, copying it into the journal once.
+pub fn Db.journal_large_set(mut db: Db, key: [u8], value: [u8]) {
+    db.journal_here()
+    db.journal.push_str("*3\r\n$3\r\nSET\r\n$")
+    db.journal.push_u64(key.len())
+    db.journal.push_str("\r\n")
+    db.journal.push_bytes(key)
+    db.journal.push_str("\r\n$")
+    db.journal.push_u64(value.len())
+    db.journal.push_str("\r\n")
+    db.journal.push_bytes(value)
+    db.journal.push_str("\r\n")
+}
+
+/// The absolute end of the shared journal stream.
+@inline(always)
+pub fn Db.journal_end(db: Db) -> u64 { db.journal_base + db.journal.len() }
+
+/// The end up to which consumers may read: an open group is invisible until it closes.
+@inline(always)
+pub fn Db.journal_visible_end(db: Db) -> u64 {
+    if db.journal_group != 0 { db.journal_group_start } else { db.journal_end() }
+}
+
+/// Opens a group at the current end. Consumers stop at this boundary until it closes.
+pub fn Db.journal_open_group(mut db: Db, live: bool) -> bool {
+    if db.journal_group != 0 { return false }
+    db.journal_group_start = db.journal_end()
+    db.journal_group = 1
+    db.journal_group_live = live
+    true
+}
+
+/// Closes the open group; its bytes become visible to every consumer together.
+pub fn Db.journal_close_group(mut db: Db) {
+    db.journal_group = 0
+    db.journal_group_live = false
+}
+
+/// Whether a snapshot or log rewrite would see half of an open group's writes.
+pub fn Db.journal_safe_snapshot(db: Db) -> bool {
+    db.journal_group == 0 || !db.journal_group_live
+}
+
+/// The bytes of the journal from absolute position `from` to the visible end, or [] if past it.
+pub fn Db.journal_since(db: Db, from: u64) -> [u8] {
+    let end = db.journal_visible_end()
+    if from >= end || from < db.journal_base { return [] }
+    let start = from - db.journal_base
+    let last = end - db.journal_base
+    db.journal.view_of()[start..last]
+}
+
+/// Takes back unread bytes after a script/transaction group is rewritten. No active consumer may
+/// have read past `to`.
+pub fn Db.journal_retract(mut db: Db, to: u64) -> bool {
+    let end = db.journal_base + db.journal.len()
+    if to < db.journal_base || to > end { return false }
+    if db.journal_group != 0 && to < db.journal_group_start { return false }
+    if db.journal_aof_on && db.journal_aof_at > to { return false }
+    if db.journal_repl_on && db.journal_repl_at > to { return false }
+    if db.journal_backup_on && db.journal_backup_at > to { return false }
+    db.journal.truncate(to - db.journal_base)
+    true
+}
+
+/// Drops the prefix of the journal that every active consumer has passed. Bytes stay while any
+/// consumer still has to read them, and an open group is never dropped.
+pub fn Db.journal_trim(mut db: Db) {
+    let end = db.journal_visible_end()
+    let cut = end
+    if db.journal_aof_on && db.journal_aof_at < cut { cut = db.journal_aof_at }
+    if db.journal_repl_on && db.journal_repl_at < cut { cut = db.journal_repl_at }
+    if db.journal_backup_on && db.journal_backup_at < cut { cut = db.journal_backup_at }
+    if cut < db.journal_base { cut = db.journal_base }
+    if cut > end { cut = end }
+    if cut > db.journal_base {
+        db.journal.consume(cut - db.journal_base)
+        db.journal_base = cut
+    }
+    if db.journal.len() == 0 && db.journal.cap() > 1_048_576 {
+        db.journal = std.bytes.Bytes.new()
+    }
+}
+
+/// Checks that the journal is whole RESP commands with balanced groups, and that every active
+/// consumer starts at a group boundary and does not pass the visible end.
+pub fn Db.journal_check(db: Db) -> bool {
+    let view = db.journal.view_of()
+    if !journal_slice_ok(db, view, 0, db.journal.len()) { return false }
+    if db.journal_group != 0 {
+        if db.journal_group_start < db.journal_base || db.journal_group_start > db.journal_end() { return false }
+        if !journal_slice_ok(db, view, 0, db.journal_group_start - db.journal_base) { return false }
+    }
+    let visible = db.journal_visible_end()
+    if db.journal_aof_on {
+        if db.journal_aof_at < db.journal_base || db.journal_aof_at > visible { return false }
+        if !journal_slice_ok(db, view, db.journal_aof_at - db.journal_base, visible - db.journal_base) { return false }
+    }
+    if db.journal_repl_on {
+        if db.journal_repl_at < db.journal_base || db.journal_repl_at > visible { return false }
+        if !journal_slice_ok(db, view, db.journal_repl_at - db.journal_base, visible - db.journal_base) { return false }
+    }
+    if db.journal_backup_on {
+        if db.journal_backup_at < db.journal_base || db.journal_backup_at > visible { return false }
+        if !journal_slice_ok(db, view, db.journal_backup_at - db.journal_base, visible - db.journal_base) { return false }
+    }
+    true
+}
+
+priv fn journal_slice_ok(db: Db, view: [u8], from: u64, to: u64) -> bool {
+    let _ = db
+    if from > to || to > view.len() { return false }
+    let parser = pulse.resp.Parser { max_bulk: 4_294_967_295, max_args: 4_294_967_295 }
+    let bytes = view[from..to]
+    let depth = false
+    loop {
+        match parser.next(bytes) {
+            .Ready => {
+                let name = parser.arg(bytes, 0)
+                if pulse.cmd.name_is(name, "MULTI") {
+                    if depth { return false }
+                    depth = true
+                } else if pulse.cmd.name_is(name, "EXEC") {
+                    if !depth { return false }
+                    depth = false
+                }
+                parser.finish()
+            }
+            .Need => return parser.start == bytes.len() && !depth,
+            .Bad(_) | .Quoted => return false,
+        }
+    }
 }
 
 /// Appends `DEL k` to the journal when journaling is on.
@@ -1091,6 +1250,10 @@ fn size_place(db: Db, e: Entry) -> u64 {
 @inline(always)
 priv fn add(mut db: Db, move e: Entry) {
     if db.tell_new { note_expired(mut db, e.blob.view_of()[0..e.klen.to_u64()], .New, false, []) }
+    if db.replica {
+        let k = e.blob[0..e.klen.to_u64()]
+        if seek(db, k, e.hash) is .Some(old) { remove_at(mut db, old) }
+    }
     insert(mut db, move e)
 }
 
@@ -1226,6 +1389,7 @@ pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> {
     let .Some(i) = seek(db, k, hash_of(db, k)) else { return .None }
     let exp = db.entries[i].expire_ms
     if exp != 0 && now != 0 && exp <= now {
+        if db.replica { return .None }
         drop_expired(mut db, k, i)
         return .None
     }
@@ -1266,6 +1430,13 @@ priv fn miss(mut db: Db, k: [u8]) {
 }
 
 pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool {
+    if db.replica {
+        let h = hash_of(db, k)
+        let .Some(i) = seek(db, k, h) else { return false }
+        let was_live = !late(db, i)
+        remove_at(mut db, i)
+        return was_live
+    }
     let .Some(i) = Db.find(mut db, k, now) else { return false }
     remove_at(mut db, i)
     true
@@ -1376,17 +1547,25 @@ priv fn note_set(mut db: Db, k: [u8]) {
 }
 
 /// `set` for a command that changes the string at `k`, and doesn't replace it.
+@cold
+fn expire_now(mut db: Db, k: [u8], i: u64) {
+    if db.replica { remove_at(mut db, i) } else { drop_expired(mut db, k, i) }
+}
+
 pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let hash = hash_of(db, k)
     let found = seek(db, k, hash)
     if found is .Some(old) {
-        if late(db, old) { drop_expired(mut db, k, old); found = .None }
+        if late(db, old) {
+            expire_now(mut db, k, old)
+            found = .None
+        }
     }
     let .Some(i) = found else {
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
         return
     }
-    if expire_ms != 0 || db.entries[i].expire_ms != 0 { note_expiry(mut db, i, expire_ms) }
+    if (expire_ms | db.entries[i].expire_ms) != 0 { note_expiry(mut db, i, expire_ms) }
     db.entries[i].flags &= KEY_NO_EVICT
     let was = db.entries[i].blob.len()
     if db.entries[i].kind != .Str {
@@ -1922,7 +2101,7 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
 /// Looks at up to `budget` entries from `cursor` on, wrapping round, and removes and journals the
 /// expired ones. Returns how many it removed.
 pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
-    if db.volatile == 0 || now == 0 || budget == 0 { return 0 }
+    if db.replica || db.volatile == 0 || now == 0 || budget == 0 { return 0 }
     let n = db.entries.len()
     if n == 0 { return 0 }
     let limit = if budget < n { budget } else { n }
@@ -2053,6 +2232,41 @@ pub fn Db.hash_has_expiries(db: Db, id: u32) -> bool {
     pulse.dict.Dict.has_expiries(db.hashes.at[id].map)
 }
 
+/// Whether field `field` of hash/set `id` is expired and must be hidden on a replica read.
+@inline(always)
+pub fn Db.hash_field_expired(db: Db, id: u32, field: [u8]) -> bool {
+    if db.hide_now == 0 || id.to_u64() >= db.hashes.at.len() { return false }
+    let d = db.hashes.at[id].map
+    if !pulse.dict.Dict.has_expiries(d) { return false }
+    match pulse.dict.Dict.expiry(d, field) {
+        .Some(at) => at != 0 && at <= db.hide_now,
+        .None => false,
+    }
+}
+
+@inline(always)
+pub fn Db.hash_field_expired_hashed(db: Db, id: u32, field: [u8], h: u64) -> bool {
+    if db.hide_now == 0 || id.to_u64() >= db.hashes.at.len() { return false }
+    let d = db.hashes.at[id].map
+    if !pulse.dict.Dict.has_expiries(d) { return false }
+    match pulse.dict.Dict.expiry_hashed(d, field, h) {
+        .Some(at) => at != 0 && at <= db.hide_now,
+        .None => false,
+    }
+}
+
+/// Number of fields of hash/set `id` visible now (expired ones hidden during a replica read).
+pub fn Db.hash_live_len_id(db: Db, id: u32) -> u64 {
+    if id.to_u64() >= db.hashes.at.len() { return 0 }
+    let d = db.hashes.at[id].map
+    if db.hide_now == 0 || !pulse.dict.Dict.has_expiries(d) { return d.len() }
+    let n: u64 = 0
+    for i in 0..d.len() {
+        if !db.hash_field_expired_hashed(id, d.at(i).0, d.hash_at(i)) { n += 1 }
+    }
+    n
+}
+
 /// Appends `HDEL key field...`, or `SREM` for a set, to the journal when journaling is on.
 /// Several requests when there are many, since replay limits the size of one.
 pub fn Db.journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>, set: bool) {
@@ -2158,6 +2372,7 @@ pub fn Db.expiring(db: Db) -> bool {
 /// ten times a second, and sooner when it returns true: then there was more to do than `budget`,
 /// the number of keys it may remove from each database.
 pub fn Db.tend(mut db: Db, now: i64, budget: u64) -> bool {
+    if db.replica { return false }
     let home = db.active
     let more = tend_active(mut db, now, budget)
     for n in 0..db.saved.len() {
@@ -2395,4 +2610,55 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
         db.entries[i].blob[pos] = db.entries[i].blob[pos] & (255u8 ^ mask)
     }
     BitResult { old, grown: byte >= old_len }
+}
+
+/// An empty keyspace that keeps the settings and accounting of `db`.
+pub fn Db.shell(db: Db) -> Db {
+    let out = Db.new(db.key)
+    out.databases = db.databases
+    out.journaling = db.journaling
+    out.journal_db = db.journal_db
+    let at = db.journal_base + db.journal.len()
+    out.journal_base = at
+    out.journal_aof_on = db.journal_aof_on
+    out.journal_aof_at = at
+    out.journal_aof_synced = at
+    out.journal_repl_on = db.journal_repl_on
+    out.journal_repl_at = at
+    out.journal_backup_on = db.journal_backup_on
+    out.journal_backup_at = at
+    out.other = db.other
+    out.hooked = db.hooked
+    out.tell_misses = db.tell_misses
+    out.tell_new = db.tell_new
+    out.replica = db.replica
+    out
+}
+
+/// Replaces the keys and values of `db` with those of `src`, keeping its settings.
+pub fn Db.adopt_data(mut db: Db, mut src: Db) {
+    db.active = src.active
+    db.clock = src.clock
+    db.at_ms = src.at_ms
+    db.entries = std.mem.take(mut src.entries)
+    db.slots = std.mem.take(mut src.slots)
+    db.next = std.mem.take(mut src.next)
+    db.volatile = src.volatile
+    db.cursor = src.cursor
+    db.sizes = std.mem.take(mut src.sizes)
+    db.waste = std.mem.take(mut src.waste)
+    db.due = std.mem.replace(mut src.due, Due {})
+    db.hash_heap = std.mem.take(mut src.hash_heap)
+    db.hash_seq = src.hash_seq
+    db.lists = std.mem.replace(mut src.lists, Pool<List> { at: [] })
+    db.hashes = std.mem.replace(mut src.hashes, Pool<Hash> { at: [] })
+    db.zsets = std.mem.replace(mut src.zsets, Pool<ZSet> { at: [] })
+    db.streams = std.mem.replace(mut src.streams, Pool<pulse.stream.Stream> { at: [] })
+    db.arrays = std.mem.replace(mut src.arrays, Pool<pulse.array.Array> { at: [] })
+    db.saved = std.mem.take(mut src.saved)
+    db.held = src.held
+    db.tables = src.tables
+    db.open_kind = src.open_kind
+    db.open_id = src.open_id
+    db.pending_expired = std.mem.take(mut src.pending_expired)
 }

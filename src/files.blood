@@ -4,7 +4,7 @@ namespace pulse.files
 
 /// What a command wants done.
 @derive(Copy, Eq)
-pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Disk(pulse.save.Ask) }
+pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Disk(pulse.save.Ask), Migrate, ReplSync }
 
 /// `back` is how far before the end of the output the reply starts, in case it goes wrong, and 0 if the
 /// client gets none. `text` is what to save, and `changed` the settings with their old and new values, to
@@ -15,6 +15,8 @@ pub struct Wish {
     pub back: u64
     pub text: Vec<u8> = []
     pub changed: Vec<(str, str, str)> = []
+    /// Which MIGRATE job in `Ctx.migrate.jobs` this is.
+    pub job: u64 = 0
 }
 
 pub const OK_LEN: u64 = 5
@@ -37,11 +39,24 @@ pub fn wish_listen(mut ctx: pulse.ctx.Ctx, command: u64, move changed: Vec<(str,
 }
 
 /// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
-pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops } {
+pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels, pulse.repl.Spawn, pulse.tls.Ops } {
     let gone = false
     let wishes = std.mem.take(mut ctx.wishes)
     for i in 0..wishes.len() {
         let task = wishes[i].task
+        if task is .Migrate {
+            let reply = std.bytes.Bytes.new()
+            pulse.cmd_migrate.fulfil_job(mut ctx, wishes[i].job, mut reply)
+            let back = wishes[i].back
+            if back > 0 {
+                let at = out.len() - back
+                let rest = out.view_of()[std.bytes.find_byte(out.view_of(), at, out.len(), '\n') + 1..out.len()].to_vec()
+                out.truncate(at)
+                out.push_bytes(reply.view_of())
+                out.push_bytes(rest)
+            }
+            continue
+        }
         let why: Option<str> = match task {
             .LoadUsers => match load_users(ctx) {
                 .Ok(users) => {
@@ -57,6 +72,8 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
                 .Some(text) => { undo(mut ctx, mut wishes, i); reconcile(mut ctx); .Some(text) },
             },
             .Disk(ask) => pulse.save.Disk.perform(mut ctx, ask),
+            .Migrate => .None,
+            .ReplSync => { pulse.repl.start_sync_job(mut ctx, wishes[i].job); .None },
         }
         // Who stops the server hears nothing.
         let text = why ?? if ctx.shutdown { "" } else { continue }

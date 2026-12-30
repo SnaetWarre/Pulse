@@ -124,6 +124,13 @@ pub struct Client {
     /// How long its command ran before it blocked, in nanoseconds.
     pub spent: u64 = 0
     pub tracking: pulse.track.Tracking = pulse.track.Tracking {}
+    /// A connection from a replica to this server (flags S).
+    pub replica_link: bool = false
+    /// This server's connection to its master (flags M).
+    pub master_link: bool = false
+    /// Absolute journal position of this client's last write, and the replication offset it maps to.
+    pub woff_journal: u64 = 0
+    pub woff_repl: i64 = 0
     /// The stream id while this client is sending a large GET reply, else -1.
     pub stream_watch: i64 = -1
 }
@@ -248,6 +255,8 @@ pub enum Errand {
     /// End its wait, as if its time was up or with an error.
     GiveUp
     Unblock
+    /// A WAIT or WAITAOF whose replicas caught up.
+    ReplWait
 }
 
 /// One connection's state. Owned by the connection, passed to command handlers.
@@ -259,6 +268,10 @@ pub struct Session {
     /// MULTI state.
     pub multi: bool = false
     pub multi_error: bool = false
+    /// A transaction received from the master stream, queued until EXEC.
+    pub master_tx: bool = false
+    pub master_tx_cmds: Vec<Vec<u8>> = []
+    pub master_tx_raw: std.bytes.Bytes = std.bytes.Bytes.new()
     /// CLIENT REPLY mode: 0 on, 1 off, 2 skip (with skip_left counting down).
     pub reply_mode: u8 = 0
     pub skip_replies: u64 = 0
@@ -310,6 +323,10 @@ pub struct Session {
     pub closing: bool = false
     pub fd: i32 = -1
     pub traffic: Traffic = Traffic {}
+    /// Commands from the master stream bypass the client gates.
+    pub from_master: bool = false
+    /// A connection from a replica to this server.
+    pub replica_link: bool = false
 }
 
 pub fn Session.new() -> Session {
@@ -463,6 +480,12 @@ pub struct Ctx {
     pub backup: Vec<pulse.backup.State> = []
     /// The `array-` settings.
     pub shape: pulse.array.Shape = pulse.array.Shape {}
+    /// MIGRATE jobs and cached target sockets.
+    pub migrate: pulse.cmd_migrate.State = pulse.cmd_migrate.State {}
+    /// Replication state: role, offsets, backlog, replicas and the master link.
+    pub repl: pulse.repl.State = pulse.repl.State {}
+    /// The outgoing TLS client of the master link, when tls-replication is on.
+    pub link_tls: Option<pulse.tls.Client> = .None
     /// Set by GET when it starts a large reply that the server sends in pieces.
     pub stream: Option<StreamStart> = .None
     /// Clients whose large reply is still being sent.
@@ -619,6 +642,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
     if eq_ci(name, "save") || eq_ci(name, "stop-writes-on-bgsave-error") || eq_ci(name, "auto-aof-rewrite-percentage") || eq_ci(name, "auto-aof-rewrite-min-size") || eq_ci(name, "appendfsync") { pulse.save.configure(mut ctx) }
     if eq_ci(name, "tracking-table-max-keys") { ctx.track.max_keys = ctx.config_u64(name) }
+    pulse.repl.gates_changed(mut ctx, name)
     if eq_ci(name, "requirepass") && ctx.users.all[0] is .Some(_) {
         let u = ctx.users.duplicate(0)
         let _ = u.rule(std.bytes.of_str(if value.len > 0 { "resetpass" } else { "nopass" }), false)
@@ -761,6 +785,7 @@ pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }
     pulse.track.stop(mut ctx, slot)
     ctx.stop_monitor(sid)
+    pulse.repl.client_gone(mut ctx, slot, sid)
     ctx.db.other -= ctx.clients[slot].traffic.input_cap + ctx.clients[slot].traffic.output_cap + ctx.clients[slot].traffic.queued
     ctx.clients[slot] = Client {}
     ctx.free_clients.push(slot)
@@ -1381,6 +1406,8 @@ pub fn Ctx.prop_i64(mut ctx: Ctx, x: i64) {
 /// Blocks `ses` until one of `keys` holds a value of type `kind` (see `Wait`), or `deadline_ms` passes
 /// (0 for never).
 pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, kind: Option<pulse.db.Kind>, deadline_ms: i64) {
+    // A hostile master must never be able to park the replica's link session in a blocking command.
+    if ses.from_master { return }
     ctx.db.news = true
     ses.blocked = true
     // It still has its place in the queue.
@@ -1543,9 +1570,13 @@ pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
 
 /// When the next blocked client needs attention or the pause ends, 0 for never.
 pub fn Ctx.next_wake(ctx: Ctx) -> i64 {
-    let .Some(due) = ctx.timers.next() else { return ctx.pause_until_ms }
-    let at = due.to_i64()
-    if ctx.pause_until_ms != 0 && ctx.pause_until_ms < at { ctx.pause_until_ms } else { at }
+    let at: i64 = if ctx.timers.next() is .Some(due) { due.to_i64() } else { 0 }
+    let out = if ctx.pause_until_ms != 0 && (at == 0 || ctx.pause_until_ms < at) { ctx.pause_until_ms } else { at }
+    if pulse.repl.any_work(ctx) {
+        let r = pulse.repl.next_wake(ctx)
+        if r != 0 && (out == 0 || r < out) { out = r }
+    }
+    out
 }
 
 /// How many clients wait with a timeout.

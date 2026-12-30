@@ -114,6 +114,67 @@ def _replication_custom(worker):
                 pass
 
 
+def _migrate_custom(worker):
+    history = []
+    procs = []
+    try:
+        def start_pair(kind, binpath):
+            extra = ["--repl-diskless-sync-delay", "0"] if kind == "redis" else None
+            return (
+                worker.start_extra("source", kind=kind, binary=binpath, extra_args=extra),
+                worker.start_extra("dest", kind=kind, binary=binpath, extra_args=extra),
+            )
+        ct_s, ct_d = start_pair(worker.target_cfg.get("kind", "redis"), worker.target_cfg["binary"])
+        cr_s, cr_d = start_pair(worker.ref_cfg.get("kind", "redis"), worker.ref_cfg["binary"])
+        procs += [ct_s, ct_d, cr_s, cr_d]
+        ts = harness.open_client(ct_s.host, ct_s.port)
+        td = harness.open_client(ct_d.host, ct_d.port)
+        rs = harness.open_client(cr_s.host, cr_s.port)
+        rd = harness.open_client(cr_d.host, cr_d.port)
+        try:
+            for c in (ts, rs):
+                history.append("SET source key")
+                if c.send_raw(resp("SET", "mk", "value")) != 9:
+                    pass
+                raw = c.read_reply(timeout=2.0)
+                if raw != b"+OK\r\n":
+                    raise CaseFailure("SET failed", history=history, target_reply=raw, reference_reply=b"+OK\r\n",
+                                      diff=harness.first_diff(raw, b"+OK\r\n"))
+            history.append("MIGRATE mk to destination")
+            ts.send_raw(resp("MIGRATE", "127.0.0.1", str(ct_d.port), "mk", "0", "2000"))
+            rs.send_raw(resp("MIGRATE", "127.0.0.1", str(cr_d.port), "mk", "0", "2000"))
+            rt = ts.read_reply(timeout=3.0)
+            rr = rs.read_reply(timeout=3.0)
+            if rt != rr:
+                raise CaseFailure("MIGRATE reply differs", history=history, target_reply=rt, reference_reply=rr,
+                                  diff=harness.first_diff(rt, rr))
+            history.append("GET destination after MIGRATE")
+            td.send_raw(resp("GET", "mk"))
+            rd.send_raw(resp("GET", "mk"))
+            vt = td.read_reply(timeout=2.0)
+            vr = rd.read_reply(timeout=2.0)
+            if vt != vr or vt != raw_bulk("value"):
+                raise CaseFailure("migrated value differs", history=history, target_reply=vt, reference_reply=vr,
+                                  diff=harness.first_diff(vt, vr))
+            history.append("GET source after MIGRATE")
+            ts.send_raw(resp("GET", "mk"))
+            rs.send_raw(resp("GET", "mk"))
+            st = ts.read_reply(timeout=2.0)
+            sr = rs.read_reply(timeout=2.0)
+            if st != sr or st != b"$-1\r\n":
+                raise CaseFailure("source key not deleted", history=history, target_reply=st, reference_reply=sr,
+                                  diff=harness.first_diff(st, sr))
+        finally:
+            for c in (ts, td, rs, rd):
+                c.close()
+    finally:
+        for p in procs:
+            try:
+                p.stop(timeout=1.5)
+            except Exception:
+                pass
+
+
 def build():
     cases = []
 
@@ -163,5 +224,6 @@ def build():
     ]))
 
     cases.append(C("replication-pair", "replicaof", [], custom=_replication_custom))
+    cases.append(C("migrate-pair", "migrate", [], custom=_migrate_custom))
 
     return cases

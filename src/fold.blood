@@ -361,9 +361,14 @@ pub fn Db.folded_sorted(db: Db, i: u64) -> Vec<i64> {
 /// a set, but not of a folded set of integers. Moves `at` to the next one.
 pub fn Db.hash_next(db: Db, f: Found, mut at: u64) -> Option<([u8], [u8])> from { db } {
     if f.id != FOLDED {
-        if at >= db.hashes.at[f.id].map.len() { return .None }
-        at += 1
-        return .Some(db.hashes.at[f.id].map.at(at - 1))
+        let n = db.hashes.at[f.id].map.len()
+        while at < n {
+            let pair = db.hashes.at[f.id].map.at(at)
+            at += 1
+            if db.hash_field_expired(f.id, pair.0) { continue }
+            return .Some(pair)
+        }
+        return .None
     }
     let b = folded(db, f.entry)
     if at == 0 { at = 2 }
@@ -373,23 +378,19 @@ pub fn Db.hash_next(db: Db, f: Found, mut at: u64) -> Option<([u8], [u8])> from 
     .Some((k, v))
 }
 
-/// The value of `field` in the hash that `glance` found.
-@inline(always)
 pub fn Db.hash_get(db: Db, f: Found, field: [u8]) -> Option<[u8]> from { db } {
     if f.id == FOLDED { return db.folded_get(f.entry, field) }
+    if db.hash_field_expired(f.id, field) { return .None }
     db.hashes.at[f.id].map.get(field)
 }
 
-/// Whether the hash or set that `glance` found has `field`.
-@inline(always)
 pub fn Db.hash_has(db: Db, f: Found, field: [u8]) -> bool {
     if f.id == FOLDED { return db.folded_has(f.entry, field) }
+    if db.hash_field_expired(f.id, field) { return false }
     db.hashes.at[f.id].map.contains(field)
 }
 
-/// How many fields the hash or members the set has that `glance` found.
-@inline(always)
-pub fn Db.hash_len(db: Db, f: Found) -> u64 { if f.id == FOLDED { db.folded_len(f.entry) } else { db.hashes.at[f.id].map.len() } }
+pub fn Db.hash_len(db: Db, f: Found) -> u64 { if f.id == FOLDED { db.folded_len(f.entry) } else { db.hash_live_len_id(f.id) } }
 
 /// The value of `field` in the folded hash of entry `i`.
 pub fn Db.folded_get(db: Db, i: u64, field: [u8]) -> Option<[u8]> from { db } {

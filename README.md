@@ -69,7 +69,7 @@ Pulse also starts with a Redis configuration file, with settings as options, or 
 ./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
 ```
 
-It refuses a setting that asks for something it can't do yet, such as `replicaof` or `cluster-enabled yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port`, `tls-port`, `appendonly` and the other `tls-*` settings Redis allows it to change while Pulse runs.
+It refuses a setting that asks for something it can't do yet, such as `cluster-enabled yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port`, `tls-port`, `appendonly` and the other `tls-*` settings Redis allows it to change while Pulse runs.
 
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
@@ -86,7 +86,7 @@ Set `tls-port` to serve TLS beside the plain port on every `bind` address. Pulse
   --tls-ca-cert-file root.pem --tls-auth-clients yes
 ```
 
-Pulse implements the `tls-*` settings that `CONFIG GET tls-*` lists: certificate and key files (including encrypted keys with `tls-key-file-pass`), CA file and directory, client certificates (`tls-auth-clients` `yes`, `no` or `optional`), TLS 1.2 and 1.3 protocol lists, `tls-ciphers` and `tls-ciphersuites`, `tls-groups`, `tls-prefer-server-ciphers`, DH parameters, session caching and its size and timeout, `tls-port` and `max-new-tls-connections-per-cycle`. Client key settings and `tls-expected-peer-name` configure the outgoing TLS client mode used by future replication and `MIGRATE` work, not yet by commands. An outgoing connection always verifies the server's certificate and host name or IP against `tls-ca-cert-file` or `tls-ca-cert-dir`, and refuses to connect when neither is set. `tls-auth-clients-user CN` uses the client certificate's common name as the ACL user when a user of that name exists. `tls-replication` and `tls-cluster` do nothing because replication and clustering are not supported.
+Pulse implements the `tls-*` settings that `CONFIG GET tls-*` lists: certificate and key files (including encrypted keys with `tls-key-file-pass`), CA file and directory, client certificates (`tls-auth-clients` `yes`, `no` or `optional`), TLS 1.2 and 1.3 protocol lists, `tls-ciphers` and `tls-ciphersuites`, `tls-groups`, `tls-prefer-server-ciphers`, DH parameters, session caching and its size and timeout, `tls-port` and `max-new-tls-connections-per-cycle`. Client key settings and `tls-expected-peer-name` configure the outgoing TLS client used by the replica link when `tls-replication` is yes; `MIGRATE` keeps using plain TCP. An outgoing connection always verifies the server's certificate and host name or IP against `tls-ca-cert-file` or `tls-ca-cert-dir`, and refuses to connect when neither is set. `tls-auth-clients-user CN` uses the client certificate's common name as the ACL user when a user of that name exists. `tls-cluster` is accepted and does nothing because clustering is absent.
 
 A handshake must finish within 5 seconds. Plain-text or truncated input, bad certificates and renegotiation attempts close only that connection; unfinished handshakes count toward `maxclients`. Handshake input and encrypted output count toward Pulse's normal client memory and output limits.
 
@@ -107,13 +107,13 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Vector sets | 13 | 112 of 112 |
 | Geo | 10 | 126 of 126 |
 | HyperLogLog | 5 | 40 of 40 |
-| Keys and expiry, without `MIGRATE` | 32 | 280 of 282 |
+| Keys and expiry, with `MIGRATE` | 32 | 286 of 286 |
 | Transactions | 5 | 32 of 32 |
 | Pub/sub, with shard channels | 9 | 138 of 138 |
 | Connections, with client-side caching | 6 | 154 of 154 |
 | Scripting, with functions | 23 | 122 of 122 |
 
-A case is one request or a short series, in RESP2 and RESP3. The 2 that differ need `MIGRATE`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
+A case is one request or a short series, in RESP2 and RESP3. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
 
 These work, but we have not compared them with Redis in the same depth yet:
 
@@ -202,10 +202,14 @@ Pulse against Redis 8.12.2 with `redis-benchmark` 8.12.2, each limited to one CP
 
 These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at 2.10 GHz and Linux 6.8, with 50 clients, 64-byte values and 100,000 possible keys. "Log on" means `--aof` for Pulse and `appendfsync everysec` for Redis. The machine also ran a few idle background services. With several threads, `redis-benchmark` measures time in steps of 0.25 s and the runs took about 1 to 6 s, so treat small differences between rows as noise. Run it yourself with `tests/bench.sh`.
 
+## Replication and MIGRATE
+
+Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, including chains, partial resynchronisation after a lost link, `REPLICAOF` switching and promotion, `WAIT`, `WAITAOF`, `FAILOVER` and `MIGRATE` with every option. Replicas hide expired keys, hash fields and set members without deleting them, and the replication stream uses the same deterministic commands as the append-only file; script and function effects and transactions replicate in `MULTI`/`EXEC` groups, and full syncs carry function libraries in the RDB. The journal has one owner with a read position per consumer and only opens whole groups to consumers, `WAIT` uses the client's own last write offset, and `WAITAOF` counts only bytes really fsynced. Replicas sharing an offset use one snapshot; streamed commands are applied whole or force a full resync, and a hostile master cannot block a replica or change its replication settings. With `tls-replication yes`, the link to the master uses TLS and checks the server certificate and host name; a replica announces `replica-announce-port` when set, else its `tls-port` when TLS replication is on and that port is nonzero, else its plain port. Redis 8's dual-channel RDB transfer is not implemented: Pulse offers the classic single-channel sync, and a Redis 8 replica falls back to it. `repl-diskless-sync-delay` and `repl-diskless-sync-max-replicas` are accepted but do not delay or batch the snapshot yet, and the master's "diskless" snapshot is written to a temporary file in `dir` before it is streamed.
+
 ## Known limitations
 
-- Lua's interactive debugger, replication and clustering are not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
-- TLS needs OpenSSL 3 shared libraries on the machine, and Linux/Unix. The outgoing TLS client is implemented and unit-tested but no command uses it yet; TLS 1.0 and 1.1 are refused by OpenSSL's default security level.
+- Lua's interactive debugger and clustering are not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
+- TLS needs OpenSSL 3 shared libraries on the machine, and Linux/Unix. TLS 1.0 and 1.1 are refused by OpenSSL's default security level. `tls-replication yes` makes the replica link use TLS with certificate and host-name checks; `MIGRATE` keeps using plain TCP as Redis 8.12.2 does even when `tls-replication` is on.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - If syncing the append-only file fails, Pulse stops.

@@ -18,6 +18,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_DUMP => pulse.cmd_dump.cmd_dump(mut ctx, p, buf, now, mut ses, mut out),
         pulse.table.C_RESTORE | pulse.table.C_RESTORE_ASKING => pulse.cmd_dump.cmd_restore(mut ctx, p, buf, now, mut out),
         pulse.table.C_COPY => cmd_copy(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_MIGRATE => pulse.cmd_migrate.cmd_migrate(mut ctx, p, buf, now, mut out),
         pulse.table.C_SORT => cmd_sort(mut ctx, mut ses, p, buf, now, mut out, true)?,
         pulse.table.C_SORT_RO => cmd_sort(mut ctx, mut ses, p, buf, now, mut out, false)?,
         pulse.table.C_EXPIRE => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "expire", 1000, false),
@@ -311,7 +312,9 @@ priv fn sort_lookup(mut ctx: pulse.ctx.Ctx, pat: Pattern, elem: [u8], now: i64, 
     }
     let found = try { pulse.cmd_hash.look_hash(mut ctx, key, now)? } catch { pulse.db.WrongType { .. } => .None }
     let .Some(f) = found else { return .None }
-    ctx.db.hashes.at[f.id].map.get(pat.text[pat.arrow + 2..n])
+    let field = pat.text[pat.arrow + 2..n]
+    if ctx.db.hash_field_expired(f.id, field) { return .None }
+    ctx.db.hashes.at[f.id].map.get(field)
 }
 
 /// An element to sort. Its bytes are in one buffer, and what it sorts by with ALPHA in another.
@@ -690,10 +693,8 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         ctx.replacing(ctx.db.active, ctx.db.active)
         ctx.db.flush()
     }
-    if had {
-        ctx.prop_default = true
-        ctx.dirty += 1
-    }
+    ctx.prop_default = true
+    if had { ctx.dirty += 1 }
     pulse.track.flushed(mut ctx, mut ses, mut out)
     if all && !ctx.replay && ctx.save.has_rules() { ctx.wishes.push(pulse.files.Wish { task: .Disk(.Emptied), command: pulse.table.C_FLUSHALL, back: 0 }); ctx.db.news = true }
     pulse.resp.simple(mut out, "OK")

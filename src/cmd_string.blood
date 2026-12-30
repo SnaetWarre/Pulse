@@ -495,7 +495,7 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
         ctx.db.set(k, v, 0)
         ctx.changed(k)
         ctx.event(pulse.ctx.EV_STRING, "set", k)
-        pulse.resp.simple(mut out, "OK")
+        out.push_u32_le(0x0d4b4f2b); out.push_byte(10)
         return .Continue
     }
     let cond: u8 = COND_NONE
