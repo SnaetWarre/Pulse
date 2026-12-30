@@ -152,6 +152,7 @@ priv fn serve_uring(
             }
         }
 
+        if ctx.io_failed { fail std.sys.io(std.sys.IoKind.Other { code: 28 }, "append-only file") }
         if ctx.stream_slots.len() > 0 { pump_streams(mut ctx, mut conns, mut touched, now_ms, lim) }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
         write_log(mut ctx)
@@ -284,7 +285,6 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     if (done.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
         let buf = (done.flags >> 16).to_u16()
         if done.res > 0 && !r.closing {
-            capture_upgrade(mut r)
             if !pulse.resp.buffer_fits(r.inbox.len(), 1u64) {
                 ring.recycle_buf(buf)
                 ctx.bounds.cut_query += 1
@@ -300,7 +300,6 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
                 pulse.tls.Ops.put_rx(mut ctx, r.tls, move rx)
                 let added = r.inbox.len() - before
                 if added > 0 { count_read(mut r, added); r.fresh = true } else { r.session.traffic.reads += 1 }
-                capture_upgrade(mut r)
                 ring.recycle_buf(buf)
                 if pulse.tls.Ops.take_protected(mut ctx, r.tls) {
                     r.outbox.push_str(PROTECTED)

@@ -1261,6 +1261,7 @@ fn late(db: Db, i: u64) -> bool { db.entries[i].expire_ms != 0 && db.entries[i].
 pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     if db.adopt_pending {
         db.adopt_pending = false
+        if db.tell_new { note_set(mut db, k) }
         set_placeholder(mut db, k, expire_ms)
         return
     }

@@ -368,6 +368,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
                 }
             }
         }
+        if ctx.io_failed { fail std.sys.io(std.sys.IoKind.Other { code: 28 }, "append-only file") }
         if ctx.stream_slots.len() > 0 { pump_streams(mut ctx, mut conns, mut send_list, now_ms, lim) }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut send_list, lim) }
         write_log(mut ctx)
@@ -506,8 +507,8 @@ priv fn handle_client_impl(
                 drop_client(mut ctx, mut c)
                 return false
             }
-            capture_upgrade(mut c)
-            match recv_some(mut ctx, mut c, max) {
+            let got_paused = recv_some(mut ctx, mut c, max)
+            match got_paused {
                 .Data | .Blocked => {},
                 .Closed => c.eof = true,
                 .Failed => {
@@ -551,7 +552,6 @@ priv fn handle_client_impl(
             drop_client(mut ctx, mut c)
             return false
         }
-        capture_upgrade(mut c)
         let got = recv_some(mut ctx, mut c, max)
         if c.tls != 0 {
             if maybe_tls_denial(mut ctx, mut c, mut send_list) {
@@ -718,18 +718,8 @@ priv const SMALL: u64 = 4096
 priv const CAPTURE_MIN: u64 = 1_048_576
 /// Bytes of a large stored value copied into the output in one turn.
 priv const STREAM_CHUNK: u64 = 262_144
-/// Once this much of a captured value arrived, move its buffer to a larger mmap-backed one so later
-/// growth remaps pages instead of copying them (glibc keeps allocations up to 32 MiB on the heap).
-priv const CAPTURE_UPGRADE_AT: u64 = 12_582_912
-priv const CAPTURE_UPGRADE_TO: u64 = 34_603_008
-
-/// Moves a growing captured value to an mmap-sized block once enough bytes have arrived.
-priv fn capture_upgrade(mut c: Conn) {
-    if !c.capture || c.inbox.len() < CAPTURE_UPGRADE_AT || c.inbox.cap() >= CAPTURE_UPGRADE_TO { return }
-    let next = std.bytes.Bytes.with_capacity(CAPTURE_UPGRADE_TO)
-    next.push_bytes(c.inbox.view_of())
-    c.inbox = move next
-}
+/// Largest buffer a captured SET reserves first. Bigger values grow by mremap in place.
+priv const CAPTURE_CAP_MAX: u64 = 134_217_728
 
 @derive(Copy, Eq)
 priv enum Capture {
@@ -744,7 +734,9 @@ priv fn begin_capture(mut c: Conn, vlen: u64) -> bool {
     let key = c.parser.arg(buf, 1).to_vec()
     let cmd = c.parser.arg(buf, 0).to_vec()
     let from = c.parser.pos
-    let nb = std.bytes.Bytes.with_capacity(key.len() + (buf.len() - from) + cmd.len())
+    let need = key.len() + vlen + cmd.len()
+    let cap = if need <= CAPTURE_CAP_MAX { need } else { CAPTURE_CAP_MAX }
+    let nb = std.bytes.Bytes.with_capacity(cap)
     nb.push_bytes(key)
     nb.push_bytes(buf[from..buf.len()])
     c.cap_cmd = cmd
@@ -766,7 +758,7 @@ priv fn begin_capture(mut c: Conn, vlen: u64) -> bool {
 priv fn capture_advance(mut c: Conn) -> Capture {
     let klen = c.cap_key_len
     let vlen = c.cap_value_len
-    if c.inbox.len() < klen + vlen + 2u64 { return .Pending }
+    if c.inbox.len() < klen.saturating_add(vlen).saturating_add(2u64) { return .Pending }
     {
         let buf = c.inbox.view_of()
         let end = klen + vlen
@@ -792,9 +784,48 @@ priv fn capture_advance(mut c: Conn) -> Capture {
     .Ready
 }
 
+/// Writes the log bytes of a captured large SET straight from its `key+value` blob.
+/// False when the write failed, with `save.aof_error` set unless replies must not be sent.
+priv fn write_captured_log(mut ctx: pulse.ctx.Ctx, blob: [u8], klen: u64) -> bool needs { std.sys.Fs } {
+    let key = blob[0..klen]
+    let value = blob[klen..blob.len()]
+    // Earlier journal bytes come first, in the AOF and in any backup increment.
+    let prior: Option<std.sys.IoError> = try { append_aof(mut ctx)?; .None } catch { e => .Some(e) }
+    if prior is .Some(e) {
+        if ctx.save.sync_always || ctx.sync_first {
+            if ctx.save.aof_error.len() == 0 { pulse.save.aof_failed(mut ctx, e) }
+            return false
+        }
+        pulse.save.aof_failed(mut ctx, e)
+        return false
+    }
+    if ctx.save.aof_error.len() > 0 { return false }
+    if ctx.aof.is_some() {
+        let held = std.mem.take(mut ctx.aof)
+        let .Some(a) = held else { return true }
+        let outcome: Option<std.sys.IoError> = try {
+            a.append_set(key, value)?
+            ctx.save.log_size = a.end
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut ctx.aof, .Some(a))
+        close_aof(move evicted)
+        if outcome is .Some(e) {
+            pulse.save.aof_failed(mut ctx, e)
+            return false
+        }
+        if ctx.save.aof_error.len() > 0 { return false }
+        pulse.save.aof_ok(mut ctx)
+    }
+    if pulse.backup.capturing(ctx) { pulse.backup.capture_set(mut ctx, key, value) }
+    true
+}
+
 /// Ends a captured SET request: moves its buffer into the placeholder entry, or drops it, and keeps
 /// any bytes that followed the request.
-priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64) needs { pulse.tls.Ops } {
+priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64, out_before: u64) needs { std.sys.Fs, pulse.tls.Ops } {
     let klen = c.cap_key_len
     let vlen = c.cap_value_len
     c.inbox.truncate(klen + vlen)
@@ -802,6 +833,21 @@ priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64) needs 
     let old_inbox = std.mem.replace(mut c.inbox, move next_in)
     if adopted >= 0i64 {
         let blob = old_inbox.into_vec()
+        if ctx.db.journaling && !ctx.replay {
+            let logged = write_captured_log(mut ctx, blob.view_of(), klen)
+            if !logged {
+                if ctx.save.sync_always || ctx.sync_first {
+                    ctx.io_failed = true
+                } else {
+                    c.outbox.truncate(out_before)
+                    if ctx.save.aof_error.len() > 0 {
+                        pulse.resp.error(mut c.outbox, ctx.save.aof_error.view_of())
+                    } else {
+                        pulse.resp.error(mut c.outbox, "MISCONF Errors writing to the append-only file")
+                    }
+                }
+            }
+        }
         ctx.db.adopt_finish(move blob)
     } else {
         ctx.db.adopt_cancel()
@@ -892,7 +938,7 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
     if !c.yielded { c.turn_from = c.parser.start }
     c.yielded = false
     c.session.traffic.input = c.inbox.len() - c.parser.start
-    c.session.traffic.input_cap = c.inbox.cap()
+    c.session.traffic.input_cap = if c.capture { c.inbox.len() } else { c.inbox.cap() }
     // A read that makes the unparsed tail plus the commands in MULTI exceed the limit closes the
     // connection without a reply, as Redis does. Bytes parsed into arguments no longer count.
     let fresh = c.fresh
@@ -945,7 +991,7 @@ priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, reque
 @inline(never)
 priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) needs { pulse.tls.Ops } {
     c.session.traffic.input = c.inbox.len() - c.parser.start
-    c.session.traffic.input_cap = c.inbox.cap()
+    c.session.traffic.input_cap = if c.capture { c.inbox.len() } else { c.inbox.cap() }
     let wait = unsent(ctx, c)
     let stream_left = if c.stream_watch >= 0i64 && c.stream_off < c.stream_len { c.stream_len - c.stream_off } else { 0u64 }
     c.session.traffic.output = if c.paused || c.write_wanted || c.sending || wait > 0 || c.in_flight > 0 || stream_left > 0 { wait + c.in_flight + stream_left } else { 0 }
@@ -974,13 +1020,17 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
     if c.capture_ready {
         let plain0 = pulse.cmd.is_plain(ctx, c.session)
         let run0 = pulse.stats.begin()
+        let out_before = c.outbox.len()
         ctx.db.adopt_begin()
+        ctx.capture_journal = true
         let act0 = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain0, mut run0)
+        ctx.capture_journal = false
         let adopted = ctx.db.adopt_done()
-        finish_capture(mut c, mut ctx, adopted)
+        finish_capture(mut c, mut ctx, adopted, out_before)
         run0.total += 1
         pulse.stats.end(mut ctx, mut run0)
         count_commands(mut ctx, mut c.session, run0.total)
+        if ctx.io_failed { return }
         if act0 is .Close { c.closing = true; return }
         if ctx.db.news { c.yielded = true; return }
     }
@@ -1007,9 +1057,10 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
                 if step is .Need && plain && !c.session.multi {
                     let p = c.parser
                     if p.left == 1u64 && p.args.len() == 2u64 && p.bulk is .Some(vlen)
-                        && vlen >= CAPTURE_MIN && !ctx.db.journaling && !ctx.db.over() {
+                        && vlen >= CAPTURE_MIN && vlen < pulse.resp.MAX_BUFFER && !ctx.db.over() {
                         let buf = c.inbox.view_of()
-                        if pulse.cmd.name_is(p.arg(buf, 0), "SET") && buf.len() - p.pos < vlen {
+                        let have = buf.len() - p.pos
+                        if pulse.cmd.name_is(p.arg(buf, 0), "SET") && have > 0u64 && have < vlen {
                             let _ = begin_capture(mut c, vlen)
                         }
                     }
@@ -1080,7 +1131,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
             c.inbox.consume(gone)
         }
     }
-    if c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
+    if !c.capture && c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
         let rest = std.bytes.Bytes.with_capacity(c.inbox.len())
         rest.push_bytes(c.inbox.view_of())
         c.inbox = move rest
@@ -1199,7 +1250,6 @@ priv fn recv_some(mut ctx: pulse.ctx.Ctx, mut c: Conn, max: u64) -> Recv needs {
         let io = pulse.tls.Ops.recv_epoll(mut ctx, c.tls, c.fd, mut c.inbox, max, room)
         let added = c.inbox.len() - before
         count_read(mut c, added)
-        capture_upgrade(mut c)
         match io {
             .Data => {
                 if pulse.tls.Ops.is_fatal(ctx, c.tls) {
@@ -1360,7 +1410,12 @@ priv fn append_aof(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } fails { std.sys.
     let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut ctx.aof, .Some(a))
     close_aof(move evicted)
     match outcome {
-        .None => if had { pulse.save.aof_ok(mut ctx) },
+        .None => {
+            if had {
+                pulse.save.aof_ok(mut ctx)
+                pulse.backup.reset_tap(mut ctx)
+            }
+        },
         .Some(err) => {
             // When the reply waits for the log (appendfsync always, WAITAOF), a failed write must
             // not be confirmed: stop before any reply of this turn goes out, as Redis does.

@@ -465,6 +465,10 @@ pub struct Ctx {
     pub stream: Option<StreamStart> = .None
     /// Clients whose large reply is still being sent.
     pub stream_slots: Vec<u64> = []
+    /// A captured SET is running, so its request bytes must not be copied into the journal.
+    pub capture_journal: bool = false
+    /// A log write failed while replies had to wait for the log. The loop stops before sending them.
+    pub io_failed: bool = false
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {

@@ -256,10 +256,12 @@ fn finish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
     if ctx.prop_default || ctx.has_override {
         if ctx.db.journaling && !ctx.replay {
             ctx.db.journal_here()
-            if ctx.has_override {
-                ctx.db.journal.push_bytes(ctx.override.view_of())
-            } else {
-                journal_raw(mut ctx.db, p, buf)
+            if !ctx.capture_journal {
+                if ctx.has_override {
+                    ctx.db.journal.push_bytes(ctx.override.view_of())
+                } else {
+                    journal_raw(mut ctx.db, p, buf)
+                }
             }
         }
         if ctx.has_override {
