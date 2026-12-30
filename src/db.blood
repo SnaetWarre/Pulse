@@ -208,6 +208,15 @@ fn first_step(kind: Kind) -> u64 {
 @inline(always)
 fn step_of(n: u64) -> u8 { (64 - n.leading_zeros()).to_u8() }
 
+/// A reply that is sending a string value in pieces. While it runs, a write that would change the
+/// value moves or copies the old blob into a pin, so the reply still sends what it started with.
+pub struct StreamWatch {
+    db: u64 = 0
+    key: Vec<u8> = []
+    pin: Option<u32> = .None
+    active: bool = false
+}
+
 pub struct Db {
     /// Which database is currently loaded in the fields below.
     pub active: u64 = 0
@@ -325,6 +334,16 @@ pub struct Db {
     pub arrays: Pool<pulse.array.Array> = Pool { at: [] }
     /// Arrays waiting to be freed in steps, after `waste` itself.
     waste_arrays: Vec<pulse.array.Array> = []
+    /// Values kept for large replies that are still being sent after the key changed or went.
+    pins: Vec<Option<Vec<u8>>> = []
+    pin_refs: Vec<u32> = []
+    pin_free: Vec<u32> = []
+    /// Active large GET replies, and free places in `streams`.
+    views: Vec<StreamWatch> = []
+    view_free: Vec<u32> = []
+    /// A large SET has moved its key+value blob into the keyspace and waits to take the buffer.
+    adopt_pending: bool = false
+    adopt_idx: i64 = -1
 }
 
 /// The key holds another kind of value.
@@ -348,6 +367,155 @@ fn copy_bytes(s: [u8]) -> Vec<u8> {
 
 pub fn Db.new(key: std.crypto.SipKey) -> Db {
     Db { key, journal: std.bytes.Bytes.new() }
+}
+
+/// Registers a large GET reply for `k` and returns its stream id.
+pub fn Db.open_stream(mut db: Db, k: [u8]) -> u32 {
+    let w = StreamWatch { db: db.active, key: copy_bytes(k), active: true }
+    if db.view_free.try_pop() is .Some(id) {
+        let _ = std.mem.replace(mut db.views[id.to_u64()], move w)
+        return id
+    }
+    db.views.push(move w)
+    (db.views.len() - 1u64).to_u32()
+}
+
+/// Ends a large GET reply and frees any pinned value it still holds.
+pub fn Db.close_stream(mut db: Db, id: u32) {
+    let i = id.to_u64()
+    if i >= db.views.len() || !db.views[i].active { return }
+    if db.views[i].pin is .Some(p) { release_pin(mut db, p) }
+    db.views[i].active = false
+    db.views[i].pin = .None
+    db.views[i].key = []
+    db.view_free.push(id)
+}
+
+priv fn release_pin(mut db: Db, id: u32) {
+    let i = id.to_u64()
+    if i >= db.pin_refs.len() || db.pin_refs[i] == 0 { return }
+    db.pin_refs[i] -= 1
+    if db.pin_refs[i] != 0 { return }
+    let .Some(old) = std.mem.replace(mut db.pins[i], .None) else { return }
+    let cap = old.cap()
+    db.other = db.other.saturating_sub(pulse.dict.block_size(cap))
+    db.pin_free.push(id)
+}
+
+priv fn pin_new(mut db: Db, move blob: Vec<u8>, refs: u32) -> u32 {
+    let id: u32 = if db.pin_free.try_pop() is .Some(free) { free } else {
+        db.pins.push(.None)
+        db.pin_refs.push(0u32)
+        (db.pins.len() - 1u64).to_u32()
+    }
+    db.pins[id.to_u64()] = .Some(move blob)
+    db.pin_refs[id.to_u64()] = refs
+    id
+}
+
+priv fn count_unpinned(db: Db, key: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..db.views.len() {
+        let w = db.views[i]
+        if w.active && w.db == db.active && w.pin is .None && w.key.view_of().eq(key) { n += 1 }
+    }
+    n
+}
+
+priv fn assign_pin(mut db: Db, key: [u8], slot: u32) {
+    for i in 0..db.views.len() {
+        if db.views[i].active && db.views[i].db == db.active
+            && db.views[i].pin is .None && db.views[i].key.view_of().eq(key) {
+            db.views[i].pin = .Some(slot)
+        }
+    }
+}
+
+/// Gives active large GET replies of `key` the old value of entry `i`, moving it out of the entry.
+/// The entry keeps just its key bytes so the mutation can go on. Returns whether a pin was made.
+priv fn protect_move(mut db: Db, i: u64) -> bool {
+    if db.views.len() == 0 || db.entries[i].kind != .Str { return false }
+    let key = copy_bytes(db.entry_key(i))
+    let n = count_unpinned(db, key.view_of())
+    if n == 0 { return false }
+    let old_cap = db.entries[i].blob.cap()
+    let old_len = db.entries[i].blob.len()
+    let old = std.mem.replace(mut db.entries[i].blob, copy_bytes(key.view_of()))
+    let slot = pin_new(mut db, move old, n.to_u32())
+    db.other = db.other.saturating_add(pulse.dict.block_size(old_cap))
+    resized(mut db, i, old_cap, old_len)
+    assign_pin(mut db, key.view_of(), slot)
+    true
+}
+
+/// Copies the old value of entry `i` into a pin before a mutation that keeps the entry in place.
+priv fn protect_copy(mut db: Db, i: u64) -> bool {
+    if db.views.len() == 0 || db.entries[i].kind != .Str { return false }
+    let key = copy_bytes(db.entry_key(i))
+    let n = count_unpinned(db, key.view_of())
+    if n == 0 { return false }
+    let copy = copy_bytes(db.entries[i].blob.view_of())
+    let cap = copy.cap()
+    let slot = pin_new(mut db, move copy, n.to_u32())
+    db.other = db.other.saturating_add(pulse.dict.block_size(cap))
+    assign_pin(mut db, key.view_of(), slot)
+    true
+}
+
+/// Appends up to `max` bytes of stream `id` from `offset` into `out`, and returns how many.
+pub fn Db.stream_piece(mut db: Db, id: u32, offset: u64, max: u64, mut out: std.bytes.Bytes) -> u64 {
+    let si = id.to_u64()
+    if si >= db.views.len() || !db.views[si].active { return 0 }
+    let klen = db.views[si].key.len()
+    if db.views[si].pin is .Some(p) {
+        let .Some(blob) = db.pins[p.to_u64()] else { return 0 }
+        let view = blob.view_of()
+        let data = view[klen..view.len()]
+        if offset >= data.len() { return 0 }
+        let n = pulse.cmd.least(max, data.len() - offset)
+        out.push_bytes(data[offset..offset + n])
+        return n
+    }
+    let target = db.views[si].db
+    let key = copy_bytes(db.views[si].key.view_of())
+    if db.active != target { let _ = db.use_db(target) }
+    let .Some(i) = seek(db, key.view_of(), hash_of(db, key.view_of())) else { return 0 }
+    if db.entries[i].kind != .Str { return 0 }
+    let view = db.entries[i].blob.view_of()
+    let data = view[klen..view.len()]
+    if offset >= data.len() { return 0 }
+    let n = pulse.cmd.least(max, data.len() - offset)
+    out.push_bytes(data[offset..offset + n])
+    n
+}
+
+/// Starts moving an owned `key+value` blob from a captured SET into the keyspace.
+pub fn Db.adopt_begin(mut db: Db) {
+    db.adopt_pending = true
+    db.adopt_idx = -1
+}
+
+/// The entry that took a captured SET's placeholder, or a negative number when none did.
+pub fn Db.adopt_done(db: Db) -> i64 { db.adopt_idx }
+
+/// Clears the adoption state after a command that did not store the blob.
+pub fn Db.adopt_cancel(mut db: Db) {
+    db.adopt_pending = false
+    db.adopt_idx = -1
+}
+
+/// Replaces the placeholder blob with `blob`, which starts with the key.
+pub fn Db.adopt_finish(mut db: Db, move blob: Vec<u8>) {
+    let at = db.adopt_idx
+    db.adopt_idx = -1
+    db.adopt_pending = false
+    if at < 0i64 { return }
+    let i = at.to_u64()
+    if i >= db.entries.len() { return }
+    let old_cap = db.entries[i].blob.cap()
+    let old_len = db.entries[i].blob.len()
+    db.entries[i].blob = move blob
+    resized(mut db, i, old_cap, old_len)
 }
 
 /// Keys held, counting expired ones nothing has removed yet (as Redis's DBSIZE does).
@@ -512,6 +680,9 @@ pub fn Db.drop_found(mut db: Db, f: Found) { remove_at(mut db, f.entry) }
 /// Removes every key of the active database and frees the memory.
 pub fn Db.flush(mut db: Db) {
     let room = table_size(db)
+    if db.views.len() > 0 {
+        for i in 0..db.entries.len() { if db.entries[i].kind == .Str { let _ = protect_move(mut db, i) } }
+    }
     let gone = std.mem.replace(mut db.entries, [])
     if !Db.any_keys(db) {
         drop_pools(mut db)
@@ -601,6 +772,15 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
 
 /// Clears every database.
 pub fn Db.flush_all(mut db: Db) {
+    if db.views.len() > 0 {
+        let orig = db.active
+        for n in 0..db.databases {
+            if n != orig && (n >= db.saved.len() || db.saved[n].entries.len() == 0) { continue }
+            if n != orig { let _ = db.use_db(n) }
+            for i in 0..db.entries.len() { if db.entries[i].kind == .Str { let _ = protect_move(mut db, i) } }
+        }
+        if db.active != orig { let _ = db.use_db(orig) }
+    }
     let gone = std.mem.take(mut db.saved)
     gone.push(Saved { entries: std.mem.take(mut db.entries) })
     for i in 0..gone.len() {
@@ -927,6 +1107,7 @@ priv fn join(k: [u8], v: [u8]) -> Vec<u8> {
 
 /// Removes entry `i` and its value. The last entry takes its place.
 fn remove_at(mut db: Db, i: u64) {
+    let _ = protect_move(mut db, i)
     let e = detach_at(mut db, i)
     if e.kind != .Str { release(mut db, e.kind, e.id) }
 }
@@ -970,6 +1151,7 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
     }
     let _ = db.use_db(src)
     let .Some(i) = Db.find(mut db, k, now) else { return .Missing }
+    let _ = protect_copy(mut db, i)
     let e = detach_at(mut db, i)
     let moved_kind = e.kind
     let moved_id = e.id
@@ -1113,8 +1295,43 @@ fn late(db: Db, i: u64) -> bool { db.entries[i].expire_ms != 0 && db.entries[i].
 /// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
 @inline(always)
 pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
+    if db.adopt_pending {
+        db.adopt_pending = false
+        set_placeholder(mut db, k, expire_ms)
+        return
+    }
     if db.tell_new { note_set(mut db, k) }
     db.set_changed(k, v, expire_ms)
+}
+
+/// The keyspace side of a SET whose value is already in a buffer that will take its place.
+priv fn set_placeholder(mut db: Db, k: [u8], expire_ms: i64) {
+    let hash = hash_of(db, k)
+    let found = seek(db, k, hash)
+    if found is .Some(old) {
+        if late(db, old) { drop_expired(mut db, k, old); found = .None }
+    }
+    let .Some(i) = found else {
+        let key = copy_bytes(k)
+        add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: key })
+        db.adopt_idx = (db.entries.len() - 1u64).to_i64()
+        return
+    }
+    note_expiry(mut db, i, expire_ms)
+    db.entries[i].flags &= KEY_NO_EVICT
+    if db.entries[i].kind != .Str {
+        db.sizes[size_place(db, db.entries[i])] -= 1
+        release(mut db, db.entries[i].kind, db.entries[i].id)
+        db.entries[i].kind = .Str
+        db.sizes[0] += 1
+    }
+    let _ = protect_move(mut db, i)
+    let cap = db.entries[i].blob.cap()
+    let was = db.entries[i].blob.len()
+    db.entries[i].blob = copy_bytes(k)
+    resized(mut db, i, cap, was)
+    touch(mut db, i)
+    db.adopt_idx = i.to_i64()
 }
 
 @cold
@@ -1142,6 +1359,7 @@ pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
         db.entries[i].kind = .Str
         db.sizes[0] += 1
     }
+    let _ = protect_move(mut db, i)
     let cap = db.entries[i].blob.cap()
     let was = db.entries[i].blob.len()
     if cap > 64 && cap / 4 > k.len() + v.len() {
@@ -1187,6 +1405,7 @@ pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails {
 pub fn Db.str_mut(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
     let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
+    let _ = protect_copy(mut db, i)
     let klen = db.entries[i].klen.to_u64()
     let end = db.entries[i].blob.len()
     .Some(db.entries[i].blob.slice_mut(klen, end))
@@ -1201,6 +1420,7 @@ pub fn Db.mark(mut db: Db, k: [u8], raw: bool) {
 pub fn Db.str_put(mut db: Db, k: [u8], v: [u8], now: i64) fails { WrongType } {
     if Db.visit(mut db, k, now) is .Some(i) {
         if db.entries[i].kind != .Str { fail WrongType {} }
+        let _ = protect_move(mut db, i)
         let cap = db.entries[i].blob.cap()
         let was = db.entries[i].blob.len()
         db.entries[i].blob.truncate(k.len())
@@ -1253,6 +1473,7 @@ pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongTy
     if db.entries[i].kind != .Str { fail WrongType {} }
     let .Some(old) = parse_strict_i64(text(db, i)) else { fail NotInteger {} }
     let sum: i64 = try { old.checked_add(delta)? } catch { std.Overflow { .. } => fail WouldOverflow {} }
+    let _ = protect_move(mut db, i)
     let cap = db.entries[i].blob.cap()
     let was = db.entries[i].blob.len()
     db.entries[i].blob.truncate(k.len())
@@ -1482,6 +1703,7 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
         remove_at(mut db, di)
     }
     let .Some(si) = Db.find(mut db, src, now) else { return .Missing }
+    let _ = protect_copy(mut db, si)
     let e = detach_at(mut db, si)
     if e.kind == .Str {
         let klen = e.klen.to_u64()
@@ -1937,6 +2159,7 @@ pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u6
         let klen = db.entries[i].klen.to_u64()
         let old = db.entries[i].blob.len() - klen
         if old > max_len || v.len() > max_len - old { fail TooLong {} }
+        let _ = protect_copy(mut db, i)
         let cap = db.entries[i].blob.cap()
         let was = db.entries[i].blob.len()
         db.entries[i].blob.push_bytes(v)
@@ -1966,6 +2189,7 @@ pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_
         let klen = db.entries[i].klen.to_u64()
         let old = db.entries[i].blob.len() - klen
         let new_len = if need > old { need } else { old }
+        let _ = protect_copy(mut db, i)
         let cap = db.entries[i].blob.cap()
         let was = db.entries[i].blob.len()
         db.entries[i].blob.resize_u8(klen + new_len, 0)
@@ -2012,6 +2236,7 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
     }
     let i = idx ?? 0u64
     if db.entries[i].kind != .Str { fail WrongType {} }
+    let _ = protect_copy(mut db, i)
     let klen = db.entries[i].klen.to_u64()
     let old_len = db.entries[i].blob.len() - klen
     let old: u8 = if byte < old_len {

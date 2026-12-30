@@ -566,10 +566,10 @@ pub struct Fault { pub text: str }
 /// The words of a line, where quotes hold words with spaces together, or nothing if a quote stays open.
 pub fn words(line: [u8]) -> Option<Vec<Vec<u8>>> {
     let text = line.to_vec()
-    let spans: Vec<pulse.resp.Span> = []
+    let spans: Vec<std.bytes.Span> = []
     if !pulse.resp.split(mut text.view_of_mut(), 0, line.len(), mut spans) { return .None }
     let r: Vec<Vec<u8>> = []
-    for s in spans { r.push(text.view_of()[s.off..s.off + s.len].to_vec()) }
+    for s in spans { r.push(text.view_of()[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec()) }
     .Some(r)
 }
 

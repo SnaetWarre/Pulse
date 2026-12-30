@@ -18,6 +18,14 @@ priv struct Limits {
     /// Input a paused client may still buffer. A blocked one that sends more is cut off.
     input: u64 = 1_073_741_824
 }
+/// How many bytes the next read may take without reaching 4 GiB, or nothing to close the client.
+priv fn recv_max(c: Conn, lim: Limits) -> Option<u64> {
+    let cap = pulse.resp.MAX_BUFFER - 1u64
+    if !pulse.resp.buffer_fits(c.inbox.len(), 1u64) { return .None }
+    let room = cap - c.inbox.len()
+    .Some(if lim.recv < room { lim.recv } else { room })
+}
+
 priv const SWEEP_NS: u64 = 100_000_000
 /// How soon the next sweep comes when the last one could not finish, and how many keys one removes.
 priv const SWEEP_AGAIN_NS: u64 = 10_000_000
@@ -64,6 +72,18 @@ priv struct Conn {
     in_flight: u64 = 0
     /// New bytes arrived since the last turn began, so the query buffer limit is checked before parsing.
     fresh: bool = false
+    /// A large SET value is being received straight into its key+value blob.
+    capture: bool = false
+    capture_ready: bool = false
+    cap_key_len: u64 = 0
+    cap_value_len: u64 = 0
+    cap_cmd: Vec<u8> = []
+    /// Bytes that followed a captured request in the same read.
+    pending_input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// A large GET reply that is being sent in pieces, and how much went.
+    stream_watch: i64 = -1
+    stream_off: u64 = 0
+    stream_len: u64 = 0
     session: pulse.ctx.Session = pulse.ctx.Session.new()
 }
 
@@ -217,7 +237,12 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     while true {
         lim.input = ctx.bounds.query
         if ctx.ears_news { watch_ears(mut poll, mut ctx) }
-        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.scripts.busy { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now()) }
+        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() || ctx.scripts.busy
+            || ctx.stream_slots.len() > 0 && streams_pumpable(ctx, conns) {
+            .Some(0)
+        } else {
+            next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now())
+        }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -310,6 +335,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
                 }
             }
         }
+        if ctx.stream_slots.len() > 0 { pump_streams(mut ctx, mut conns, mut send_list, now_ms, lim) }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut send_list, lim) }
         write_log(mut ctx)
         if ctx.shutdown { stopped = true }
@@ -402,7 +428,12 @@ priv fn handle_client_impl(
     if c.paused {
         // Keep reading, or a client that sends its whole pipeline before it reads would never finish.
         if readable && wants_read(c, lim) {
-            match recv_some(mut c, lim.recv) {
+            let .Some(max) = recv_max(c, lim) else {
+                ctx.bounds.cut_query += 1
+                drop_client(mut c)
+                return false
+            }
+            match recv_some(mut c, max) {
                 .Data | .Blocked => {},
                 .Closed => c.eof = true,
             }
@@ -432,7 +463,12 @@ priv fn handle_client_impl(
     }
     if readable {
         if c.session.blocked && c.inbox.len() >= lim.input { return false }
-        match recv_some(mut c, lim.recv) {
+        let .Some(max) = recv_max(c, lim) else {
+            ctx.bounds.cut_query += 1
+            drop_client(mut c)
+            return false
+        }
+        match recv_some(mut c, max) {
             .Data => {
                 c.fresh = true
                 process(mut c, mut ctx, now, lim)
@@ -454,6 +490,11 @@ priv fn handle_client_impl(
                 return sync_interest(mut poll, mut c, lim)
             },
             .Closed => {
+                if c.stream_watch >= 0i64 {
+                    c.eof = true
+                    if unsent(c) > 0 { queue_send(mut send_list, mut c) }
+                    return sync_interest(mut poll, mut c, lim)
+                }
                 if unsent(c) == 0 {
                     return false
                 }
@@ -498,6 +539,155 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
 /// Fewer replies than this are never too many.
 priv const SMALL: u64 = 4096
 
+/// Values at least this long receive SET directly into the stored blob.
+priv const CAPTURE_MIN: u64 = 1_048_576
+/// Bytes of a large stored value copied into the output in one turn.
+priv const STREAM_CHUNK: u64 = 262_144
+
+@derive(Copy, Eq)
+priv enum Capture {
+    Pending
+    Ready
+    Bad
+}
+
+/// Starts receiving a large three-argument SET value into a buffer laid out [key][value].
+priv fn begin_capture(mut c: Conn, vlen: u64) -> bool {
+    let buf = c.inbox.view_of()
+    let key = c.parser.arg(buf, 1).to_vec()
+    let cmd = c.parser.arg(buf, 0).to_vec()
+    let from = c.parser.pos
+    let nb = std.bytes.Bytes.with_capacity(key.len() + (buf.len() - from) + cmd.len())
+    nb.push_bytes(key)
+    nb.push_bytes(buf[from..buf.len()])
+    c.cap_cmd = cmd
+    c.cap_key_len = key.len()
+    c.cap_value_len = vlen
+    c.inbox = move nb
+    c.parser.args.clear()
+    c.parser.start = 0
+    c.parser.pos = 0
+    c.parser.left = 0
+    c.parser.bulk = .None
+    c.turn_from = 0
+    c.capture = true
+    true
+}
+
+/// Checks whether the captured SET value and its CRLF have arrived and prepares its request view.
+/// The command bytes stay after the value and are dropped again when the blob moves to the keyspace.
+priv fn capture_advance(mut c: Conn) -> Capture {
+    let klen = c.cap_key_len
+    let vlen = c.cap_value_len
+    if c.inbox.len() < klen + vlen + 2u64 { return .Pending }
+    {
+        let buf = c.inbox.view_of()
+        let end = klen + vlen
+        if buf[end] != 13u8 || buf[end + 1u64] != 10u8 { return .Bad }
+        let extra = buf.len() - (end + 2u64)
+        c.pending_input.clear()
+        if extra > 0u64 { c.pending_input.push_bytes(buf[end + 2u64..buf.len()]) }
+    }
+    let kv = klen + vlen
+    c.inbox.truncate(kv)
+    c.inbox.push_bytes(c.cap_cmd.view_of())
+    let cmdlen = c.cap_cmd.len()
+    c.parser.args.clear()
+    c.parser.args.push(std.bytes.Span { off: kv.to_u32(), len: cmdlen.to_u32() })
+    c.parser.args.push(std.bytes.Span { off: 0u32, len: klen.to_u32() })
+    c.parser.args.push(std.bytes.Span { off: klen.to_u32(), len: vlen.to_u32() })
+    c.parser.start = 0
+    c.parser.pos = kv + cmdlen
+    c.parser.left = 0
+    c.parser.bulk = .None
+    c.capture = false
+    c.capture_ready = true
+    .Ready
+}
+
+/// Ends a captured SET request: moves its buffer into the placeholder entry, or drops it, and keeps
+/// any bytes that followed the request.
+priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64) {
+    let klen = c.cap_key_len
+    let vlen = c.cap_value_len
+    c.inbox.truncate(klen + vlen)
+    let next_in = std.mem.replace(mut c.pending_input, std.bytes.Bytes.new())
+    let old_inbox = std.mem.replace(mut c.inbox, move next_in)
+    if adopted >= 0i64 {
+        let blob = old_inbox.into_vec()
+        ctx.db.adopt_finish(move blob)
+    } else {
+        ctx.db.adopt_cancel()
+        let _ = old_inbox
+    }
+    c.cap_cmd = []
+    c.cap_key_len = 0
+    c.cap_value_len = 0
+    c.capture = false
+    c.capture_ready = false
+    c.parser.args.clear()
+    c.parser.start = 0
+    c.parser.pos = 0
+    c.parser.left = 0
+    c.parser.bulk = .None
+    c.turn_from = 0
+    record(mut c, mut ctx, true)
+}
+
+/// Appends the next piece of a large GET reply. Returns whether the client has something to send.
+priv fn pump_one(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) -> bool needs { std.sys.Fs, pulse.ears.Sockets } {
+    if c.stream_watch < 0i64 || c.closing || c.dropped { return false }
+    if unsent(c) != 0u64 { return false }
+    if c.stream_off < c.stream_len {
+        let n = ctx.db.stream_piece(c.stream_watch.to_u32(), c.stream_off, STREAM_CHUNK, mut c.outbox)
+        if n == 0u64 {
+            drop_client(mut c)
+            return true
+        }
+        c.stream_off += n
+    }
+    if c.stream_off >= c.stream_len {
+        c.outbox.push_u16_le(0x0a0du16)
+        let slot = c.session.slot
+        ctx.end_stream(slot)
+        c.stream_watch = -1i64
+        c.stream_off = 0
+        c.stream_len = 0
+        process(mut c, mut ctx, now, lim)
+        return true
+    }
+    true
+}
+
+/// Sends a piece to each stream client whose output buffer is empty.
+priv fn pump_streams(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
+    if ctx.stream_slots.len() == 0 { return }
+    let slots = ctx.stream_slots.clone()
+    for slot in slots {
+        if slot >= ctx.clients.len() { continue }
+        let fd = ctx.clients[slot].fd
+        if fd < 0 { continue }
+        let idx = fd.to_u64()
+        if idx >= conns.len() || conns[idx].fd != fd || conns[idx].stream_watch < 0i64 { continue }
+        if pump_one(mut conns[idx], mut ctx, now, lim) { queue_send(mut send_list, mut conns[idx]) }
+        if ctx.db.news { settle(mut ctx, mut conns, mut send_list, idx, now, lim) }
+    }
+}
+
+/// Whether some stream client has room for its next piece right now.
+priv fn streams_pumpable(ctx: pulse.ctx.Ctx, conns: Vec<Conn>) -> bool {
+    for slot in ctx.stream_slots {
+        if slot >= ctx.clients.len() { continue }
+        let fd = ctx.clients[slot].fd
+        if fd < 0 { continue }
+        let idx = fd.to_u64()
+        if idx >= conns.len() || conns[idx].fd != fd { continue }
+        let c = conns[idx]
+        if c.stream_watch >= 0i64 && !c.sending && !c.closing && !c.dropped && unsent(c) == 0u64 { return true }
+    }
+    false
+}
+
 /// Runs the commands in `inbox`, up to the end of the client's turn.
 priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if !c.yielded { c.turn_from = c.parser.start }
@@ -510,7 +700,9 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
     c.fresh = false
     if fresh && !c.closing && !c.dropped && c.inbox.len().saturating_add(c.session.traffic.queued) > ctx.bounds.query {
         let avail = c.inbox.len().saturating_sub(c.parser.pos)
-        let pending = if c.parser.bulk is .Some(len) {
+        let pending = if c.capture {
+            c.inbox.len().saturating_sub(c.cap_key_len)
+        } else if c.parser.bulk is .Some(len) {
             let need = len.saturating_add(2u64)
             if avail < need { avail } else { need }
         } else if c.parser.left == 0u64 && c.parser.args.len() == 0u64 && c.parser.bulk is .None {
@@ -528,7 +720,7 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
     if !c.closing { run_inbox(mut c, mut ctx, now, lim) }
     if !c.closing && !c.dropped && unsent(c) > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, unsent(c)) { drop_client(mut c) }
     record(mut c, mut ctx, true)
-    if c.eof && !c.paused && !c.yielded { c.closing = true }
+    if c.eof && c.stream_watch < 0i64 && !c.paused && !c.yielded { c.closing = true }
 }
 
 priv fn count_read(mut c: Conn, n: u64) {
@@ -558,18 +750,33 @@ priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
 @inline(never)
 priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets } {
     if c.session.blocked { return }
+    if c.capture {
+        match capture_advance(mut c) {
+            .Pending => return,
+            .Ready => {},
+            .Bad => {
+                let before = c.outbox.len()
+                pulse.resp.error(mut c.outbox, "ERR Protocol error: expected CRLF after bulk")
+                pulse.stats.note_error(mut ctx, c.outbox.view_of()[before..c.outbox.len()])
+                c.closing = true
+                return
+            },
+        }
+    }
     ctx.actor = c.session.id
     let from = c.turn_from
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
     let run = pulse.stats.begin()
     let bulk_limit = ctx.max_bulk_len
-    if c.parser.max_bulk != bulk_limit { c.parser.max_bulk = bulk_limit }
+    if c.parser.max_bulk != bulk_limit { c.parser.limit_bulk(bulk_limit) }
     while !c.closing {
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         ctx.db.after = warmed
         if warmed > 0 { warmed -= 1 }
-        let step = if plain {
+        let step = if c.capture_ready {
+            pulse.resp.Step.Ready
+        } else if plain {
             c.parser.next(c.inbox.view_of())
         } else {
             c.guest = ctx.must_log_in(c.session)
@@ -577,18 +784,45 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
         }
         if step is .Quoted { step = c.parser.unquote(mut c.inbox.slice_mut(0, c.inbox.len())) }
         match step {
-            .Need | .Quoted => break,
+            .Need | .Quoted => {
+                if step is .Need && plain && !c.capture && !c.session.multi {
+                    let p = c.parser
+                    if p.left == 1u64 && p.args.len() == 2u64 && p.bulk is .Some(vlen)
+                        && vlen >= CAPTURE_MIN && !ctx.db.journaling && !ctx.db.over() {
+                        let buf = c.inbox.view_of()
+                        if pulse.cmd.name_is(p.arg(buf, 0), "SET") && buf.len() - p.pos < vlen {
+                            let _ = begin_capture(mut c, vlen)
+                        }
+                    }
+                }
+                break
+            },
             .Ready => {
+                let capturing = c.capture_ready
+                if capturing { ctx.db.adopt_begin() }
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
                 if ctx.max_bulk_len != bulk_limit {
                     bulk_limit = ctx.max_bulk_len
-                    c.parser.max_bulk = bulk_limit
+                    c.parser.limit_bulk(bulk_limit)
                 }
-                c.parser.finish()
+                if capturing {
+                    let adopted = ctx.db.adopt_done()
+                    finish_capture(mut c, mut ctx, adopted)
+                } else {
+                    c.parser.finish()
+                }
                 run.total += 1
                 if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, c.session.id, mut c.outbox) { action = .Close }
                 if action is .Close {
                     c.closing = true
+                    break
+                }
+                if ctx.stream is .Some(st) {
+                    ctx.stream = .None
+                    c.stream_watch = st.watch.to_i64()
+                    c.stream_len = st.len
+                    c.stream_off = 0
+                    ctx.start_stream(c.session.slot, st.watch)
                     break
                 }
                 // The second test lets other clients in between the parts of a long pipeline. A pause ends

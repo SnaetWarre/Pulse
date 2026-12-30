@@ -4,9 +4,18 @@ namespace pulse.resp
 /// Longest argument a client may send by default, as `proto-max-bulk-len` starts at 512 MiB.
 pub const MAX_BULK: u64 = 536_870_912
 
+/// Input buffers stay below 4 GiB so that `std.bytes.Span` (32-bit offsets and lengths) can hold
+/// every argument. A client that would make its buffer this large is closed without a reply.
+pub const MAX_BUFFER: u64 = 4_294_967_296
+
+/// Whether `have` buffered bytes plus `add` more stay below 4 GiB.
+pub fn buffer_fits(have: u64, add: u64) -> bool {
+    have.saturating_add(add) < MAX_BUFFER
+}
+
 /// Largest bulk length the fast parser can read. When `proto-max-bulk-len` is below this, requests
 /// go through the general parser so that its per-argument limit answer is checked there.
-const FAST_BULK: u64 = 99_999_999
+pub const FAST_BULK: u64 = 99_999_999
 
 /// Most arguments one request may carry: Redis takes a multibulk count up to INT_MAX.
 pub const MAX_ARGS: u64 = 2_147_483_647
@@ -30,13 +39,6 @@ pub enum Step {
     Bad(str)
 }
 
-/// A byte range inside the input buffer, wide enough for any request the server accepts.
-@derive(std.Eq, std.Show, Copy)
-pub struct Span {
-    off: u64
-    len: u64
-}
-
 /// Where parsing stands in a client's buffer. It keeps its place between calls, so bytes already
 /// scanned are never scanned again however the request is split.
 pub struct Parser {
@@ -53,10 +55,18 @@ pub struct Parser {
     /// Length of the argument whose `$` line has been read, else `.None`.
     bulk: Option<u64> = .None
     /// Arguments so far, with offsets into the buffer view.
-    args: Vec<Span> = []
+    args: Vec<std.bytes.Span> = []
+    /// Whether `next` may use the fast parser. Kept in step with `proto-max-bulk-len`.
+    fast: bool = true
 }
 
 pub fn Parser.new() -> Parser { Parser {} }
+
+/// Chooses the parser's bulk limit, and with it whether the fast parser can run.
+pub fn Parser.limit_bulk(mut p: Parser, max_bulk: u64) {
+    p.max_bulk = max_bulk
+    p.fast = max_bulk >= FAST_BULK
+}
 
 @derive(Copy)
 priv struct Number {
@@ -160,7 +170,6 @@ priv enum Fast {
 /// the exact reply.
 @inline
 priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
-    if p.max_bulk < FAST_BULK { return .Miss }
     let n: u64 = buf.len()
     let start: u64 = p.pos
     if n - start < 4u64 { return .Miss }
@@ -202,7 +211,10 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
         }
         let data_end: u64 = data_start + len
         if data_end > data_limit || buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 { return .Miss }
-        p.args.push(Span { off: data_start, len })
+        p.args.push(std.bytes.Span {
+            off: data_start.to_u32(),
+            len: len.to_u32(),
+        })
         i = data_end + 2u64
         k += 1u64
     }
@@ -212,7 +224,7 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
 
 /// Parses on from `pos`. Empty requests (`*0`, `*-1`, a blank line) are skipped, as Redis does.
 pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
-    if p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
+    if p.fast && p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
         let pos = p.pos
         if pos < buf.len() && buf[pos] == 42u8 {
             if fast_multibulk(mut p, buf) is .Done { return .Ready }
@@ -231,11 +243,7 @@ pub fn Parser.next_for(mut p: Parser, buf: [u8], guest: bool) -> Step {
 /// Parses the request at `pos` if it is a whole array of at most nine arguments. A quick look for
 /// `Db.warm`, which may skip anything else.
 pub fn Parser.whole(mut p: Parser, buf: [u8]) -> bool {
-    if p.pos < buf.len() && buf[p.pos] == 42u8 {
-        if fast_multibulk(mut p, buf) is .Done { return true }
-        p.args.clear()
-    }
-    false
+    p.pos < buf.len() && buf[p.pos] == 42u8 && fast_multibulk(mut p, buf) is .Done
 }
 
 @cold
@@ -250,7 +258,7 @@ priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
                 if buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 {
                     return .Bad("Protocol error: expected CRLF after bulk")
                 }
-                p.args.push(Span { off: p.pos, len })
+                p.args.push(std.bytes.Span { off: p.pos.to_u32(), len: len.to_u32() })
                 p.pos = data_end + 2u64
                 p.bulk = .None
                 p.left -= 1u64
@@ -319,7 +327,7 @@ priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
                             if i == end { break }
                             let s = i
                             while i < end && !ends_word(buf[i]) { i += 1 }
-                            p.args.push(Span { off: s, len: i - s })
+                            p.args.push(std.bytes.Span { off: s.to_u32(), len: (i - s).to_u32() })
                         }
                         p.pos = next
                         if p.args.len() == 0u64 {
@@ -348,7 +356,7 @@ fn ends_word(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
 
 /// Finds the words in `buf[from..to]`, where quotes hold words with spaces together. A word can only
 /// get shorter without its quotes, so it is written over itself. False if a quote stays open.
-pub fn split(mut buf: [u8], from: u64, to: u64, mut words: Vec<Span>) -> bool {
+pub fn split(mut buf: [u8], from: u64, to: u64, mut words: Vec<std.bytes.Span>) -> bool {
     let i = from
     while true {
         while i < to && is_space(buf[i]) { i += 1 }
@@ -386,7 +394,7 @@ pub fn split(mut buf: [u8], from: u64, to: u64, mut words: Vec<Span>) -> bool {
             buf[end] = c
             end += 1
         }
-        words.push(Span { off: start, len: end - start })
+        words.push(std.bytes.Span { off: start.to_u32(), len: (end - start).to_u32() })
     }
     true
 }
@@ -402,14 +410,15 @@ pub fn Parser.argc(p: Parser) -> u64 { p.args.len() }
 /// Argument `i` of the ready request, viewed in `buf`.
 pub fn Parser.arg(p: Parser, buf: [u8], i: u64) -> [u8] from { buf } {
     let s = p.args[i]
-    buf[s.off..s.off + s.len]
+    let from = s.off.to_u64()
+    buf[from..from + s.len.to_u64()]
 }
 
 /// The command that the ready request names. It must have an argument.
 @inline(always)
 pub fn Parser.command(p: Parser, buf: [u8]) -> Option<u64> {
     let s = p.args[0]
-    pulse.table.lookup_at(buf, s.off, s.len)
+    pulse.table.lookup_at(buf, s.off.to_u64(), s.len.to_u64())
 }
 
 /// Drops the ready request and moves to the byte after it.
@@ -431,8 +440,8 @@ pub fn Parser.compact(mut p: Parser) -> u64 {
     let i: u64 = 0u64
     while i < p.args.len() {
         let s = p.args[i]
-        p.args[i] = Span {
-            off: s.off - gone,
+        p.args[i] = std.bytes.Span {
+            off: (s.off.to_u64() - gone).to_u32(),
             len: s.len,
         }
         i += 1u64
@@ -520,6 +529,13 @@ pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {
         out.push_u16_le(0x0a0d)
     }
     out.push_bytes(data)
+    out.push_u16_le(0x0a0du16)
+}
+
+/// `$len\r\n`, without the data yet (see `Parser` streaming replies).
+pub fn bulk_length(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(36u8)
+    push_dec(mut out, n)
     out.push_u16_le(0x0a0du16)
 }
 

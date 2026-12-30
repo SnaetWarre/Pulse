@@ -324,7 +324,8 @@ test "request size follows proto-max-bulk-len, not a total limit" {
     assert at_max.next(b"*1\r\n$536870912\r\n") is .Need
     assert bad_is(b"*1\r\n$536870913\r\n", "Protocol error: invalid bulk length")
 
-    let small = Parser { max_bulk: 1024u64 }
+    let small = Parser.new()
+    small.limit_bulk(1024u64)
     assert bad_is2(mut small, b"*1\r\n$1025\r\n", "Protocol error: invalid bulk length")
 
     // Two arguments each under `max_bulk` are fine even when the request is longer than it.
@@ -334,16 +335,19 @@ test "request size follows proto-max-bulk-len, not a total limit" {
     body.push_bytes(b"\r\n$1024\r\n")
     for _ in 0..1024u64 { body.push_byte(98u8) }
     body.push_bytes(b"\r\n")
-    let q = Parser { max_bulk: 1024u64 }
+    let q = Parser.new()
+    q.limit_bulk(1024u64)
     assert q.next(body.view_of()) is .Ready
     assert q.argc() == 3u64
     assert q.arg(body.view_of(), 2u64).len() == 1024u64
 }
 
 test "proto-max-bulk-len is checked before the guest limit" {
-    let p = Parser { max_bulk: 1_048_576u64 }
+    let p = Parser.new()
+    p.limit_bulk(1_048_576u64)
     assert p.next_for(b"*2\r\n$3\r\nGET\r\n$2000000\r\n", true) is .Bad(msg) && msg == "Protocol error: invalid bulk length"
-    let q = Parser { max_bulk: 1_048_576u64 }
+    let q = Parser.new()
+    q.limit_bulk(1_048_576u64)
     assert q.next_for(b"*2\r\n$3\r\nGET\r\n$20000\r\n", true) is .Bad(msg) && msg == "Protocol error: unauthenticated bulk length"
 }
 
@@ -433,6 +437,12 @@ test "seeded random garbage never traps" (seed: u64) {
         }
     }
     assert steps >= 64u64
+}
+
+test "input buffer stays below 4 GiB" {
+    assert buffer_fits(0u64, MAX_BUFFER - 1u64)
+    assert !buffer_fits(0u64, MAX_BUFFER)
+    assert !buffer_fits(MAX_BUFFER - 1u64, 1u64)
 }
 
 test "encoders" {

@@ -41,6 +41,16 @@ pub struct Wait {
     keys: Vec<Vec<u8>> = []
 }
 
+/// Values at least this long are sent from where they are stored in pieces.
+pub const STREAM_MIN: u64 = 1_048_576
+
+/// A large GET reply that the server sends in pieces after the command returns.
+@derive(Copy)
+pub struct StreamStart {
+    pub watch: u32
+    pub len: u64
+}
+
 /// A client in a list. The list is in order of `sid`, and the client may be gone from `slot`.
 @derive(Copy)
 pub struct Who {
@@ -113,6 +123,8 @@ pub struct Client {
     pub traffic: Traffic = Traffic {}
     /// How long its command ran before it blocked, in nanoseconds.
     pub spent: u64 = 0
+    /// The stream id while this client is sending a large GET reply, else -1.
+    pub stream_watch: i64 = -1
     pub tracking: pulse.track.Tracking = pulse.track.Tracking {}
 }
 
@@ -435,6 +447,10 @@ pub struct Ctx {
     pub event_count: u64 = 0
     /// The `array-` settings.
     pub shape: pulse.array.Shape = pulse.array.Shape {}
+    /// Set by GET when it starts a large reply that the server sends in pieces.
+    pub stream: Option<StreamStart> = .None
+    /// Clients whose large reply is still being sent.
+    pub stream_slots: Vec<u64> = []
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
@@ -687,9 +703,29 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
     if active { ctx.clients[i].active_ms = ctx.now_ms }
 }
 
+/// Remembers that the client in `slot` is sending a large GET reply through `watch`.
+pub fn Ctx.start_stream(mut ctx: Ctx, slot: u64, watch: u32) {
+    ctx.clients[slot].stream_watch = watch.to_i64()
+    ctx.stream_slots.push(slot)
+}
+
+/// Ends the large GET reply of the client in `slot`, if it has one.
+pub fn Ctx.end_stream(mut ctx: Ctx, slot: u64) {
+    let w = ctx.clients[slot].stream_watch
+    if w < 0i64 { return }
+    ctx.clients[slot].stream_watch = -1
+    pulse.db.Db.close_stream(mut ctx.db, w.to_u32())
+    let i: u64 = 0
+    while i < ctx.stream_slots.len() {
+        if ctx.stream_slots[i] == slot { let _ = ctx.stream_slots.try_remove(i); break }
+        i += 1u64
+    }
+}
+
 /// Removes the client in `slot` from every registry, unless `sid` has left it already.
 pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     if sid == 0 || ctx.clients[slot].id != sid { return }
+    ctx.end_stream(slot)
     ctx.remove_watches(slot)
     ctx.remove_blocked(slot)
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }

@@ -20,7 +20,7 @@ Pulse is a small in-memory data store that speaks the Redis protocol. It is writ
 - **Behaves like Redis 8.12.2.** It has [239 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, places, HyperLogLog and keys, and runs Lua scripts and functions. We send the same bytes to both servers and compare the replies.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart if you ask.** `--aof <path>` writes every change to an append-only file and replays it on startup.
-- **Bounded input.** One argument can be up to `proto-max-bulk-len` (512 MiB by default), one client's unparsed input plus `MULTI` queue up to `client-query-buffer-limit` (1 GiB by default), and a request can carry up to 2,147,483,647 arguments. Before a client logs in it may send no more than 10 arguments of 16 KiB each. A malformed request gets an error and that connection closes; a client that overflows its query buffer is closed without a reply.
+- **Bounded input.** One argument can be up to `proto-max-bulk-len` (512 MiB by default), one client's unparsed input plus `MULTI` queue up to `client-query-buffer-limit` (1 GiB by default), and a request can carry up to 2,147,483,647 arguments. Before a client logs in it may send no more than 10 arguments of 16 KiB each. A malformed request gets an error and that connection closes; a client that overflows its query buffer, or whose input buffer would reach 4 GiB, is closed without a reply.
 - **Any bytes.** Keys and values can hold any byte, including zero bytes and newlines.
 
 ## Get started
@@ -176,7 +176,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - Collections take more memory than in Redis. 200,000 fields in one hash took 46 MB instead of 16 MB, and 50,000 hashes of three short fields 36 MB instead of 5 MB. Strings of 100 bytes took 48 MB instead of 34 MB.
 - If writing the append-only file fails, for example because the disk is full, Pulse stops.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
-- A client that sends commands without reading the replies can buffer commands up to `client-query-buffer-limit` (1 GiB by default); Pulse then stops reading from it until it catches up. A large request's buffer grows only with bytes that have arrived and is given back after the request runs.
+- A client that sends commands without reading the replies can buffer commands up to `client-query-buffer-limit` (1 GiB by default); Pulse then stops reading from it until it catches up. A large request's buffer grows only with bytes that have arrived and is given back after the request runs. A large SET value is received straight into its stored blob, and a large GET value is sent in pieces from a snapshot of the value, so another client can change or delete the key while it is sent.
 - The bytes of a `MULTI` queue count toward `client-query-buffer-limit`, as do bytes of a request still arriving, and a client over the limit is closed without a reply.
 - The append-only file does not mark where a transaction starts and ends. If a crash cuts off the end of the file inside one, the restart brings back the first part of that transaction.
 - A subscriber that falls more than 32 MiB behind, or more than 8 MiB for a minute, is disconnected, as `client-output-buffer-limit` says. So is a client with `MONITOR` after 32 MiB.

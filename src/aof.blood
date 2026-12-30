@@ -61,7 +61,7 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx, most: u64)
     let multi: Option<u64> = .None
     let ses = pulse.ctx.Session.new()
     let sink = std.bytes.Bytes.new()
-    let parser = pulse.resp.Parser { max_bulk: MAX_LOGGED, max_args: MAX_LOGGED }
+    let parser = pulse.resp.Parser { max_bulk: MAX_LOGGED, max_args: MAX_LOGGED, fast: true }
     let buf = std.bytes.Bytes.with_capacity(CHUNK)
     let base: u64 = 0
     let end: u64 = 0

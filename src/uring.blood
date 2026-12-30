@@ -56,7 +56,8 @@ priv fn serve_uring(
 
     while !stopped {
         lim.input = ctx.bounds.query
-        let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() || ctx.scripts.busy { 0 } else { 1 }
+        let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() || ctx.scripts.busy
+            || ctx.stream_slots.len() > 0 && streams_pumpable(ctx, conns) { 0 } else { 1 }
         if !timer_set {
             let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on(), next_sweep, next_sync, std.sys.Clock.now())
             let capped = if ctx.next_wake() != 0 {
@@ -144,6 +145,7 @@ priv fn serve_uring(
             }
         }
 
+        if ctx.stream_slots.len() > 0 { pump_streams(mut ctx, mut conns, mut touched, now_ms, lim) }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
         write_log(mut ctx)
         if ctx.shutdown { stopped = true }
@@ -223,6 +225,12 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     if (done.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
         let buf = (done.flags >> 16).to_u16()
         if done.res > 0 && !r.closing {
+            if !pulse.resp.buffer_fits(r.inbox.len(), done.res.to_u64()) {
+                ring.recycle_buf(buf)
+                ctx.bounds.cut_query += 1
+                drop_client(mut r)
+                return
+            }
             ring.copy_buf_into(buf, done.res.to_u32(), mut r.inbox)
             count_read(mut r, done.res.to_u64())
             r.fresh = true
