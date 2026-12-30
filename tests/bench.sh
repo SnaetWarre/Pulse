@@ -127,7 +127,7 @@ start_pulse() {
   local persistence="$1" dir="$2" port
   port="$(free_port)"
   mkdir -p "$dir"
-  local args=(--host 127.0.0.1 --port "$port")
+  local args=(--host 127.0.0.1 --port "$port" --save "" --dir "$dir")
   if [[ "$persistence" == "aof" ]]; then
     args+=(--aof "$dir/appendonly.aof")
   fi
@@ -260,8 +260,8 @@ echo
 echo "Command lines:"
 echo
 echo '```'
-echo "./pulse --host 127.0.0.1 --port <port>"
-echo "./pulse --host 127.0.0.1 --port <port> --aof <dir>/appendonly.aof"
+echo "./pulse --host 127.0.0.1 --port <port> --save \"\" --dir <dir>"
+echo "./pulse --host 127.0.0.1 --port <port> --save \"\" --dir <dir> --aof <dir>/appendonly.aof"
 echo "redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly no"
 echo "redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly yes --appendfsync everysec"
 echo "redis-benchmark --threads 3 -h 127.0.0.1 -p <port> -n <N> -c 50 -d 64 -r 100000 -P <1|16> -t <command> --csv"
