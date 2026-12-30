@@ -445,6 +445,14 @@ test "input buffer stays below 4 GiB" {
     assert !buffer_fits(MAX_BUFFER - 1u64, 1u64)
 }
 
+test "receive copy clips at the buffer limit" {
+    assert clip_read(0u64, 100u64, 1000u64) == 100u64
+    assert clip_read(900u64, 100u64, 1000u64) == 99u64
+    assert clip_read(999u64, 100u64, 1000u64) == 0u64
+    assert clip_read(0u64, 2000u64, 1000u64) == 999u64
+    assert clip_read(5u64, 0u64, 0u64) == 0u64
+}
+
 test "encoders" {
     let out = std.bytes.Bytes.new()
     simple(mut out, "OK")

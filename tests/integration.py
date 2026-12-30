@@ -2331,6 +2331,280 @@ def large_get_while_changed(ctx):
         ctx.check("alive", admin.command("PING")[0] == b"+PONG\r\n")
 
 
+
+@test(
+    "large_get_mutations",
+    checks=("swapdb_both", "swapdb_empty", "flushdb_async", "flushall_async", "move", "rename",
+            "copy_replace", "restore_replace", "packed_list", "packed_set", "unlink", "eviction", "debug_reload"),
+    pulse_only=True,
+    timeout=120,
+)
+def large_get_mutations(ctx):
+    """A streamed GET keeps sending its value through every way a key or database can change."""
+    size = 2 * 1024 * 1024
+    a = bytes(range(256)) * (size // 256)
+    b = bytes(reversed(range(256))) * (size // 256)
+    srv = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    with ctx.conn(srv, timeout=20) as admin:
+        def start():
+            s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.settimeout(20.0)
+            s.sendall(resp("GET", "big"))
+            line = b""
+            while not line.endswith(b"\r\n"):
+                line += s.recv(1)
+            if int(line[1:-2]) != size:
+                raise AssertionError(f"header {line!r}")
+            head = b""
+            while len(head) < 65536:
+                head += s.recv(65536 - len(head))
+            return s, head
+
+        def finish(s, head):
+            got = head
+            while len(got) < size:
+                chunk = s.recv(min(1 << 20, size - len(got)))
+                if not chunk:
+                    raise AssertionError(f"closed at {len(got)}")
+                got += chunk
+            if s.recv(2) != b"\r\n":
+                raise AssertionError("missing CRLF")
+            s.close()
+            return got
+
+        def fresh():
+            admin.command("FLUSHALL")
+            expect_raw(admin, ("SET", "big", a), b"+OK\r\n")
+
+        def check(name, action, after=None):
+            fresh()
+            s, head = start()
+            action()
+            got = finish(s, head)
+            ctx.check(name, got == a and (after is None or after()), f"got {len(got)} mismatch")
+
+        check("swapdb_empty", lambda: expect_raw(admin, ("SWAPDB", "0", "1"), b"+OK\r\n"))
+
+        fresh()
+        admin.command("SELECT", 1)
+        expect_raw(admin, ("SET", "big", b), b"+OK\r\n")
+        admin.command("SELECT", 0)
+        s, head = start()
+        expect_raw(admin, ("SWAPDB", "0", "1"), b"+OK\r\n")
+        got = finish(s, head)
+        ctx.check("swapdb_both", got == a and admin.command("GET", "big")[1][1] == b, f"got {len(got)}")
+
+        check("flushdb_async", lambda: expect_raw(admin, ("FLUSHDB", "ASYNC"), b"+OK\r\n"))
+        check("flushall_async", lambda: expect_raw(admin, ("FLUSHALL", "ASYNC"), b"+OK\r\n"))
+        check("move", lambda: expect_raw(admin, ("MOVE", "big", "1"), b":1\r\n"))
+        check("rename", lambda: expect_raw(admin, ("RENAME", "big", "renamed"), b"+OK\r\n"),
+              lambda: admin.command("GET", "renamed")[1][1] == a)
+
+        def copy_replace():
+            admin.command("SET", "other", "replacement")
+            expect_raw(admin, ("COPY", "other", "big", "REPLACE"), b":1\r\n")
+        check("copy_replace", copy_replace, lambda: admin.command("GET", "big")[1][1] == b"replacement")
+
+        def restore_replace():
+            admin.command("SET", "other", "replacement")
+            payload = admin.command("DUMP", "other")[1][1]
+            expect_raw(admin, ("RESTORE", "big", "0", payload, "REPLACE"), b"+OK\r\n")
+        check("restore_replace", restore_replace, lambda: admin.command("GET", "big")[1][1] == b"replacement")
+
+        def packed_list():
+            expect_raw(admin, ("RPUSH", "smalllist", "a", "b"), b":2\r\n")
+            expect_raw(admin, ("COPY", "smalllist", "big", "REPLACE"), b":1\r\n")
+        check("packed_list", packed_list, lambda: admin.command("TYPE", "big")[1][1] == b"list")
+
+        def packed_set():
+            expect_raw(admin, ("SADD", "smallset", "1", "2"), b":2\r\n")
+            expect_raw(admin, ("COPY", "smallset", "big", "REPLACE"), b":1\r\n")
+        check("packed_set", packed_set, lambda: admin.command("TYPE", "big")[1][1] == b"set")
+
+        check("unlink", lambda: expect_raw(admin, ("UNLINK", "big"), b":1\r\n"),
+              lambda: admin.command("EXISTS", "big")[0] == b":0\r\n")
+
+        def evict():
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory-policy", "allkeys-lru"), b"+OK\r\n")
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory", "1mb"), b"+OK\r\n")
+            ctx.check("eviction", wait_until(lambda: admin.command("DBSIZE")[0] == b":0\r\n", 5.0))
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory", "0"), b"+OK\r\n")
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory-policy", "noeviction"), b"+OK\r\n")
+        check("eviction", evict)
+
+        admin.command("CONFIG", "SET", "maxmemory", "0")
+        admin.command("CONFIG", "SET", "maxmemory-policy", "noeviction")
+        admin.command("FLUSHALL")
+        expect_raw(admin, ("SET", "big", a), b"+OK\r\n")
+        expect_raw(admin, ("SAVE",), b"+OK\r\n")
+        expect_raw(admin, ("SET", "big", b), b"+OK\r\n")
+        s, head = start()
+        expect_raw(admin, ("DEBUG", "RELOAD", "NOSAVE"), b"+OK\r\n")
+        got = finish(s, head)
+        ctx.check("debug_reload", got == b and admin.command("GET", "big")[1][1] == a, f"got {len(got)}")
+
+
+@test("large_get_half_closed", checks=("complete",), pulse_only=True, timeout=60)
+def large_get_half_closed(ctx):
+    """A half-closed client gets every queued reply, including a streamed GET."""
+    srv = ctx.start_target()
+    small = b"S" * 4096
+    big = b"B" * (2 * 1024 * 1024)
+    with ctx.conn(srv) as admin:
+        expect_raw(admin, ("SET", "s", small), b"+OK\r\n")
+        expect_raw(admin, ("SET", "big", big), b"+OK\r\n")
+    expected = reply_bulk(small) * 2000 + reply_bulk(big) + b"+PONG\r\n"
+    s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+    s.settimeout(10.0)
+    s.sendall(b"".join(resp("GET", "s") for _ in range(2000)) + resp("GET", "big") + resp("PING"))
+    s.shutdown(socket.SHUT_WR)
+    got = b""
+    while True:
+        part = s.recv(1 << 20)
+        if not part:
+            break
+        got += part
+    s.close()
+    ctx.check("complete", got == expected, f"got {len(got)} want {len(expected)}")
+
+
+@test("large_get_hits_once", checks=("multi",), timeout=60)
+def large_get_hits_once(ctx):
+    """A large GET that does not stream still counts one keyspace hit."""
+    value = b"h" * (2 * 1024 * 1024)
+    servers = [ctx.start_target(), ctx.start_redis()]
+    conns = [ctx.conn(srv) for srv in servers]
+    got = []
+    for c in conns:
+        expect_raw(c, ("SET", "big", value), b"+OK\r\n")
+        expect_raw(c, ("CONFIG", "RESETSTAT"), b"+OK\r\n")
+        expect_raw(c, ("MULTI",), b"+OK\r\n")
+        expect_raw(c, ("GET", "big"), b"+QUEUED\r\n")
+        raw, _ = c.command("EXEC")
+        if len(raw) < len(value):
+            raise AssertionError("EXEC reply too short")
+        info = c.command("INFO", "stats")[1][1]
+        got.append(int(re.search(rb"keyspace_hits:(\d+)", info)[1]))
+    for c in conns:
+        c.close()
+    ctx.check("multi", got[0] == got[1] == 1, repr(got))
+
+
+@test("large_get_output_limit", checks=("at_limit", "above_limit"), timeout=60)
+def large_get_output_limit(ctx):
+    """Streamed GET output limits cut before any byte, including at the exact size."""
+    size = 1 * 1024 * 1024
+    value = b"o" * size
+    expected = reply_bulk(value)
+    servers = [ctx.start_target(), ctx.start_redis()]
+    conns = [ctx.conn(srv) for srv in servers]
+
+    def cuts(c):
+        info = c.command("INFO", "stats")[1][1]
+        return int(re.search(rb"client_output_buffer_limit_disconnections:(\d+)", info)[1])
+
+    got = {}
+    for name, limit in (("at_limit", size), ("above_limit", size + 1)):
+        row = []
+        for srv, c in zip(servers, conns):
+            expect_raw(c, ("FLUSHALL",), b"+OK\r\n")
+            expect_raw(c, ("SET", "big", value), b"+OK\r\n")
+            expect_raw(c, ("CONFIG", "RESETSTAT"), b"+OK\r\n")
+            expect_raw(c, ("CONFIG", "SET", "client-output-buffer-limit", f"normal {limit} 0 0"), b"+OK\r\n")
+            s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+            s.settimeout(0.5)
+            s.sendall(resp("GET", "big"))
+            data = b""
+            closed = False
+            while True:
+                try:
+                    part = s.recv(65536)
+                except socket.timeout:
+                    break
+                except OSError:
+                    closed = True
+                    break
+                if not part:
+                    closed = True
+                    break
+                data += part
+            s.close()
+            row.append((data == expected, data == b"", closed, cuts(c)))
+            expect_raw(c, ("CONFIG", "SET", "client-output-buffer-limit", "normal 0 0 0"), b"+OK\r\n")
+        got[name] = row
+    for c in conns:
+        c.close()
+    ctx.check("at_limit", got["at_limit"] == [(False, True, True, 1), (False, True, True, 1)], repr(got))
+    ctx.check("above_limit", got["above_limit"] == [(True, False, False, 0), (True, False, False, 0)], repr(got))
+
+
+@test("blocked_query_limit_count", checks=("count",), timeout=60)
+def blocked_query_limit_count(ctx):
+    """Cutting a blocked client for its query buffer is counted."""
+    servers = [ctx.start_target(), ctx.start_redis()]
+    admins = [ctx.conn(srv) for srv in servers]
+    got = []
+    payload = resp("SET", "k", b"y" * 1_000_000)
+    for srv, admin in zip(servers, admins):
+        expect_raw(admin, ("CONFIG", "SET", "client-query-buffer-limit", "1048576"), b"+OK\r\n")
+        expect_raw(admin, ("CONFIG", "RESETSTAT"), b"+OK\r\n")
+        s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+        s.settimeout(2.0)
+        s.sendall(resp("BLPOP", "nothing", "0"))
+        closed = False
+        try:
+            for _ in range(4):
+                s.sendall(payload)
+        except OSError:
+            closed = True
+        try:
+            while s.recv(65536):
+                pass
+            closed = True
+        except socket.timeout:
+            pass
+        except OSError:
+            closed = True
+        s.close()
+        info = admin.command("INFO", "stats")[1][1]
+        cuts = int(re.search(rb"client_query_buffer_limit_disconnections:(\d+)", info)[1])
+        got.append((closed, cuts))
+    for admin in admins:
+        admin.close()
+    ctx.check("count", got == [(True, 1), (True, 1)], repr(got))
+
+
+@test("large_set_full_disk_everysec", checks=("set", "exists", "later", "status"), pulse_only=True, timeout=60)
+def large_set_full_disk_everysec(ctx):
+    """A full disk under everysec does not reject a captured SET it applied."""
+    d = os.path.join(ctx.tmpdir, "large-disk-everysec")
+    os.mkdir(d)
+    aof = os.path.join(d, "a.aof")
+    port = free_port()
+    script = "trap '' XFSZ; ulimit -f 1; exec \"$0\" --host 127.0.0.1 --port \"$1\" --dir \"$2\" --save '' --aof \"$3\" --appendfsync everysec"
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d, aof],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        with Conn("127.0.0.1", port, timeout=30.0) as c:
+            expect_raw(c, ("SET", "small", "ok"), b"+OK\r\n")
+            big = b"E" * (8 * 1024 * 1024)
+            raw, _ = c.command("SET", "big", big)
+            ctx.check("set", raw == b"+OK\r\n", repr(raw[:120]))
+            ctx.check("exists", c.command("EXISTS", "big")[0] == b":1\r\n")
+            raw, _ = c.command("PING")
+            ctx.check("later", raw == b"-MISCONF Errors writing to the AOF file: No space left on device\r\n", repr(raw[:160]))
+            info = c.command("INFO", "persistence")[0]
+            ctx.check("status", b"aof_last_write_status:err\r\n" in info, info[:200].decode(errors="replace"))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
 @test("large_request_log_restart", checks=("value",), pulse_only=True, timeout=60)
 def large_request_log_restart(ctx):
     """A large SET and GET survive the append-only file and a restart."""
@@ -3127,12 +3401,13 @@ def protected_mode(ctx):
 
 
 def raw_answers(host, port):
-    """Whether a server listens there, also one that wants a password."""
+    """Whether a ready server listens there, also one that wants a password."""
     try:
         with socket.create_connection((host, port), timeout=0.3) as s:
             s.settimeout(0.3)
-            s.sendall(resp("PING"))
-            return len(s.recv(64)) > 0
+            s.sendall(resp("DBSIZE"))
+            data = s.recv(64)
+            return len(data) > 0 and not data.startswith(b"-LOADING")
     except OSError:
         return False
 
@@ -6861,7 +7136,7 @@ def aof_write_error(ctx):
                     failed = raw
                     break
             ctx.check("first", first == b"+OK\r\n", repr(first))
-            ctx.check("refused", failed == b"-MISCONF Errors writing to the AOF file: File too large\r\n", repr(failed))
+            ctx.check("refused", failed == b"-MISCONF Errors writing to the AOF file: No space left on device\r\n", repr(failed))
             expect_raw(c, ("PING",), failed)
             ctx.check("reads", c.command("GET", "k0")[1][1] == b"x" * 100)
             ctx.check("info", persistence_info(c)["aof_last_write_status"] == "err")

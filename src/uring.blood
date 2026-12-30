@@ -331,8 +331,15 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
                     },
                 }
             }
-            ring.copy_buf_into(buf, done.res.to_u32(), mut r.inbox)
-            count_read(mut r, done.res.to_u64())
+            let take = pulse.resp.clip_read(r.inbox.len(), done.res.to_u64(), pulse.resp.MAX_BUFFER)
+            if take > 0u64 { ring.copy_buf_into(buf, take.to_u32(), mut r.inbox) }
+            count_read(mut r, take)
+            if take < done.res.to_u64() {
+                ring.recycle_buf(buf)
+                ctx.bounds.cut_query += 1
+                drop_client(mut ctx, mut r)
+                return
+            }
             if r.inbox.len() > ctx.bounds.query { check_over_query(mut ctx, mut r) }
         }
         ring.recycle_buf(buf)
@@ -408,6 +415,7 @@ priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) n
         if pulse.tls.Ops.tx_pending(ctx, r.tls) > 0 { return }
     }
     if r.session.blocked && r.inbox.len() >= lim.input {
+        ctx.bounds.cut_query += 1
         drop_client(mut ctx, mut r)
         return
     }

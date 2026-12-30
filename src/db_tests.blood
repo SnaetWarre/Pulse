@@ -1110,6 +1110,40 @@ priv fn check_slots(db: Db) needs { std.test.Asserts } {
     }
 }
 
+
+test "a stream holds its own bytes and keeps the active database" {
+    let db = fresh()
+    let value: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..32u64 { value.push_byte((i * 7u64).to_u8()) }
+    db.set(b"k", value.view_of(), 0)
+    let sid = db.open_stream(b"k")
+    let out = std.bytes.Bytes.new()
+    assert db.stream_piece(sid, 0u64, 100u64, mut out) == 32u64
+    assert out.view_of().eq(value.view_of())
+    assert db.active == 0u64
+    assert db.use_db(1u64)
+    let out2 = std.bytes.Bytes.new()
+    assert db.stream_piece(sid, 0u64, 100u64, mut out2) == 32u64
+    assert db.active == 1u64
+    assert out2.view_of().eq(value.view_of())
+    let _ = db.use_db(0u64)
+    db.set(b"k", b"new", 0)
+    assert db.get(b"k", 0)? is .Some(v) && v.eq(b"new")
+    let out3 = std.bytes.Bytes.new()
+    assert db.stream_piece(sid, 0u64, 100u64, mut out3) == 32u64
+    assert out3.view_of().eq(value.view_of())
+    db.close_stream(sid)
+    assert db.get(b"k", 0)? is .Some(v) && v.eq(b"new")
+    db.set(b"n", b"41", 0)
+    let nsid = db.open_stream(b"n")
+    assert db.incr(b"n", 1, 0)? == 42
+    assert db.get(b"n", 0)? is .Some(v) && v.eq(b"42")
+    let out4 = std.bytes.Bytes.new()
+    assert db.stream_piece(nsid, 0u64, 100u64, mut out4) == 2u64
+    assert out4.view_of().eq(b"41")
+    db.close_stream(nsid)
+}
+
 test "the slot table grows bit by bit while keys come and go" (seed: u64) {
     let db = fresh()
     let rng = seed | 1

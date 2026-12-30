@@ -13,6 +13,13 @@ pub fn buffer_fits(have: u64, add: u64) -> bool {
     have.saturating_add(add) < MAX_BUFFER
 }
 
+/// How many of `got` received bytes fit after `have` into a buffer below `limit`.
+pub fn clip_read(have: u64, got: u64, limit: u64) -> u64 {
+    if limit == 0u64 || have >= limit - 1u64 { return 0u64 }
+    let room = limit - 1u64 - have
+    if got < room { got } else { room }
+}
+
 /// Largest bulk length the fast parser can read. When `proto-max-bulk-len` is below this, requests
 /// go through the general parser so that its per-argument limit answer is checked there.
 pub const FAST_BULK: u64 = 99_999_999

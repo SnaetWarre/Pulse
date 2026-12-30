@@ -547,7 +547,10 @@ priv fn handle_client_impl(
         }
     }
     if readable {
-        if c.session.blocked && c.inbox.len() >= lim.input { return false }
+        if c.session.blocked && c.inbox.len() >= lim.input {
+            ctx.bounds.cut_query += 1
+            return false
+        }
         let max = lim.recv
         if c.inbox.len() > pulse.resp.MAX_BUFFER - 1u64 - max {
             let .Some(capped) = recv_max(c, lim) else {
@@ -831,6 +834,7 @@ priv fn write_captured_log(mut ctx: pulse.ctx.Ctx, blob: [u8], klen: u64) -> boo
 /// Ends a captured SET request: moves its buffer into the placeholder entry, or drops it, and keeps
 /// any bytes that followed the request.
 priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64, out_before: u64) needs { std.sys.Fs, pulse.tls.Ops } {
+    let _ = out_before
     let klen = c.cap_key_len
     let vlen = c.cap_value_len
     c.inbox.truncate(klen + vlen)
@@ -840,17 +844,8 @@ priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64, out_be
         let blob = old_inbox.into_vec()
         if ctx.db.journaling && !ctx.replay {
             let logged = write_captured_log(mut ctx, blob.view_of(), klen)
-            if !logged {
-                if ctx.save.sync_always || ctx.sync_first {
-                    ctx.io_failed = true
-                } else {
-                    c.outbox.truncate(out_before)
-                    if ctx.save.aof_error.len() > 0 {
-                        pulse.resp.error(mut c.outbox, ctx.save.aof_error.view_of())
-                    } else {
-                        pulse.resp.error(mut c.outbox, "MISCONF Errors writing to the append-only file")
-                    }
-                }
+            if !logged && (ctx.save.sync_always || ctx.sync_first) {
+                ctx.io_failed = true
             }
         }
         ctx.db.adopt_finish(move blob)
@@ -877,7 +872,7 @@ priv fn pump_one(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) -> 
     if c.stream_watch < 0i64 || c.closing || c.dropped || c.sending { return false }
     if unsent(ctx, c) != 0u64 { return false }
     if c.stream_off == 0u64 {
-        let waiting = c.stream_len.saturating_add(unsent(ctx, c))
+        let waiting = c.stream_len
         if pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, waiting) {
             let slot = c.session.slot
             ctx.end_stream(slot)
@@ -996,7 +991,7 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
     let wait = unsent(ctx, c)
     if !c.closing && !c.dropped && wait > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, wait) { drop_client(mut ctx, mut c) }
     record(mut c, mut ctx, true)
-    if c.eof && !c.paused && !c.yielded { c.closing = true }
+    if c.eof && c.stream_watch < 0i64 && !c.paused && !c.yielded { c.closing = true }
 }
 
 /// Checks the unread tail of a client in MULTI against the query limit.
@@ -1013,7 +1008,7 @@ priv fn capture_tail(mut c: Conn, mut ctx: pulse.ctx.Ctx, keep_capture: bool) ne
     let wait = unsent(ctx, c)
     if !c.closing && !c.dropped && wait > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, wait) { drop_client(mut ctx, mut c) }
     if keep_capture { record_capture(mut c, mut ctx, true) } else { record(mut c, mut ctx, true) }
-    if c.eof && !c.paused && !c.yielded { c.closing = true }
+    if c.eof && c.stream_watch < 0i64 && !c.paused && !c.yielded { c.closing = true }
 }
 
 /// Handles a client while a large SET is being received or its command is applied.
