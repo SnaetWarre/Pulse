@@ -9008,6 +9008,38 @@ def full_sync_aof_durability(ctx):
         mc.close()
 
 
+@test("repl_offsets_from_master", checks=("refused", "largest"), pulse_only=True, timeout=30)
+def repl_offsets_from_master(ctx):
+    """A master's offset near 2^63, below zero or with a short ID is refused. It once overflowed and stopped the replica."""
+    srv = ctx.start_pulse()
+    c = ctx.conn(srv)
+    rdb = b"REDIS0011\xff" + b"\0" * 8
+    big = 1 << 62
+    for name, line in (("refused", b"a" * 40 + b" 9223372036854775807"), ("refused", b"a" * 40 + b" %d" % (big + 1)),
+                       ("refused", b"a" * 40 + b" -5"), ("refused", b"abc 5"), ("largest", b"a" * 40 + b" %d" % big)):
+        with socket.socket() as ls:
+            ls.bind(("127.0.0.1", 0))
+            ls.listen(2)
+            ls.settimeout(3.0)
+            expect_raw(c, ("REPLICAOF", "127.0.0.1", str(ls.getsockname()[1])), b"+OK\r\n")
+            m, _ = ls.accept()
+            with m:
+                m.settimeout(3.0)
+                _fake_handshake_to_psync(m)
+                m.sendall(b"+FULLRESYNC " + line + b"\r\n$%d\r\n" % len(rdb) + rdb)
+                if name == "largest":
+                    m.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+                    ctx.check(name, wait_until(lambda: c.command("GET", "k")[0] == b"$1\r\nv\r\n", 3.0), "stream not applied")
+                    ctx.check(name, info_of(c).get("slave_repl_offset") == str(big + 27), info_of(c).get("slave_repl_offset"))
+                else:
+                    closed = b"x"
+                    while closed:
+                        closed = m.recv(100)
+                    ctx.check(name, info_of(c).get("master_link_status") == "down", line)
+        expect_raw(c, ("REPLICAOF", "NO", "ONE"), b"+OK\r\n")
+    c.close()
+
+
 @test("repl_timeout_states", checks=("silent", "slow_rdb", "trickle"), pulse_only=True, timeout=50, alone=True)
 def repl_timeout_states(ctx):
     """repl-timeout covers handshake and snapshot states, with received bytes counting as progress."""
