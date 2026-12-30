@@ -269,7 +269,7 @@ fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
     }
 }
 
-@cold
+@inline(never)
 fn finish_journal(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
     ctx.db.journal_here()
     if !ctx.capture_journal {
@@ -723,6 +723,16 @@ fn repl_gate(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, id: u64, top: u
     .None
 }
 
+/// `run_command` for a client that `is_plain`, which also notes where in the log its write ends.
+@inline(always)
+fn run_plain(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
+    let logged = ctx.db.journaling
+    let end = ctx.db.journal_end()
+    let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+    if logged && ctx.db.journal_end() != end { pulse.repl.note_client_write(mut ctx, ses.slot, ses.id, ctx.db.journal_end()) }
+    act
+}
+
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:
 /// commands on data can't change it.
 @inline(always)
@@ -737,7 +747,7 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
                 // A large command doesn't hide behind small ones of the same kind.
                 if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
                 let from = out.len()
-                let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+                let act = run_plain(mut ctx, mut ses, p, buf, now, mut out, id)
                 pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
                 return act
             }
@@ -748,7 +758,7 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
                 let from = out.len()
                 let fast_mark = ctx.cluster.routed_has
                 let started = if fast_mark { std.perf.now_ns() } else { 0 }
-                let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+                let act = run_plain(mut ctx, mut ses, p, buf, now, mut out, id)
                 if fast_mark {
                     pulse.cluster_route.record_stats(mut ctx, p, p.pos.wrapping_sub(p.start), out.len().wrapping_sub(from), std.perf.now_ns().saturating_sub(started))
                 }
