@@ -232,7 +232,7 @@ fn add_slots(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: s
         for seen in slots { if seen == s { return reply_err(mut out, "ERR Slot $s specified multiple times") } }
         slots.push(s)
     }
-    for s in slots { ctx.cluster.owners[s.to_u64()] = 0u16 }
+    for s in slots { ctx.cluster.set_owner(s.to_u64(), 0u16) }
     pulse.cluster_io.slots_changed(mut ctx, 0, ctx.now_ms)
     reply_ok(mut out)
 }
@@ -263,7 +263,7 @@ fn add_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut 
     }
     for (a, b) in pairs {
         let s = a
-        while s <= b { ctx.cluster.owners[s.to_u64()] = 0u16; s += 1 }
+        while s <= b { ctx.cluster.set_owner(s.to_u64(), 0u16); s += 1 }
     }
     pulse.cluster_io.slots_changed(mut ctx, 0, ctx.now_ms)
     reply_ok(mut out)
@@ -284,7 +284,7 @@ fn del_slots(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: s
         let j = s.to_u64()
         let o = ctx.cluster.owners[j]
         if !old_owners.contains(o) { old_owners.push(o) }
-        ctx.cluster.owners[j] = pulse.cluster.NONE
+        ctx.cluster.set_owner(j, pulse.cluster.NONE)
         ctx.cluster.migrating[j] = pulse.cluster.NONE
         ctx.cluster.importing[j] = pulse.cluster.NONE
     }
@@ -322,7 +322,7 @@ fn del_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut 
             let j = s.to_u64()
             let o = ctx.cluster.owners[j]
             if !old_owners.contains(o) { old_owners.push(o) }
-            ctx.cluster.owners[j] = pulse.cluster.NONE
+            ctx.cluster.set_owner(j, pulse.cluster.NONE)
             ctx.cluster.migrating[j] = pulse.cluster.NONE
             ctx.cluster.importing[j] = pulse.cluster.NONE
             s += 1
@@ -336,7 +336,7 @@ fn del_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut 
 fn flush_slots(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     for s in 0..pulse.cluster.SLOTS {
         if ctx.cluster.owners[s] == 0u16 {
-            ctx.cluster.owners[s] = pulse.cluster.NONE
+            ctx.cluster.set_owner(s, pulse.cluster.NONE)
             ctx.cluster.migrating[s] = pulse.cluster.NONE
             ctx.cluster.importing[s] = pulse.cluster.NONE
         }
@@ -376,7 +376,7 @@ fn set_slot(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: st
         }
         if prev == 0u16 {
             // Releasing a slot I own only changes my local table.
-            ctx.cluster.owners[slot.to_u64()] = ni.to_u16()
+            ctx.cluster.set_owner(slot.to_u64(), ni.to_u16())
             ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
             ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
             saved(mut ctx)
@@ -390,7 +390,7 @@ fn set_slot(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: st
                 ctx.cluster.current_epoch = base + 1
                 ctx.cluster.nodes[0].config_epoch = base + 1
             }
-            ctx.cluster.owners[slot.to_u64()] = 0u16
+            ctx.cluster.set_owner(slot.to_u64(), 0u16)
             ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
             ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
             saved(mut ctx)
@@ -1228,7 +1228,7 @@ fn syncslots(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parse
         for r in ranges {
             let s = r.0
             while s <= r.1 {
-                ctx.cluster.owners[s.to_u64()] = dest_idx.to_u16()
+                ctx.cluster.set_owner(s.to_u64(), dest_idx.to_u16())
                 ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
                 ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
                 if r.1 == 65535u16 { break }
@@ -1272,7 +1272,7 @@ fn syncslots(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parse
         for r in ranges {
             let s = r.0
             while s <= r.1 {
-                ctx.cluster.owners[s.to_u64()] = 0u16
+                ctx.cluster.set_owner(s.to_u64(), 0u16)
                 ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
                 ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
                 if r.1 == 65535u16 { break }
@@ -1389,7 +1389,7 @@ pub fn fulfil_slot_sync(mut ctx: pulse.ctx.Ctx, ranges: Vec<(u16, u16)>, task_id
     for r in ranges {
         let s = r.0
         while s <= r.1 {
-            ctx.cluster.owners[s.to_u64()] = dest_idx.to_u16()
+            ctx.cluster.set_owner(s.to_u64(), dest_idx.to_u16())
             ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
             ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
             if r.1 == 65535u16 { break }
@@ -1539,7 +1539,7 @@ pub fn fulfil_slot_import(mut ctx: pulse.ctx.Ctx, ranges: Vec<(u16, u16)>, task_
     for r in ranges {
         let s = r.0
         while s <= r.1 {
-            ctx.cluster.owners[s.to_u64()] = 0u16
+            ctx.cluster.set_owner(s.to_u64(), 0u16)
             ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
             ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
             if r.1 == 65535u16 { break }

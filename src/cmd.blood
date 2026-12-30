@@ -316,6 +316,10 @@ fn arity_ok(id: u64, argc: u64) -> bool {
 /// The file of each command family. `.None` means that Pulse doesn't have the command yet.
 @inline(always)
 fn route(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<Action> fails { pulse.db.WrongType } {
+    // The three commonest plain string commands skip both dispatch tables.
+    if id == pulse.table.C_GET { return .Some(pulse.cmd_string.get(mut ctx, mut ses, p, buf, now, mut out)?) }
+    if id == pulse.table.C_SET { return .Some(pulse.cmd_string.set(mut ctx, mut ses, p, buf, now, mut out)?) }
+    if id == pulse.table.C_INCR { return .Some(pulse.cmd_string.incr(mut ctx, mut ses, p, buf, now, mut out, 1)?) }
     match pulse.table.FAMILY[id] {
         pulse.table.F_STRING => pulse.cmd_string.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
         pulse.table.F_KEYS => pulse.cmd_keys.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
@@ -696,7 +700,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
         && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing
-        && ctx.repl.plain_ok && !ctx.db.journaling && !ctx.db.replica && !ctx.cluster.on
+        && ctx.repl.plain_ok
 }
 
 @inline(never)

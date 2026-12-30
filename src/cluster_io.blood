@@ -169,8 +169,7 @@ fn master_count(st: pulse.cluster.State) -> u64 {
 }
 
 fn timeout_ms(ctx: pulse.ctx.Ctx) -> i64 {
-    let t = ctx.config_u64(b"cluster-node-timeout").to_i64()
-    if t <= 0 { 15000 } else { t }
+    if ctx.cluster.node_timeout_ms > 0 { ctx.cluster.node_timeout_ms } else { 15000 }
 }
 
 fn tls_cluster_on(ctx: pulse.ctx.Ctx) -> bool {
@@ -481,6 +480,9 @@ fn owned_by_self(ctx: pulse.ctx.Ctx) -> u64 {
 }
 
 pub fn owned_by_node(ctx: pulse.ctx.Ctx, idx: u64) -> u64 {
+    if ctx.cluster.owner_counts.len() == ctx.cluster.nodes.len() && idx < ctx.cluster.owner_counts.len() {
+        return ctx.cluster.owner_counts[idx]
+    }
     let n: u64 = 0
     let target = idx.to_u16()
     for s in 0..pulse.cluster.SLOTS { if ctx.cluster.owners[s] == target { n += 1 } }
@@ -1106,7 +1108,7 @@ fn update_node(mut ctx: pulse.ctx.Ctx, idx: u64, frame: pulse.cluster_bus.Frame,
         if role == pulse.cluster.SLAVE {
             // A node that became a replica owns no slots.
             for s in 0..pulse.cluster.SLOTS {
-                if ctx.cluster.owners[s] == idx.to_u16() { ctx.cluster.owners[s] = pulse.cluster.NONE; changed = true }
+                if ctx.cluster.owners[s] == idx.to_u16() { ctx.cluster.set_owner(s, pulse.cluster.NONE); changed = true }
             }
         }
     } else if (old_flags & pulse.cluster.NOFAILOVER) != (base_flags & pulse.cluster.NOFAILOVER) {
@@ -1214,13 +1216,13 @@ fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch_in: u64, now:
                 if raw == 0u16 && idx != 0 && ctx.cluster.nodes[0].is_master() {
                     drop_local_slot_keys(mut ctx, s.to_u16())
                 }
-                ctx.cluster.owners[s] = idx.to_u16()
+                ctx.cluster.set_owner(s, idx.to_u16())
                 ctx.cluster.migrating[s] = pulse.cluster.NONE
                 ctx.cluster.importing[s] = pulse.cluster.NONE
                 changed = true
             }
         } else if raw.to_u64() == idx && raw != pulse.cluster.NONE {
-            ctx.cluster.owners[s] = pulse.cluster.NONE
+            ctx.cluster.set_owner(s, pulse.cluster.NONE)
             ctx.cluster.migrating[s] = pulse.cluster.NONE
             ctx.cluster.importing[s] = pulse.cluster.NONE
             changed = true
@@ -1438,7 +1440,7 @@ fn promote_self(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     if old_idx != 99999 {
         for s in 0..pulse.cluster.SLOTS {
             if ctx.cluster.owners[s].to_u64() == old_idx {
-                ctx.cluster.owners[s] = 0u16
+                ctx.cluster.set_owner(s, 0u16)
                 ctx.cluster.migrating[s] = pulse.cluster.NONE
                 ctx.cluster.importing[s] = pulse.cluster.NONE
             }

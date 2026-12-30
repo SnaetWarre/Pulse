@@ -1588,13 +1588,15 @@ pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
 
 /// When the next blocked client needs attention or the pause ends, 0 for never.
 pub fn Ctx.next_wake(ctx: Ctx) -> i64 {
+    if !pulse.repl.any_work(ctx) {
+        let .Some(due) = ctx.timers.next() else { return ctx.pause_until_ms }
+        let at = due.to_i64()
+        return if ctx.pause_until_ms != 0 && ctx.pause_until_ms < at { ctx.pause_until_ms } else { at }
+    }
     let at: i64 = if ctx.timers.next() is .Some(due) { due.to_i64() } else { 0 }
     let out = if ctx.pause_until_ms != 0 && (at == 0 || ctx.pause_until_ms < at) { ctx.pause_until_ms } else { at }
-    if pulse.repl.any_work(ctx) {
-        let r = pulse.repl.next_wake(ctx)
-        if r != 0 && (out == 0 || r < out) { out = r }
-    }
-    out
+    let r = pulse.repl.next_wake(ctx)
+    if r != 0 && (out == 0 || r < out) { r } else { out }
 }
 
 /// How many clients wait with a timeout.

@@ -87,6 +87,9 @@ pub struct State {
     pub state_ok: bool = false
     pub state_at_ms: i64 = 0
     pub slots_assigned: u64 = 0
+    /// Number of hash slots owned by each node, kept in step with `owners`.
+    pub owner_counts: Vec<u64> = []
+    pub node_timeout_ms: i64 = 15000
     pub slots_ok: u64 = 0
     pub slots_pfail: u64 = 0
     pub slots_fail: u64 = 0
@@ -124,6 +127,33 @@ pub fn State.init_slots(mut st: State) {
     st.stats_recv = Vec.filled(STAT_KINDS, 0u64)
 }
 
+/// Rebuilds the per-node slot counts from `owners`.
+pub fn State.recount_owners(mut st: State) {
+    let n = st.nodes.len()
+    st.owner_counts = Vec.filled(n, 0u64)
+    for s in 0..st.owners.len() {
+        let o = st.owners[s].to_u64()
+        if o < n { st.owner_counts[o] += 1 }
+    }
+}
+
+/// Changes the owner of one slot and keeps the per-node counts current.
+pub fn State.set_owner(mut st: State, slot: u64, owner: u16) {
+    if slot >= st.owners.len() { return }
+    let old = st.owners[slot]
+    if old == owner { return }
+    if st.owner_counts.len() != st.nodes.len() { st.recount_owners() }
+    if old != NONE {
+        let oi = old.to_u64()
+        if oi < st.owner_counts.len() { st.owner_counts[oi] -= 1 }
+    }
+    if owner != NONE {
+        let ni = owner.to_u64()
+        if ni < st.owner_counts.len() { st.owner_counts[ni] += 1 }
+    }
+    st.owners[slot] = owner
+}
+
 pub fn State.node_index(st: State, id: [u8]) -> Option<u64> {
     for i in 0..st.nodes.len() {
         if st.nodes[i].id == pulse.ctx.bytes_to_str(id) { return .Some(i) }
@@ -150,6 +180,7 @@ pub fn State.add_self(mut st: State, id: str, shard: str) {
 
 pub fn State.add_node(mut st: State, n: Node) -> u64 {
     st.nodes.push(n.clone())
+    st.owner_counts.push(0u64)
     st.nodes.len() - 1
 }
 
@@ -167,6 +198,7 @@ pub fn State.remove_node(mut st: State, idx: u64) {
     for i in 0..st.nodes.len() {
         if st.nodes[i].master_id == gone_id { st.nodes[i].master_id = "" }
     }
+    st.recount_owners()
     st.dirty = true
 }
 
@@ -217,6 +249,7 @@ pub fn State.refresh_state(mut st: State, now_ms: i64) {
     let fail: u64 = 0
     let masters: u64 = 0
     let has_slots = Vec.filled(st.nodes.len(), false)
+    let counts = Vec.filled(st.nodes.len(), 0u64)
     for i in 0..st.nodes.len() { st.nodes[i].fail_reports = st.nodes[i].reports.len() }
     for s in 0..SLOTS {
         let o = st.owners[s]
@@ -224,6 +257,7 @@ pub fn State.refresh_state(mut st: State, now_ms: i64) {
         assigned += 1
         let idx = o.to_u64()
         if idx >= st.nodes.len() { fail += 1; continue }
+        counts[idx] += 1
         has_slots[idx] = true
         if st.nodes[idx].flags & FAIL != 0 { fail += 1 }
         else if st.nodes[idx].flags & PFAIL != 0 { pfail += 1 }
@@ -232,6 +266,7 @@ pub fn State.refresh_state(mut st: State, now_ms: i64) {
     for i in 0..st.nodes.len() {
         if has_slots[i] && st.nodes[i].is_master() { masters += 1 }
     }
+    st.owner_counts = counts
     st.slots_assigned = assigned
     st.slots_ok = ok
     st.slots_pfail = pfail
@@ -626,6 +661,7 @@ pub fn State.parse_config(mut st: State, text: [u8]) -> bool {
             }
         }
     }
+    st.recount_owners()
     true
 }
 
@@ -684,6 +720,8 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     if (ctx.config_get(b"cluster-enabled") ?? "no") != "yes" { return }
     let st = pulse.cluster.new_state()
     st.on = true
+    let node_timeout = ctx.config_u64(b"cluster-node-timeout").to_i64()
+    st.node_timeout_ms = if node_timeout > 0 { node_timeout } else { 15000 }
     let seed = ctx.process.id.to_u64()
     let h1 = pulse.ctx.mix(mut seed)
     let tick = now.to_u64()
@@ -777,6 +815,10 @@ pub fn save(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
 /// Refreshes the cached fields after a cluster setting changed.
 pub fn config_changed(mut ctx: pulse.ctx.Ctx, name: [u8], value: str) {
     if !ctx.cluster.on { return }
+    if pulse.ctx.eq_ci(name, "cluster-node-timeout") {
+        let n = pulse.cmd.parse_int(std.bytes.of_str(value)) ?? 0
+        ctx.cluster.node_timeout_ms = if n > 0 { n } else { 15000 }
+    }
     if pulse.ctx.eq_ci(name, "cluster-announce-ip") { ctx.cluster.nodes[0].ip = value.clone() }
     else if pulse.ctx.eq_ci(name, "cluster-announce-hostname") { ctx.cluster.nodes[0].hostname = value.clone() }
     else if pulse.ctx.eq_ci(name, "cluster-announce-human-nodename") { ctx.cluster.nodes[0].nodename = value.clone() }

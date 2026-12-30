@@ -1478,6 +1478,7 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
 
 @cold
 priv fn drop_expired(mut db: Db, k: [u8], i: u64) {
+    if db.replica { return }
     journal_del(mut db, k)
     db.expired_keys += 1
     if db.hooked { note_expired(mut db, k, .Key, false, []) }
@@ -1505,7 +1506,6 @@ pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> {
     let .Some(i) = seek(db, k, hash_of(db, k)) else { return .None }
     let exp = db.entries[i].expire_ms
     if exp != 0 && now != 0 && exp <= now {
-        if db.replica { return .None }
         drop_expired(mut db, k, i)
         return .None
     }
@@ -1667,10 +1667,7 @@ pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let hash = hash_of(db, k)
     let found = seek(db, k, hash)
     if found is .Some(old) {
-        if late(db, old) {
-            if db.replica { remove_at(mut db, old) } else { drop_expired(mut db, k, old) }
-            found = .None
-        }
+        if late(db, old) { drop_expired(mut db, k, old); found = .None }
     }
     let .Some(i) = found else {
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })

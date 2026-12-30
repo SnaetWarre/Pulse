@@ -462,7 +462,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 // Plain strings
 
 @inline(always)
-fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+pub fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
         let len = v.len()
         if len >= pulse.ctx.STREAM_MIN && can_stream(ctx, ses) {
@@ -487,7 +487,7 @@ fn can_stream(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
 }
 
 /// SET with its full option set. The plain three-argument form stays one lookup.
-fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+pub fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let k = p.arg(buf, 1)
     let v = p.arg(buf, 2)
@@ -971,7 +971,7 @@ fn setrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
 // ---------------------------------------------------------------------------
 // Numeric strings
 
-fn incr(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, delta: i64) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+pub fn incr(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, delta: i64) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
     let n = try { ctx.db.incr(k, delta, now)? } catch {
         pulse.db.NotInteger { .. } => return pulse.cmd.reply_not_integer(mut out),

@@ -220,6 +220,8 @@ pub struct State {
     pub stale_off: bool = false
     pub plain_ok: bool = true
     pub gates: bool = false
+    /// Replication or migration has been started on this server; its idle checks may be needed.
+    pub active: bool = false
 }
 
 pub const ROLE_MASTER: u8 = 0
@@ -228,12 +230,17 @@ pub const ROLE_REPLICA: u8 = 1
 // ---------------------------------------------------------------------------
 // Start and settings
 
+fn refresh_plain_ok(mut ctx: pulse.ctx.Ctx) {
+    ctx.repl.plain_ok = ctx.repl.role == ROLE_MASTER && !ctx.repl.readonly && ctx.repl.min_replicas == 0
+        && !ctx.db.journaling && !ctx.db.replica && !ctx.cluster.on
+}
+
 pub fn refresh_gates(mut ctx: pulse.ctx.Ctx) {
     ctx.repl.readonly = ctx.repl.role == ROLE_REPLICA && ctx.config_get(b"replica-read-only") != .Some("no")
     ctx.repl.min_replicas = ctx.config_u64(b"min-replicas-to-write")
     ctx.repl.stale_off = ctx.config_get(b"replica-serve-stale-data") == .Some("no")
-    ctx.repl.plain_ok = ctx.repl.role == ROLE_MASTER && !ctx.repl.readonly && ctx.repl.min_replicas == 0
     ctx.repl.gates = ctx.repl.readonly || ctx.repl.min_replicas > 0 || ctx.repl.role == ROLE_REPLICA && ctx.repl.stale_off
+    refresh_plain_ok(mut ctx)
 }
 
 pub fn gates_changed(mut ctx: pulse.ctx.Ctx, name: [u8]) {
@@ -281,9 +288,7 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
 /// Whether the event loop has any replication or MIGRATE cleanup to do this turn.
 @inline(always)
 pub fn any_work(ctx: pulse.ctx.Ctx) -> bool {
-    let r = ctx.repl
-    r.role != ROLE_MASTER || r.jobs.len() != 0 || r.peers.len() != 0 || r.backlog.active
-        || r.failover_state != 0 || r.link.configured || ctx.migrate.sockets.len() != 0
+    ctx.repl.active
 }
 
 pub fn wants_journal(ctx: pulse.ctx.Ctx) -> bool {
@@ -307,6 +312,7 @@ pub fn refresh_journaling(mut ctx: pulse.ctx.Ctx) {
     }
     ctx.db.journal_aof_on = ctx.aof.is_some()
     ctx.db.journaling = ctx.aof.is_some() || want_backup || want_repl
+    refresh_plain_ok(mut ctx)
     ctx.db.journal_trim()
 }
 
@@ -316,6 +322,7 @@ fn backlog_cap(ctx: pulse.ctx.Ctx) -> u64 {
 }
 
 fn backlog_activate(mut ctx: pulse.ctx.Ctx) {
+    ctx.repl.active = true
     let cap = backlog_cap(ctx)
     ctx.repl.backlog.active = true
     ctx.repl.backlog.cap = cap
@@ -418,6 +425,7 @@ fn feed_raw(mut ctx: pulse.ctx.Ctx, data: [u8]) {
     if data.len() == 0 { return }
     if !ctx.repl.backlog.active {
         let cap = backlog_cap(ctx)
+        ctx.repl.active = true
         ctx.repl.backlog.active = true
         ctx.repl.backlog.cap = cap
         ctx.repl.backlog.buf = Vec.filled(cap, 0u8)
@@ -514,6 +522,7 @@ pub fn peer_by_fd(ctx: pulse.ctx.Ctx, fd: i32) -> i64 {
 }
 
 fn ensure_peer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, now: i64) -> u64 {
+    ctx.repl.active = true
     let at = peer_by_sid(ctx, ses.id)
     if at >= 0 { return at.to_u64() }
     let id = ctx.next_client_id // not used; peer id from client id
@@ -643,6 +652,7 @@ fn clean_rdb_temp(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
 fn job_dir(ctx: pulse.ctx.Ctx) -> str { ctx.config_get(b"dir") ?? "." }
 
 fn new_job(mut ctx: pulse.ctx.Ctx, peer_id: u64, frame: u8, marker: str, pack: bool, sum: bool, now: i64) -> u64 {
+    ctx.repl.active = true
     let id = ctx.repl.next_job
     ctx.repl.next_job += 1
     let job = Job { id, peer_id, frame, marker: marker.clone(), snap_offset: ctx.repl.offset, pack, sum }
@@ -1067,6 +1077,7 @@ fn link_set_down(mut ctx: pulse.ctx.Ctx, now: i64, delay_ms: i64) {
 }
 
 pub fn set_replica(mut ctx: pulse.ctx.Ctx, host: str, port: u16, now: i64, fresh: bool) {
+    ctx.repl.active = true
     if ctx.repl.role == ROLE_MASTER {
         // Becoming a replica: old data stays until a full sync succeeds.
         ctx.db.replica = true
@@ -1119,6 +1130,7 @@ fn kick_subpeers(mut ctx: pulse.ctx.Ctx) {
 }
 
 pub fn promote(mut ctx: pulse.ctx.Ctx, now: i64) {
+    ctx.repl.active = true
     if ctx.repl.role == ROLE_MASTER { return }
     let old_id = ctx.repl.replid.clone()
     let old_off = ctx.repl.offset
@@ -1803,6 +1815,7 @@ fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, std.
         ctx.aof = .Some(a)
         if !ok { return link_failed(mut ctx, now, 1000) }
     }
+    refresh_journaling(mut ctx)
     link_online_mark(mut ctx, now)
     true
 }
@@ -2040,11 +2053,9 @@ fn log_line(mut ctx: pulse.ctx.Ctx, text: str) {
 // Timers
 
 pub fn next_wake(ctx: pulse.ctx.Ctx) -> i64 {
+    if !any_work(ctx) { return 0 }
     let r = ctx.repl
     let now = ctx.now_ms
-    if r.role == ROLE_MASTER && r.jobs.len() == 0 && r.peers.len() == 0 && !r.backlog.active && r.failover_state == 0 && ctx.migrate.sockets.len() == 0 && !r.link.configured {
-        return 0
-    }
     let out: i64 = 0
     if r.role == ROLE_MASTER {
         // Replica timeout.
@@ -2489,6 +2500,7 @@ pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8],
     }
     let peer = ctx.repl.peers[tp.to_u64()]
     let ms = timeout ?? 10_000i64
+    ctx.repl.active = true
     ctx.repl.failover_state = 1
     ctx.repl.failover_host = if to { host } else {
         if peer.announced_ip.len > 0 { peer.announced_ip.clone() } else { peer.peer_host.clone() }
@@ -2550,6 +2562,7 @@ fn failover_tend(mut ctx: pulse.ctx.Ctx, now: i64) {
     let expired = now >= ctx.repl.failover_deadline_ms
     if acked || expired && ctx.repl.failover_force {
         // Demote this master to a replica of the target and hand off with PSYNC ... FAILOVER.
+        ctx.repl.active = true
         ctx.repl.failover_state = 2
         let host = ctx.repl.failover_host.clone()
         let port = ctx.repl.failover_port
@@ -2587,6 +2600,7 @@ fn failover_tend(mut ctx: pulse.ctx.Ctx, now: i64) {
 }
 
 fn promote_on_failover(mut ctx: pulse.ctx.Ctx, req_id: [u8], now: i64) -> bool {
+    ctx.repl.active = true
     let old_id = ctx.repl.replid.clone()
     if !pulse.ctx.bytes_eq_str(req_id, old_id) && !pulse.ctx.bytes_eq_str(req_id, ctx.repl.replid2) { return false }
     let old_off = ctx.repl.offset

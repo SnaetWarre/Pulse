@@ -477,7 +477,6 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             expire_tls_handshakes(mut ctx, mut conns, mut send_list, now_ms)
             pulse.bounds.tend(mut ctx)
             pulse.cmd_migrate.tend(mut ctx)
-            if ctx.cluster.dirty { let _ = pulse.cluster.save(mut ctx) }
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
