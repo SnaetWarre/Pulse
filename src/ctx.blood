@@ -1510,8 +1510,10 @@ pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
 pub fn Ctx.next_wake(ctx: Ctx) -> i64 {
     let at: i64 = if ctx.timers.next() is .Some(due) { due.to_i64() } else { 0 }
     let out = if ctx.pause_until_ms != 0 && (at == 0 || ctx.pause_until_ms < at) { ctx.pause_until_ms } else { at }
-    let r = pulse.repl.next_wake(ctx)
-    if r != 0 && (out == 0 || r < out) { out = r }
+    if pulse.repl.any_work(ctx) {
+        let r = pulse.repl.next_wake(ctx)
+        if r != 0 && (out == 0 || r < out) { out = r }
+    }
     out
 }
 

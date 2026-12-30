@@ -94,11 +94,13 @@ priv fn serve_uring(
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut touched, now_ms, lim)
         keep_on(mut ctx, mut conns, mut touched, now_ms, lim)
-        pulse.repl.tend(mut ctx)
-        repl_ensure_link_conn(mut ctx, mut conns)
-        let lfd = ctx.repl.link.fd
-        if lfd >= 0 && lfd.to_u64() < conns.len() && conns[lfd.to_u64()].link == 1 && ctx.repl.link.state >= 2 && !conns[lfd.to_u64()].closing {
-            queue_send(mut touched, mut conns[lfd.to_u64()])
+        if pulse.repl.any_work(ctx) {
+            pulse.repl.tend(mut ctx)
+            repl_ensure_link_conn(mut ctx, mut conns)
+            let lfd = ctx.repl.link.fd
+            if lfd >= 0 && lfd.to_u64() < conns.len() && conns[lfd.to_u64()].link == 1 && ctx.repl.link.state >= 2 && !conns[lfd.to_u64()].closing {
+                queue_send(mut touched, mut conns[lfd.to_u64()])
+            }
         }
         while !ctx.shutdown {
             let done = ring.pop_cqe()
@@ -149,8 +151,10 @@ priv fn serve_uring(
         }
 
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
-        pulse.repl.pump_journal(mut ctx)
-        repl_drain_outputs(mut ctx, mut conns, mut touched, lim)
+        if pulse.repl.any_work(ctx) {
+            pulse.repl.pump_journal(mut ctx)
+            repl_drain_outputs(mut ctx, mut conns, mut touched, lim)
+        }
         write_log(mut ctx)
         if ctx.shutdown { stopped = true }
         if ctx.aof.is_some() || pulse.backup.capturing(ctx) {

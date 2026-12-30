@@ -179,6 +179,7 @@ priv fn epoll_link_sync(mut poll: std.sys.Poller, mut ctx: pulse.ctx.Ctx, mut co
 }
 
 priv fn repl_drain_outputs(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, lim: Limits) needs { std.sys.Fs, pulse.net.Channels, pulse.repl.Spawn, pulse.process.Sys } {
+    if ctx.repl.peers.len() == 0 && ctx.repl.link.fd < 0 { return }
     let now = ctx.now_ms
     let lfd = ctx.repl.link.fd
     if lfd >= 0 && lfd.to_u64() < conns.len() && conns[lfd.to_u64()].link == 1 {
@@ -397,8 +398,10 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
         if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut send_list, now_ms, lim)
         keep_on(mut ctx, mut conns, mut send_list, now_ms, lim)
-        pulse.repl.tend(mut ctx)
-        repl_ensure_link_conn(mut ctx, mut conns)
+        if pulse.repl.any_work(ctx) {
+            pulse.repl.tend(mut ctx)
+            repl_ensure_link_conn(mut ctx, mut conns)
+        }
         for i in 0..ready.len() {
             if ctx.shutdown { break }
             let ev = ready[i]
@@ -472,9 +475,11 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             }
         }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut send_list, lim) }
-        pulse.repl.pump_journal(mut ctx)
-        repl_drain_outputs(mut ctx, mut conns, mut send_list, lim)
-        epoll_link_sync(mut poll, mut ctx, mut conns, lim)
+        if pulse.repl.any_work(ctx) {
+            pulse.repl.pump_journal(mut ctx)
+            repl_drain_outputs(mut ctx, mut conns, mut send_list, lim)
+            epoll_link_sync(mut poll, mut ctx, mut conns, lim)
+        }
         write_log(mut ctx)
         if ctx.shutdown { stopped = true }
         if stopped {

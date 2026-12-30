@@ -417,9 +417,13 @@ pub fn fulfil_job(mut ctx: pulse.ctx.Ctx, id: u64, mut out: std.bytes.Bytes) nee
         return
     }
     ctx.migrate.sockets[i].last_used_ms = idle_ms()
-    // Source deletion of the keys whose RESTORE succeeded.
+    let auth_n: u64 = if job.has_auth { 1u64 } else { 0u64 }
+    let select_bad = send_select && auth_n < replies.len() && replies[auth_n] == 2
+    let auth_bad = job.has_auth && replies.len() > 0 && replies[0] == 2
+    if select_bad { ctx.migrate.sockets[i].last_db = sock_db }
+    // Source deletion of the keys whose RESTORE succeeded, unless AUTH or SELECT failed.
     let deleted: Vec<Vec<u8>> = []
-    if !job.copy {
+    if !job.copy && !auth_bad && !select_bad {
         let home = ctx.db.active
         let _ = ctx.db.use_db(job.source_db)
         let offset = (if job.has_auth { 1u64 } else { 0u64 }) + (if send_select { 1u64 } else { 0u64 })

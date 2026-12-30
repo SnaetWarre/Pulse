@@ -851,6 +851,10 @@ priv fn size_place(db: Db, e: Entry) -> u64 {
 @inline(always)
 priv fn add(mut db: Db, move e: Entry) {
     if db.tell_new { note_expired(mut db, e.blob.view_of()[0..e.klen.to_u64()], .New, false, []) }
+    if db.replica {
+        let k = e.blob[0..e.klen.to_u64()]
+        if seek(db, k, e.hash) is .Some(old) { remove_at(mut db, old) }
+    }
     insert(mut db, move e)
 }
 
@@ -1020,6 +1024,13 @@ priv fn miss(mut db: Db, k: [u8]) {
 }
 
 pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool {
+    if db.replica {
+        let h = hash_of(db, k)
+        let .Some(i) = seek(db, k, h) else { return false }
+        let was_live = !late(db, i)
+        remove_at(mut db, i)
+        return was_live
+    }
     let .Some(i) = Db.find(mut db, k, now) else { return false }
     remove_at(mut db, i)
     true
