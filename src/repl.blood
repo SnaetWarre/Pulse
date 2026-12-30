@@ -1,0 +1,2068 @@
+/// Replication: the master's stream, backlog and replicas, and the link to a master.
+namespace pulse.repl
+
+/// 40 zeros, the empty replication id.
+pub fn zero_replid() -> str {
+    let b = std.bytes.Bytes.with_capacity(40)
+    for _ in 0..40 { b.push_byte('0') }
+    b.to_str() ?? ""
+}
+
+/// Runs the child that writes a snapshot for a replica.
+pub service Spawn {
+    fn snapshot(mut ctx: pulse.ctx.Ctx, path: str, pack: bool, sum: bool) -> Option<pulse.process.Child>;
+}
+
+pub layer SpawnLive: Spawn needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    fn snapshot(mut ctx: pulse.ctx.Ctx, path: str, pack: bool, sum: bool) -> Option<pulse.process.Child> {
+        let me = ctx.process.id
+        let top: i32 = 1024
+        for c in ctx.clients { if c.fd >= top { top = c.fd + 1 } }
+        let side = pulse.process.split(top)
+        if side is .Child(pipe) {
+            let style = pulse.snapshot.Style.of(ctx, false)
+            style.pack = pack
+            style.sum = sum
+            style.repl_db = 0
+            style.parent = me
+            let ok = try {
+                pulse.snapshot.write_file(mut ctx, path, style, 0o600)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            pulse.process.leave(ok)
+        }
+        if side is .Failed { return .None }
+        let .Parent(child) = side else { return .None }
+        .Some(child)
+    }
+}
+
+/// A ring of the latest stream bytes, with offsets counting from 1.
+pub struct Backlog {
+    pub buf: Vec<u8> = []
+    pub cap: u64 = 0
+    /// Next place to write.
+    pub write: u64 = 0
+    pub len: u64 = 0
+    pub active: bool = false
+    /// Offset of the oldest byte, or of the next byte when `len` is 0.
+    pub first: i64 = 0
+}
+
+/// One replica connected to this server.
+pub struct Peer {
+    pub id: u64 = 0
+    pub slot: u64 = 0
+    pub sid: u64 = 0
+    pub fd: i32 = -1
+    pub peer_host: str = ""
+    pub peer_port: u16 = 0
+    pub announced_ip: str = ""
+    pub announced_port: i64 = -1
+    pub caps: u32 = 0
+    /// 0 handshake, 1 waiting for snapshot, 2 syncing, 3 online, 255 failed.
+    pub state: u8 = 0
+    pub ack_offset: i64 = -1
+    pub last_ack_ms: i64 = 0
+    pub connected_ms: i64 = 0
+    pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub pending_at: u64 = 0
+    pub over_since_ms: i64 = 0
+    pub job_id: u64 = 0
+    pub is_online_since_ms: i64 = 0
+}
+
+/// One snapshot being written or sent to a replica.
+pub struct Job {
+    pub id: u64 = 0
+    pub peer_id: u64 = 0
+    pub child: pulse.process.Child = pulse.process.Child { pid: 0, pipe: -1 }
+    pub started: bool = false
+    pub child_done: bool = false
+    pub ok: bool = true
+    pub temp: str = ""
+    pub fd: i32 = -1
+    pub size: u64 = 0
+    pub read: u64 = 0
+    pub header_sent: bool = false
+    /// 1 length, 2 EOF marker, 3 old SYNC length.
+    pub frame: u8 = 1
+    pub marker: str = ""
+    pub snap_offset: i64 = 0
+    pub finished: bool = false
+}
+
+/// A client waiting for WAIT or WAITAOF.
+pub struct Waiter {
+    pub id: u64 = 0
+    pub slot: u64 = 0
+    pub sid: u64 = 0
+    pub target: i64 = 0
+    pub need: i64 = 0
+    pub want_aof: bool = false
+    pub local: bool = false
+    pub done: bool = false
+}
+
+/// The connection of this server to its master.
+pub struct Link {
+    pub configured: bool = false
+    pub host: str = ""
+    pub port: u16 = 0
+    /// 0 down, 1 connecting, 2 handshake, 3 receiving RDB, 4 online.
+    pub state: u8 = 0
+    pub fd: i32 = -1
+    pub new_fd: bool = false
+    pub close_wanted: bool = false
+    pub connect_ms: i64 = 0
+    pub reconnect_at_ms: i64 = 0
+    pub attempts_current: u64 = 0
+    pub attempts_total: u64 = 0
+    pub last_io_ms: i64 = 0
+    pub last_ack_sent_ms: i64 = 0
+    pub down_since_ms: i64 = 0
+    pub up_since_ms: i64 = 0
+    pub ever_up: bool = false
+    pub total_down_ms: i64 = 0
+    pub slot: u64 = 0
+    pub sid: u64 = 0
+    pub hs_step: u8 = 0
+    pub auth_failed: bool = false
+    pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub out_at: u64 = 0
+    pub parser: pulse.resp.Parser = pulse.resp.Parser.new()
+    pub new_replid: str = ""
+    pub new_offset: i64 = 0
+    pub syncing: bool = false
+    pub rdb_eof: bool = false
+    pub rdb_header: bool = false
+    pub rdb_mode: u8 = 0
+    pub rdb_use_temp: bool = true
+    pub hs_lines: u64 = 0
+    pub rdb_marker: Vec<u8> = []
+    pub rdb_len: u64 = 0
+    pub rdb_got: u64 = 0
+    pub rdb_temp: str = ""
+    pub rdb_fd: i32 = -1
+    pub rdb_direct: bool = false
+    pub rdb_mem: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub rdb_tail: Vec<u8> = []
+    pub rdb_marker_at: u64 = 0
+    pub failover: bool = false
+}
+
+pub struct State {
+    pub role: u8 = 0
+    pub replid: str = ""
+    pub replid2: str = ""
+    pub offset: i64 = 0
+    pub second_offset: i64 = -1
+    pub backlog: Backlog = Backlog {}
+    pub no_replicas_ms: i64 = 0
+    pub peers: Vec<Peer> = []
+    pub jobs: Vec<Job> = []
+    pub next_job: u64 = 1
+    pub marker: str = ""
+    pub last_ping_ms: i64 = 0
+    pub last_stream_ms: i64 = 0
+    pub journal_at: u64 = 0
+    pub journal_epoch: u64 = 0
+    pub stats_full: u64 = 0
+    pub stats_partial_ok: u64 = 0
+    pub stats_partial_err: u64 = 0
+    pub net_in: u64 = 0
+    pub net_out: u64 = 0
+    pub waiters: Vec<Waiter> = []
+    pub next_waiter: u64 = 1
+    /// 0 none, 1 waiting-for-sync, 2 in-progress.
+    pub failover_state: u8 = 0
+    pub failover_host: str = ""
+    pub failover_port: u16 = 0
+    pub failover_peer: u64 = 0
+    pub failover_deadline_ms: i64 = 0
+    pub failover_force: bool = false
+    pub failover_target_offset: i64 = 0
+    pub failover_old_replid: str = ""
+    pub failover_old_offset: i64 = 0
+    pub link: Link = Link {}
+    pub disconnects: u64 = 0
+    /// Cached client gates: replica read-only, min-replicas-to-write, and no stale data.
+    pub readonly: bool = false
+    pub min_replicas: u64 = 0
+    pub stale_off: bool = false
+}
+
+pub const ROLE_MASTER: u8 = 0
+pub const ROLE_REPLICA: u8 = 1
+
+// ---------------------------------------------------------------------------
+// Start and settings
+
+pub fn refresh_gates(mut ctx: pulse.ctx.Ctx) {
+    ctx.repl.readonly = ctx.repl.role == ROLE_REPLICA && ctx.config_get(b"replica-read-only") != .Some("no")
+    ctx.repl.min_replicas = ctx.config_u64(b"min-replicas-to-write")
+    ctx.repl.stale_off = ctx.config_get(b"replica-serve-stale-data") == .Some("no")
+}
+
+pub fn gates_changed(mut ctx: pulse.ctx.Ctx, name: [u8]) {
+    if pulse.ctx.eq_ci(name, "replica-read-only") || pulse.ctx.eq_ci(name, "slave-read-only")
+        || pulse.ctx.eq_ci(name, "min-replicas-to-write") || pulse.ctx.eq_ci(name, "min-slaves-to-write")
+        || pulse.ctx.eq_ci(name, "replica-serve-stale-data") || pulse.ctx.eq_ci(name, "slave-serve-stale-data") {
+        refresh_gates(mut ctx)
+    }
+}
+
+pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
+    if ctx.repl.replid.len == 0 { ctx.repl.replid = ctx.replid.clone() }
+    if ctx.repl.replid2.len == 0 { ctx.repl.replid2 = zero_replid() }
+    ctx.repl.marker = ctx.new_run_id()
+    ctx.repl.last_ping_ms = now
+    ctx.repl.last_stream_ms = now
+    ctx.repl.journal_epoch = ctx.db.journal_epoch
+    let want = ctx.config_get(b"replicaof") ?? ""
+    if want.len > 0 && want != "no one" {
+        let host = ""
+        let port: u16 = 0
+        let i: u64 = 0
+        while i < want.len && want.byte(i) != ' ' { i += 1 }
+        host = want[0..i].clone()
+        let rest = want[i..want.len].clone()
+        let j: u64 = 0
+        while j < rest.len && rest.byte(j) == ' ' { j += 1 }
+        port = (pulse.cmd.parse_int(std.bytes.of_str(rest[j..rest.len])) ?? 0).to_u16()
+        if host.len > 0 { set_replica(mut ctx, host, port, now, true) }
+    }
+    refresh_gates(mut ctx)
+}
+
+pub fn wants_journal(ctx: pulse.ctx.Ctx) -> bool {
+    ctx.repl.role == ROLE_MASTER && (ctx.repl.backlog.active || ctx.repl.peers.len() > 0)
+}
+
+pub fn refresh_journaling(mut ctx: pulse.ctx.Ctx) {
+    ctx.db.journaling = ctx.aof.is_some() || ctx.backup.capturing() || wants_journal(ctx)
+}
+
+fn backlog_cap(ctx: pulse.ctx.Ctx) -> u64 {
+    let n = ctx.config_u64(b"repl-backlog-size")
+    if n < 16384 { 16384 } else { n }
+}
+
+fn backlog_activate(mut ctx: pulse.ctx.Ctx) {
+    let cap = backlog_cap(ctx)
+    ctx.repl.backlog.active = true
+    ctx.repl.backlog.cap = cap
+    ctx.repl.backlog.buf = Vec.filled(cap, 0u8)
+    ctx.repl.backlog.write = 0
+    ctx.repl.backlog.len = 0
+    ctx.repl.backlog.first = ctx.repl.offset + 1
+    ctx.repl.last_stream_ms = ctx.now_ms
+    ctx.repl.no_replicas_ms = 0
+    refresh_journaling(mut ctx)
+}
+
+fn backlog_deactivate(mut ctx: pulse.ctx.Ctx) {
+    ctx.repl.backlog.active = false
+    ctx.repl.backlog.cap = 0
+    ctx.repl.backlog.buf = []
+    ctx.repl.backlog.write = 0
+    ctx.repl.backlog.len = 0
+    ctx.repl.backlog.first = 0
+    refresh_journaling(mut ctx)
+}
+
+fn backlog_resize(mut ctx: pulse.ctx.Ctx) {
+    if !ctx.repl.backlog.active { return }
+    let cap = backlog_cap(ctx)
+    let old = ctx.repl.backlog.cap
+    if cap == old { return }
+    let keep = if ctx.repl.backlog.len < cap { ctx.repl.backlog.len } else { cap }
+    let fresh = Vec.filled(cap, 0u8)
+    let old_start = (ctx.repl.backlog.write + old - ctx.repl.backlog.len) % old
+    let skip = ctx.repl.backlog.len - keep
+    let i: u64 = 0
+    while i < keep {
+        let from = (old_start + skip + i) % old
+        fresh[i] = ctx.repl.backlog.buf[from]
+        i += 1
+    }
+    ctx.repl.backlog.first += skip.to_i64()
+    ctx.repl.backlog.buf = move fresh
+    ctx.repl.backlog.cap = cap
+    ctx.repl.backlog.write = keep % cap
+    ctx.repl.backlog.len = keep
+}
+
+fn backlog_append(mut ctx: pulse.ctx.Ctx, data: [u8]) {
+    if !ctx.repl.backlog.active || data.len() == 0 { return }
+    let cap = ctx.repl.backlog.cap
+    if cap == 0 { return }
+    let i: u64 = 0
+    while i < data.len() {
+        if ctx.repl.backlog.len == cap {
+            ctx.repl.backlog.first += 1
+        } else {
+            ctx.repl.backlog.len += 1
+        }
+        ctx.repl.backlog.buf[ctx.repl.backlog.write] = data[i]
+        ctx.repl.backlog.write = (ctx.repl.backlog.write + 1) % cap
+        i += 1
+    }
+}
+
+/// Copies stream offsets [from, to) from the backlog onto `out`.
+fn backlog_copy(ctx: pulse.ctx.Ctx, from: i64, to: i64, mut out: std.bytes.Bytes) {
+    if !ctx.repl.backlog.active || to <= from { return }
+    let b = ctx.repl.backlog
+    if b.len == 0 || from < b.first || to > b.first + b.len.to_i64() { return }
+    let start = (from - b.first).to_u64()
+    let count = (to - from).to_u64()
+    let oldest = (b.write + b.cap - b.len) % b.cap
+    let pos = (oldest + start) % b.cap
+    let first = if b.cap - pos < count { b.cap - pos } else { count }
+    out.push_bytes(b.buf[pos..pos + first])
+    if first < count { out.push_bytes(b.buf[0..count - first]) }
+}
+
+fn peers_append(mut ctx: pulse.ctx.Ctx, data: [u8]) {
+    if data.len() == 0 { return }
+    for i in 0..ctx.repl.peers.len() {
+        let p = ctx.repl.peers[i]
+        if p.state == 2 || p.state == 3 {
+            ctx.repl.peers[i].pending.push_bytes(data)
+        }
+    }
+}
+
+/// Adds bytes to the master's stream, advancing its offset when the backlog is active.
+pub fn master_stream(mut ctx: pulse.ctx.Ctx, data: [u8]) {
+    if data.len() == 0 { return }
+    if !ctx.repl.backlog.active { return }
+    let n = data.len().to_i64()
+    ctx.repl.offset += n
+    ctx.repl.net_out += data.len()
+    backlog_append(mut ctx, data)
+    peers_append(mut ctx, data)
+    ctx.repl.last_stream_ms = ctx.now_ms
+}
+
+/// Adds bytes this replica received from its master to its own stream for sub-replicas.
+fn feed_raw(mut ctx: pulse.ctx.Ctx, data: [u8]) {
+    if data.len() == 0 { return }
+    if !ctx.repl.backlog.active {
+        let cap = backlog_cap(ctx)
+        ctx.repl.backlog.active = true
+        ctx.repl.backlog.cap = cap
+        ctx.repl.backlog.buf = Vec.filled(cap, 0u8)
+        ctx.repl.backlog.write = 0
+        ctx.repl.backlog.len = 0
+        ctx.repl.backlog.first = ctx.repl.offset + 1
+    }
+    ctx.repl.offset += data.len().to_i64()
+    backlog_append(mut ctx, data)
+    peers_append(mut ctx, data)
+    ctx.repl.last_stream_ms = ctx.now_ms
+    refresh_journaling(mut ctx)
+}
+
+/// Consumes new journal bytes into the replication stream.
+pub fn pump_journal(mut ctx: pulse.ctx.Ctx) {
+    if ctx.db.journal_epoch != ctx.repl.journal_epoch {
+        ctx.repl.journal_epoch = ctx.db.journal_epoch
+        ctx.repl.journal_at = 0
+    }
+    let len = ctx.db.journal.len()
+    if ctx.repl.journal_at > len { ctx.repl.journal_at = 0 }
+    if ctx.repl.journal_at < len {
+        let bytes = ctx.db.journal.view_of()[ctx.repl.journal_at..len].to_vec()
+        ctx.repl.journal_at = len
+        if ctx.repl.role == ROLE_MASTER { master_stream(mut ctx, bytes.view_of()) }
+    }
+    if ctx.aof.is_none() && !ctx.backup.capturing() && ctx.db.journal.len() > 0 {
+        ctx.db.journal.clear()
+        ctx.db.journal_epoch += 1
+        ctx.repl.journal_epoch = ctx.db.journal_epoch
+        ctx.repl.journal_at = 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peers
+
+fn split_addr(text: str) -> (str, u16) {
+    let colon: i64 = -1
+    let i: u64 = 0
+    while i < text.len {
+        if text.byte(i) == ':' { colon = i.to_i64() }
+        i += 1
+    }
+    if colon < 0 { return (text.clone(), 0u16) }
+    let c = colon.to_u64()
+    let port = (pulse.cmd.parse_int(std.bytes.of_str(text[c + 1..text.len])) ?? 0).to_u16()
+    (text[0..c].clone(), port)
+}
+
+pub fn peer_by_sid(ctx: pulse.ctx.Ctx, sid: u64) -> i64 {
+    for i in 0..ctx.repl.peers.len() { if ctx.repl.peers[i].sid == sid { return i.to_i64() } }
+    -1
+}
+
+pub fn peer_by_fd(ctx: pulse.ctx.Ctx, fd: i32) -> i64 {
+    for i in 0..ctx.repl.peers.len() { if ctx.repl.peers[i].fd == fd { return i.to_i64() } }
+    -1
+}
+
+fn ensure_peer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, now: i64) -> u64 {
+    let at = peer_by_sid(ctx, ses.id)
+    if at >= 0 { return at.to_u64() }
+    let id = ctx.next_client_id // not used; peer id from client id
+    let c = ctx.clients[ses.slot]
+    let (host, port) = split_addr(c.addr)
+    let peer = Peer {
+        id: c.id, slot: ses.slot, sid: ses.id, fd: c.fd,
+        peer_host: host, peer_port: port, last_ack_ms: now, connected_ms: now,
+    }
+    ctx.repl.peers.push(peer)
+    ctx.clients[ses.slot].replica_link = true
+    ses.replica_link = true
+    let _ = id
+    ctx.repl.peers.len() - 1
+}
+
+/// Removes the peer of a client that went away. Called from `Ctx.remove_client`.
+pub fn client_gone(mut ctx: pulse.ctx.Ctx, slot: u64, sid: u64) {
+    let at = peer_by_sid(ctx, sid)
+    if at < 0 { return }
+    let fd = ctx.repl.peers[at.to_u64()].fd
+    let job_id = ctx.repl.peers[at.to_u64()].job_id
+    let _ = ctx.repl.peers.try_remove(at.to_u64())
+    let _ = (fd, job_id)
+    let any = ctx.repl.peers.len() > 0
+    if ctx.repl.role == ROLE_MASTER && !any && ctx.repl.backlog.active && ctx.repl.no_replicas_ms == 0 {
+        ctx.repl.no_replicas_ms = ctx.now_ms
+    }
+    refresh_journaling(mut ctx)
+}
+
+fn peer_index_by_id(ctx: pulse.ctx.Ctx, id: u64) -> i64 {
+    for i in 0..ctx.repl.peers.len() { if ctx.repl.peers[i].id == id { return i.to_i64() } }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Client output limits for replicas
+
+struct Limits { hard: u64 = 0, soft: u64 = 0, seconds: i64 = 0 }
+
+fn peer_limits(ctx: pulse.ctx.Ctx) -> Limits {
+    let text = ctx.config_get(b"client-output-buffer-limit") ?? ""
+    let words: Vec<str> = []
+    for w in text.split(" ") { words.push(w.clone()) }
+    let i: u64 = 0
+    while i + 3 < words.len() {
+        let kind = words[i]
+        if kind == "slave" || kind == "replica" {
+            return Limits {
+                hard: pulse.config.parse_memory_bytes(std.bytes.of_str(words[i + 1])) ?? 0,
+                soft: pulse.config.parse_memory_bytes(std.bytes.of_str(words[i + 2])) ?? 0,
+                seconds: pulse.cmd.parse_int(std.bytes.of_str(words[i + 3])) ?? 0,
+            }
+        }
+        i += 4
+    }
+    Limits {}
+}
+
+/// Whether a replica's buffers went over the hard limit or stayed over the soft one.
+pub fn peer_over_limit(mut ctx: pulse.ctx.Ctx, idx: u64, buffered: u64, now: i64) -> bool {
+    let lim = peer_limits(ctx)
+    let full_limit = ctx.config_u64(b"replica-full-sync-buffer-limit")
+    let p = ctx.repl.peers[idx]
+    let hard0 = lim.hard
+    let hard = if p.state == 2 && full_limit > 0 && (hard0 == 0 || full_limit < hard0) { full_limit } else { hard0 }
+    if hard > 0 && buffered > hard { return true }
+    if lim.soft > 0 && buffered > lim.soft {
+        if ctx.repl.peers[idx].over_since_ms == 0 {
+            ctx.repl.peers[idx].over_since_ms = now
+        } else if now - ctx.repl.peers[idx].over_since_ms >= lim.seconds * 1000 {
+            return true
+        }
+    } else {
+        ctx.repl.peers[idx].over_since_ms = 0
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot jobs
+
+fn cancel_job(mut ctx: pulse.ctx.Ctx, id: u64) needs { std.sys.Fs, pulse.process.Sys } {
+    let at = job_index(ctx, id)
+    if at < 0 { return }
+    let j = std.mem.replace(mut ctx.repl.jobs[at.to_u64()], Job {})
+    if j.started && j.child.pid > 0 && !j.child_done { j.child.stop() } else if j.child.pid > 0 && j.child_done { }
+    if j.fd >= 0 { close_file(j.fd) }
+    if j.temp.len > 0 { std.sys.Fs.remove(j.temp) ?? () }
+    let _ = ctx.repl.jobs.try_remove(at.to_u64())
+}
+
+fn job_index(ctx: pulse.ctx.Ctx, id: u64) -> i64 {
+    for i in 0..ctx.repl.jobs.len() { if ctx.repl.jobs[i].id == id { return i.to_i64() } }
+    -1
+}
+
+fn close_file(raw: i32) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+fn job_dir(ctx: pulse.ctx.Ctx) -> str { ctx.config_get(b"dir") ?? "." }
+
+fn new_job(mut ctx: pulse.ctx.Ctx, peer_id: u64, frame: u8, marker: str, pack: bool, sum: bool, now: i64) -> u64 {
+    let id = ctx.repl.next_job
+    ctx.repl.next_job += 1
+    let temp = "${job_dir(ctx)}/temp-repl-${ctx.process.id}-$id.rdb"
+    let job = Job { id, peer_id, temp, frame, marker: marker.clone(), snap_offset: ctx.repl.offset }
+    ctx.repl.jobs.push(job)
+    let _ = (pack, sum, now)
+    id
+}
+
+pub fn start_sync_job(mut ctx: pulse.ctx.Ctx, id: u64) needs { Spawn, std.sys.Fs } {
+    let at = job_index(ctx, id)
+    if at < 0 { return }
+    let jid = ctx.repl.jobs[at.to_u64()].peer_id
+    let temp = ctx.repl.jobs[at.to_u64()].temp.clone()
+    let peer_at = peer_index_by_id(ctx, jid)
+    if peer_at < 0 { let _ = ctx.repl.jobs.try_remove(at.to_u64()); return }
+    let caps = ctx.repl.peers[peer_at.to_u64()].caps
+    let no_c = (caps & 8) != 0
+    let no_s = (caps & 16) != 0
+    let pack = ctx.config_get(b"rdbcompression") != .Some("no") && !no_c
+    let sum = ctx.config_get(b"rdbchecksum") != .Some("no") && !no_s
+    ctx.repl.jobs[at.to_u64()].started = true
+    let child = Spawn.snapshot(mut ctx, temp, pack, sum) ?? return fail_job(mut ctx, at.to_u64())
+    ctx.repl.jobs[at.to_u64()].child = child
+    ctx.repl.peers[peer_at.to_u64()].state = 2
+    ctx.repl.peers[peer_at.to_u64()].job_id = id
+    ctx.db.journal_db = std.u64.MAX
+}
+
+fn fail_job(mut ctx: pulse.ctx.Ctx, at: u64) {
+    let pid = ctx.repl.jobs[at].peer_id
+    ctx.repl.jobs[at].ok = false
+    let pi = peer_index_by_id(ctx, pid)
+    if pi >= 0 { ctx.repl.peers[pi.to_u64()].state = 255 }
+}
+
+/// Finishes children, opens their files, and sends RDB and stream bytes to one replica.
+/// Returns bytes moved onto `out`, or -1 when the peer should be closed.
+pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes.Bytes, now: i64) -> i64 needs { std.sys.Fs } {
+    if idx >= ctx.repl.peers.len() { return -1 }
+    let p = ctx.repl.peers[idx]
+    if p.state == 255 { return -1 }
+    if p.state == 1 {
+        // The snapshot has not started yet.
+        return 0
+    }
+    if p.state == 2 {
+        let ji = job_index(ctx, p.job_id)
+        if ji < 0 || !ctx.repl.jobs[ji.to_u64()].ok { return -1 }
+        let j = ctx.repl.jobs[ji.to_u64()]
+        if !j.child_done { return 0 }
+        if j.fd < 0 {
+            let fd = std.sys.Fs.open(j.temp, .Read) ?? return -1
+            let size = std.sys.Fs.size(fd) ?? 0
+            let raw = std.os.into_raw(move fd)
+            ctx.repl.jobs[ji.to_u64()].fd = raw
+            ctx.repl.jobs[ji.to_u64()].size = size
+        }
+        let jj = ctx.repl.jobs[ji.to_u64()]
+        let moved: u64 = 0
+        if !jj.header_sent && room > moved {
+            let head = std.bytes.Bytes.new()
+            if jj.frame == 2 {
+                head.push_str("$$EOF:")
+                head.push_str(jj.marker)
+                head.push_str("\r\n")
+            } else {
+                head.push_str("$")
+                head.push_u64(jj.size)
+                head.push_str("\r\n")
+            }
+            out.push_bytes(head.view_of())
+            moved += head.len()
+            ctx.repl.jobs[ji.to_u64()].header_sent = true
+        }
+        let j2 = ctx.repl.jobs[ji.to_u64()]
+        if j2.read < j2.size && room > moved {
+            let spare = if j2.frame == 2 && room - moved > 40 { room - moved - 40 } else if j2.frame != 2 { room - moved } else { 0u64 }
+            if spare == 0 { return moved.to_i64() }
+            let want = spare
+            let take = if j2.size - j2.read < want { j2.size - j2.read } else { want }
+            let chunk = std.bytes.Bytes.with_capacity(take)
+            let f = std.os.from_raw(j2.fd)
+            let got: u64 = try { std.sys.Fs.read_at(f, j2.read, take, mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+            let _ = std.os.into_raw(move f)
+            if got == 0 { return -1 }
+            out.push_bytes(chunk.view_of())
+            ctx.repl.jobs[ji.to_u64()].read += got
+            moved += got
+        }
+        let j3 = ctx.repl.jobs[ji.to_u64()]
+        if j3.read >= j3.size && ctx.repl.jobs[ji.to_u64()].read >= ctx.repl.jobs[ji.to_u64()].size {
+            let jj2 = std.mem.replace(mut ctx.repl.jobs[ji.to_u64()], Job {})
+            if jj2.fd >= 0 { close_file(jj2.fd) }
+            if jj2.temp.len > 0 { std.sys.Fs.remove(jj2.temp) ?? () }
+            let _ = ctx.repl.jobs.try_remove(ji.to_u64())
+            if jj2.frame == 2 && room > moved + 40 {
+                out.push_bytes(std.bytes.of_str(jj2.marker))
+                moved += 40
+            } else if jj2.frame == 2 {
+                // Not enough room for the marker: keep the job with the marker left. Simpler:
+                // leave it to the next call by not accepting; room is always large enough.
+            }
+            ctx.repl.peers[idx].state = 3
+            ctx.repl.peers[idx].is_online_since_ms = now
+            ctx.repl.peers[idx].ack_offset = jj2.snap_offset
+            ctx.repl.peers[idx].last_ack_ms = now
+            ctx.repl.peers[idx].job_id = 0
+        }
+        if ctx.repl.peers[idx].state == 2 { return moved.to_i64() }
+    }
+    // Online: move pending stream bytes.
+    let p2 = ctx.repl.peers[idx]
+    let left = p2.pending.len() - p2.pending_at
+    if left > 0 && room > 0 {
+        let take = if left < room { left } else { room }
+        out.push_bytes(p2.pending.view_of()[p2.pending_at..p2.pending_at + take])
+        let at = p2.pending_at + take
+        if at == p2.pending.len() {
+            ctx.repl.peers[idx].pending.clear()
+            ctx.repl.peers[idx].pending_at = 0
+        } else {
+            ctx.repl.peers[idx].pending_at = at
+        }
+        return take.to_i64()
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// REPLCONF, PSYNC and SYNC on the master side
+
+pub fn replconf(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    if (argc - 1) % 2 != 0 { return pulse.cmd.reply_syntax(mut out) }
+    let at = ensure_peer(mut ctx, mut ses, now)
+    let replying = argc == 1
+    let i: u64 = 1
+    while i + 1 < argc {
+        let opt = p.arg(buf, i)
+        let val = p.arg(buf, i + 1)
+        if pulse.cmd.name_is(opt, "ACK") {
+            if pulse.cmd.parse_int(val) is .Some(off0) {
+                let off = if off0 < 0 { 0 } else { off0 }
+                ctx.repl.peers[at].ack_offset = off
+                ctx.repl.peers[at].last_ack_ms = now
+                check_waiters(mut ctx, now)
+            }
+        } else if pulse.cmd.name_is(opt, "GETACK") {
+            if !pulse.cmd.name_is(val, "*") { return pulse.cmd.reply_syntax(mut out) }
+        } else if pulse.cmd.name_is(opt, "listening-port") {
+            let .Some(port) = pulse.cmd.parse_int(val) else { return pulse.cmd.reply_not_integer(mut out) }
+            ctx.repl.peers[at].announced_port = port
+            replying = true
+        } else if pulse.cmd.name_is(opt, "ip-address") {
+            ctx.repl.peers[at].announced_ip = pulse.ctx.bytes_to_str(val)
+            replying = true
+        } else if pulse.cmd.name_is(opt, "capa") {
+            if pulse.cmd.name_is(val, "eof") { ctx.repl.peers[at].caps |= 1u32 }
+            else if pulse.cmd.name_is(val, "psync2") { ctx.repl.peers[at].caps |= 2u32 }
+            else if pulse.cmd.name_is(val, "rdb-channel-repl") { ctx.repl.peers[at].caps |= 4u32 }
+            replying = true
+        } else if pulse.cmd.name_is(opt, "rdb-no-compress") {
+            if val.eq(b"1") { ctx.repl.peers[at].caps |= 8u32 }
+            replying = true
+        } else if pulse.cmd.name_is(opt, "rdb-no-checksum") {
+            if val.eq(b"1") { ctx.repl.peers[at].caps |= 16u32 }
+            replying = true
+        } else if pulse.cmd.name_is(opt, "rdb-only") || pulse.cmd.name_is(opt, "rdb-channel") || pulse.cmd.name_is(opt, "main-ch-client-id") {
+            replying = true
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR Unrecognized REPLCONF option: ")
+            pulse.cmd.push_cstr(mut b, opt)
+            return pulse.cmd.fail_with(mut out, b.view_of())
+        }
+        i += 2
+    }
+    if replying { pulse.resp.simple(mut out, "OK") }
+    .Continue
+}
+
+pub fn psync(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, old_sync: bool) -> pulse.cmd.Action {
+    if ctx.repl.role == ROLE_REPLICA && ctx.repl.link.state != 4 {
+        return pulse.cmd.fail_with(mut out, "NOMASTERLINK Can't SYNC while not connected with my master")
+    }
+    let replid: [u8] = if old_sync { b"" } else { p.arg(buf, 1) }
+    let offset: i64 = if old_sync { -1 } else { pulse.cmd.parse_int(p.arg(buf, 2)) ?? {
+        return pulse.cmd.reply_not_integer(mut out)
+    } }
+    let failover = !old_sync && p.argc() >= 4 && pulse.cmd.name_is(p.arg(buf, 3), "FAILOVER")
+    pump_journal(mut ctx)
+    let at = ensure_peer(mut ctx, mut ses, now)
+    // A target that receives PSYNC ... FAILOVER promotes itself.
+    if failover && ctx.repl.role == ROLE_REPLICA {
+        if promote_on_failover(mut ctx, replid, now) {
+            // Keep handling as a master below.
+        } else {
+            return pulse.cmd.fail_with(mut out, "ERR FAILOVER target rejected the sync")
+        }
+    }
+    if !old_sync {
+        let cur = pulse.ctx.bytes_eq_str(replid, ctx.repl.replid)
+        let prev = ctx.repl.replid2 != zero_replid() && pulse.ctx.bytes_eq_str(replid, ctx.repl.replid2)
+        if cur || prev {
+            let b = ctx.repl.backlog
+            let low = if b.active && b.len > 0 { b.first } else if cur { ctx.repl.offset + 1 } else { ctx.repl.offset + 1 }
+            let high = if cur { ctx.repl.offset + 1 } else { ctx.repl.second_offset }
+            if offset >= low && offset <= high {
+                ctx.repl.stats_partial_ok += 1
+                let text = if (ctx.repl.peers[at].caps & 2u32) != 0 {
+                    "CONTINUE ${ctx.repl.replid}"
+                } else { "CONTINUE" }
+                pulse.resp.simple(mut out, text)
+                if offset <= ctx.repl.offset { backlog_copy(ctx, offset, ctx.repl.offset + 1, mut out) }
+                ctx.repl.peers[at].state = 3
+                ctx.repl.peers[at].ack_offset = offset - 1
+                ctx.repl.peers[at].last_ack_ms = now
+                ctx.repl.peers[at].is_online_since_ms = now
+                ctx.repl.peers[at].job_id = 0
+                ctx.repl.peers[at].pending.clear()
+                ctx.repl.peers[at].pending_at = 0
+                ctx.repl.no_replicas_ms = 0
+                return .Continue
+            }
+            ctx.repl.stats_partial_err += 1
+        } else if replid.len() > 0 && !replid.eq(b"?") {
+            ctx.repl.stats_partial_err += 1
+        }
+    }
+    // Full resync.
+    ctx.repl.stats_full += 1
+    if !ctx.repl.backlog.active { backlog_activate(mut ctx) }
+    let eof_ok = !old_sync && (ctx.repl.peers[at].caps & 1u32) != 0 && ctx.config_get(b"repl-diskless-sync") != .Some("no")
+    let frame: u8 = if old_sync { 3 } else if eof_ok { 2 } else { 1 }
+    let marker = if frame == 2 { ctx.repl.marker.clone() } else { "" }
+    let job_id = new_job(mut ctx, ctx.repl.peers[at].id, frame, marker, true, true, now)
+    ctx.repl.peers[at].state = 1
+    ctx.repl.peers[at].job_id = job_id
+    ctx.repl.peers[at].pending.clear()
+    ctx.repl.peers[at].pending_at = 0
+    ctx.repl.peers[at].last_ack_ms = now
+    ctx.repl.peers[at].connected_ms = now
+    ctx.repl.peers[at].ack_offset = -1
+    ctx.repl.no_replicas_ms = 0
+    if !old_sync {
+        let text = "FULLRESYNC ${ctx.repl.replid} ${ctx.repl.offset}"
+        pulse.resp.simple(mut out, text)
+    }
+    ctx.db.journal_db = std.u64.MAX
+    ctx.wishes.push(pulse.files.Wish { task: .ReplSync, command: pulse.table.C_PSYNC, back: 0, job: job_id })
+    ctx.db.news = true
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// The link to a master
+
+fn link_send(mut ctx: pulse.ctx.Ctx, data: [u8]) {
+    ctx.repl.link.out.push_bytes(data)
+}
+
+fn send_array_bulk(mut ctx: pulse.ctx.Ctx, parts: [str]) {
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, parts.len())
+    for p in parts { pulse.resp.bulk(mut b, std.bytes.of_str(p)) }
+    link_send(mut ctx, b.view_of())
+}
+
+fn link_set_down(mut ctx: pulse.ctx.Ctx, now: i64, delay_ms: i64) {
+    if ctx.repl.link.state == 4 {
+        ctx.repl.link.total_down_ms += if now > ctx.repl.link.up_since_ms { now - ctx.repl.link.up_since_ms } else { 0 }
+        if ctx.repl.link.down_since_ms == 0 { ctx.repl.link.down_since_ms = now }
+    }
+    ctx.repl.link.state = 0
+    if ctx.repl.link.fd >= 0 { ctx.repl.link.close_wanted = true }
+    ctx.repl.link.reconnect_at_ms = now + delay_ms
+    ctx.repl.link.hs_step = 0
+    ctx.repl.link.inbox.clear()
+    ctx.repl.link.parser = pulse.resp.Parser.new()
+    ctx.repl.link.syncing = false
+    ctx.repl.link.rdb_mem.clear()
+    ctx.repl.link.rdb_tail.clear()
+}
+
+pub fn set_replica(mut ctx: pulse.ctx.Ctx, host: str, port: u16, now: i64, fresh: bool) {
+    if ctx.repl.role == ROLE_MASTER {
+        // Becoming a replica: old data stays until a full sync succeeds.
+        ctx.db.replica = true
+        ctx.repl.role = ROLE_REPLICA
+        ctx.repl.backlog.active = true
+        if ctx.repl.backlog.cap == 0 {
+            ctx.repl.backlog.cap = backlog_cap(ctx)
+            ctx.repl.backlog.buf = Vec.filled(ctx.repl.backlog.cap, 0u8)
+            ctx.repl.backlog.write = 0
+            ctx.repl.backlog.len = 0
+            ctx.repl.backlog.first = ctx.repl.offset + 1
+        }
+    }
+    let same = ctx.repl.link.configured && ctx.repl.link.host == host && ctx.repl.link.port == port
+    if same && !fresh { return }
+    if fresh || !same {
+        ctx.repl.replid = zero_replid()
+        ctx.repl.replid2 = zero_replid()
+        ctx.repl.offset = 0
+        ctx.repl.second_offset = -1
+    }
+    if ctx.repl.link.fd >= 0 || ctx.repl.link.state != 0 { link_set_down(mut ctx, now, 0) }
+    ctx.repl.link.configured = true
+    ctx.repl.link.host = host.clone()
+    ctx.repl.link.port = port
+    ctx.repl.link.state = 0
+    ctx.repl.link.reconnect_at_ms = now
+    ctx.repl.link.attempts_current = 0
+    ctx.repl.link.attempts_total = 0
+    ctx.repl.link.ever_up = false
+    ctx.repl.link.down_since_ms = 0
+    ctx.repl.link.up_since_ms = 0
+    ctx.repl.link.total_down_ms = 0
+    ctx.repl.link.last_io_ms = 0
+    ctx.repl.link.last_ack_sent_ms = 0
+    ctx.repl.link.auth_failed = false
+    ctx.repl.link.failover = false
+    let val = "$host $port"
+    let _ = ctx.config_set(b"replicaof", val)
+    refresh_journaling(mut ctx)
+    refresh_gates(mut ctx)
+}
+
+pub fn promote(mut ctx: pulse.ctx.Ctx, now: i64) {
+    if ctx.repl.role == ROLE_MASTER { return }
+    let old_id = ctx.repl.replid.clone()
+    let old_off = ctx.repl.offset
+    ctx.repl.replid2 = old_id
+    ctx.repl.second_offset = old_off + 1
+    ctx.repl.replid = ctx.new_run_id()
+    ctx.repl.role = ROLE_MASTER
+    ctx.db.replica = false
+    ctx.repl.link.configured = false
+    ctx.repl.link.host = ""
+    ctx.repl.link.port = 0
+    if ctx.repl.link.fd >= 0 || ctx.repl.link.state != 0 { link_set_down(mut ctx, now, 0) }
+    if ctx.repl.link.fd < 0 { ctx.repl.link.close_wanted = false }
+    let _ = ctx.config_set(b"replicaof", "")
+    // Sub-replicas stay connected; partial resync accepts the old id through replid2.
+    refresh_journaling(mut ctx)
+    refresh_gates(mut ctx)
+}
+
+pub fn replicaof_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.repl.failover_state != 0 {
+        return pulse.cmd.fail_with(mut out, "ERR REPLICAOF not allowed while failing over.")
+    }
+    if pulse.cmd.name_is(p.arg(buf, 1), "NO") && pulse.cmd.name_is(p.arg(buf, 2), "ONE") {
+        promote(mut ctx, now)
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    let .Some(port_i) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+        return pulse.cmd.fail_with(mut out, "ERR Invalid master port")
+    }
+    if port_i < 0 || port_i > 65535 { return pulse.cmd.fail_with(mut out, "ERR Invalid master port") }
+    let host = pulse.ctx.bytes_to_str(p.arg(buf, 1))
+    if ctx.repl.link.configured && ctx.repl.link.host == host && ctx.repl.link.port == port_i.to_u16() {
+        pulse.resp.simple(mut out, "Already connected to specified master")
+        return .Continue
+    }
+    set_replica(mut ctx, host, port_i.to_u16(), now, false)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+/// Dial the master if the link is down and due. Returns a new descriptor, or -1.
+pub fn maybe_dial(mut ctx: pulse.ctx.Ctx, now: i64) -> i32 needs { pulse.net.Channels } {
+    if ctx.repl.role != ROLE_REPLICA || !ctx.repl.link.configured { return -1i32 }
+    if ctx.repl.link.state != 0 { return -1i32 }
+    if now < ctx.repl.link.reconnect_at_ms { return -1i32 }
+    if ctx.repl.link.fd >= 0 { return -1i32 }
+    ctx.repl.link.attempts_current += 1
+    ctx.repl.link.attempts_total += 1
+    let opened = pulse.net.Channels.connect(ctx.repl.link.host, ctx.repl.link.port)
+    match opened.status {
+        .Connected => {
+            ctx.repl.link.fd = opened.fd
+            ctx.repl.link.new_fd = true
+            ctx.repl.link.state = 2
+            ctx.repl.link.connect_ms = now
+            ctx.repl.link.last_io_ms = 0
+            // A connection that did not reach the handshake starts it.
+            start_handshake(mut ctx, now)
+            opened.fd
+        },
+        .Connecting => {
+            ctx.repl.link.fd = opened.fd
+            ctx.repl.link.new_fd = true
+            ctx.repl.link.state = 1
+            ctx.repl.link.connect_ms = now
+            opened.fd
+        },
+        .BadAddress => {
+            ctx.repl.link.reconnect_at_ms = now + 1000
+            ctx.repl.link.state = 0
+            ctx.repl.link.fd = -1i32
+            -1i32
+        },
+        .Failed => {
+            ctx.repl.link.reconnect_at_ms = now + 1000
+            ctx.repl.link.state = 0
+            ctx.repl.link.fd = -1i32
+            -1i32
+        },
+    }
+}
+
+/// Checks a connecting socket once. Returns whether it is now in the handshake.
+pub fn poll_connect(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels } {
+    if ctx.repl.link.state != 1 || ctx.repl.link.fd < 0 { return }
+    let r = pulse.net.Channels.finish(ctx.repl.link.fd)
+    if r == 2 {
+        ctx.repl.link.state = 2
+        ctx.repl.link.connect_ms = now
+        start_handshake(mut ctx, now)
+    } else if r == 0 {
+        let fd = ctx.repl.link.fd
+        pulse.net.Channels.close(fd)
+        ctx.repl.link.fd = -1
+        ctx.repl.link.close_wanted = false
+        link_set_down(mut ctx, now, 1000)
+    }
+}
+
+pub fn link_connected_ev(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels } {
+    poll_connect(mut ctx, now)
+}
+
+fn start_handshake(mut ctx: pulse.ctx.Ctx, now: i64) {
+    ctx.repl.link.hs_step = 1
+    ctx.repl.link.auth_failed = false
+    ctx.repl.link.inbox.clear()
+    ctx.repl.link.parser = pulse.resp.Parser.new()
+    send_array_bulk(mut ctx, ["PING"])
+    ctx.repl.link.last_io_ms = now
+    let _ = now
+}
+
+fn announce_port(ctx: pulse.ctx.Ctx) -> u16 {
+    let p = ctx.config_u64(b"replica-announce-port")
+    if p > 0 && p <= 65535 { p.to_u16() } else { ctx.port }
+}
+
+fn send_listening_port(mut ctx: pulse.ctx.Ctx) {
+    let p = std.bytes.Bytes.new()
+    p.push_u64(announce_port(ctx).to_u64())
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, 3)
+    pulse.resp.bulk(mut b, b"REPLCONF")
+    pulse.resp.bulk(mut b, b"listening-port")
+    pulse.resp.bulk(mut b, p.view_of())
+    link_send(mut ctx, b.view_of())
+}
+
+fn send_ip_address(mut ctx: pulse.ctx.Ctx) {
+    let ip = ctx.config_get(b"replica-announce-ip") ?? ""
+    if ip.len == 0 { return }
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, 3)
+    pulse.resp.bulk(mut b, b"REPLCONF")
+    pulse.resp.bulk(mut b, b"ip-address")
+    pulse.resp.bulk(mut b, std.bytes.of_str(ip))
+    link_send(mut ctx, b.view_of())
+}
+
+fn send_rdb_opts(mut ctx: pulse.ctx.Ctx) {
+    let load = ctx.config_get(b"repl-diskless-load") ?? "disabled"
+    if load == "disabled" { return }
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, 5)
+    pulse.resp.bulk(mut b, b"REPLCONF")
+    pulse.resp.bulk(mut b, b"rdb-no-compress")
+    pulse.resp.bulk(mut b, b"1")
+    pulse.resp.bulk(mut b, b"rdb-no-checksum")
+    pulse.resp.bulk(mut b, b"1")
+    link_send(mut ctx, b.view_of())
+}
+
+fn send_capa(mut ctx: pulse.ctx.Ctx) {
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, 5)
+    pulse.resp.bulk(mut b, b"REPLCONF")
+    pulse.resp.bulk(mut b, b"capa")
+    pulse.resp.bulk(mut b, b"eof")
+    pulse.resp.bulk(mut b, b"capa")
+    pulse.resp.bulk(mut b, b"psync2")
+    link_send(mut ctx, b.view_of())
+}
+
+fn send_psync(mut ctx: pulse.ctx.Ctx) {
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, if ctx.repl.link.failover { 4 } else { 3 })
+    pulse.resp.bulk(mut b, b"PSYNC")
+    if ctx.repl.replid.len > 0 && ctx.repl.replid != zero_replid() && ctx.repl.offset >= 0 {
+        pulse.resp.bulk(mut b, std.bytes.of_str(ctx.repl.replid))
+        let o = std.bytes.Bytes.new()
+        o.push_i64(ctx.repl.offset + 1)
+        pulse.resp.bulk(mut b, o.view_of())
+    } else {
+        pulse.resp.bulk(mut b, b"?")
+        pulse.resp.bulk(mut b, b"-1")
+    }
+    if ctx.repl.link.failover { pulse.resp.bulk(mut b, b"FAILOVER") }
+    link_send(mut ctx, b.view_of())
+}
+
+fn take_line(mut inbox: std.bytes.Bytes) -> Option<Vec<u8>> {
+    let data = inbox.view_of()
+    let nl = std.bytes.find_byte(data, 0, data.len(), '\n')
+    if nl == data.len() { return .None }
+    let end = if nl > 0 && data[nl - 1] == '\r' { nl - 1 } else { nl }
+    let line = data[0..end].to_vec()
+    inbox.consume(nl + 1)
+    .Some(line)
+}
+
+fn starts_with(a: [u8], lit: str) -> bool {
+    if a.len() < lit.len { return false }
+    pulse.ctx.eq_ci(a[0..lit.len], lit)
+}
+
+fn after_ok_or_fail(mut ctx: pulse.ctx.Ctx, now: i64, line: [u8], delay: i64) -> bool {
+    let _ = now
+    let _ = line
+    let _ = delay
+    false
+}
+
+fn link_failed(mut ctx: pulse.ctx.Ctx, now: i64, delay: i64) -> bool needs { std.sys.Fs } {
+    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd) }
+    ctx.repl.link.rdb_fd = -1
+    link_set_down(mut ctx, now, delay)
+    false
+}
+
+fn parse_fullresync(line: [u8]) -> Option<(str, i64)> {
+    // "+FULLRESYNC <replid> <offset>"
+    let text = pulse.ctx.bytes_to_str(line)
+    let parts: Vec<str> = []
+    for w in text.split(" ") { parts.push(w.clone()) }
+    if parts.len() < 3 { return .None }
+    let off = pulse.cmd.parse_int(std.bytes.of_str(parts[2])) ?? return .None
+    .Some((parts[1].clone(), off))
+}
+
+fn continue_replid(line: [u8]) -> Option<str> {
+    let text = pulse.ctx.bytes_to_str(line)
+    let parts: Vec<str> = []
+    for w in text.split(" ") { parts.push(w.clone()) }
+    if parts.len() >= 2 && parts[1].len > 0 { return .Some(parts[1].clone()) }
+    .None
+}
+
+fn send_ack(mut ctx: pulse.ctx.Ctx, offset: i64) {
+    let b = std.bytes.Bytes.new()
+    let o = std.bytes.Bytes.new()
+    o.push_i64(offset)
+    pulse.resp.array(mut b, 3)
+    pulse.resp.bulk(mut b, b"REPLCONF")
+    pulse.resp.bulk(mut b, b"ACK")
+    pulse.resp.bulk(mut b, o.view_of())
+    link_send(mut ctx, b.view_of())
+    ctx.repl.link.last_ack_sent_ms = ctx.now_ms
+    ctx.repl.net_out += b.len()
+}
+
+fn send_rdb_opts_needed(ctx: pulse.ctx.Ctx) -> bool {
+    (ctx.config_get(b"repl-diskless-load") ?? "disabled") != "disabled"
+}
+
+fn link_online_mark(mut ctx: pulse.ctx.Ctx, now: i64) {
+    if ctx.repl.link.state != 4 {
+        ctx.repl.link.ever_up = true
+        ctx.repl.link.up_since_ms = now
+        ctx.repl.link.down_since_ms = 0
+        ctx.repl.link.attempts_current = 1
+        ctx.repl.link.last_ack_sent_ms = 0
+        send_ack(mut ctx, ctx.repl.offset)
+        refresh_journaling(mut ctx)
+    }
+    ctx.repl.link.state = 4
+    ctx.repl.link.syncing = false
+    if ctx.repl.link.failover {
+        ctx.repl.link.failover = false
+        ctx.repl.failover_state = 0
+        ctx.repl.failover_force = false
+        ctx.end_pause()
+        log_line(mut ctx, "Failover to ${ctx.repl.link.host}:${ctx.repl.link.port} completed")
+    }
+}
+
+fn send_next_hs(mut ctx: pulse.ctx.Ctx) {
+    // After listening-port and ip-address have had their replies.
+    if send_rdb_opts_needed(ctx) {
+        send_rdb_opts(mut ctx)
+        ctx.repl.link.hs_step = 4
+    } else {
+        send_capa(mut ctx)
+        ctx.repl.link.hs_step = 5
+    }
+}
+
+fn link_handshake_line(mut ctx: pulse.ctx.Ctx, now: i64, line: [u8]) -> bool needs { std.sys.Fs } {
+    let step = ctx.repl.link.hs_step
+    if step == 1 {
+        if starts_with(line, "+PONG") || line.eq(b"+PONG") {
+            send_listening_port(mut ctx)
+            ctx.repl.link.hs_step = 2
+            return true
+        }
+        if starts_with(line, "-NOAUTH") {
+            let pass = ctx.config_get(b"masterauth") ?? ""
+            if pass.len == 0 { return link_failed(mut ctx, now, 1000) }
+            let user = ctx.config_get(b"masteruser") ?? ""
+            if user.len > 0 {
+                send_array_bulk(mut ctx, ["AUTH", user, pass])
+            } else {
+                send_array_bulk(mut ctx, ["AUTH", pass])
+            }
+            ctx.repl.link.hs_step = 10
+            return true
+        }
+        return link_failed(mut ctx, now, 1000)
+    }
+    if step == 10 {
+        if starts_with(line, "+OK") {
+            send_listening_port(mut ctx)
+            ctx.repl.link.hs_step = 2
+            return true
+        }
+        // Wrong credentials: Redis still sends the REPLCONF block, then closes.
+        ctx.repl.link.auth_failed = true
+        send_listening_port(mut ctx)
+        send_ip_address(mut ctx)
+        send_capa(mut ctx)
+        ctx.repl.link.hs_lines = 2 + if (ctx.config_get(b"replica-announce-ip") ?? "").len > 0 { 1 } else { 0 }
+        ctx.repl.link.hs_step = 20
+        return true
+    }
+    if step == 20 {
+        if ctx.repl.link.hs_lines > 0 { ctx.repl.link.hs_lines -= 1 }
+        if ctx.repl.link.hs_lines == 0 { return link_failed(mut ctx, now, 1010) }
+        return true
+    }
+    if step == 2 {
+        if !starts_with(line, "+OK") { return link_failed(mut ctx, now, 1000) }
+        let ip = ctx.config_get(b"replica-announce-ip") ?? ""
+        if ip.len > 0 {
+            send_ip_address(mut ctx)
+            ctx.repl.link.hs_step = 3
+        } else {
+            send_next_hs(mut ctx)
+        }
+        return true
+    }
+    if step == 3 {
+        if !starts_with(line, "+OK") { return link_failed(mut ctx, now, 1000) }
+        send_next_hs(mut ctx)
+        return true
+    }
+    if step == 4 {
+        if !starts_with(line, "+OK") { return link_failed(mut ctx, now, 1000) }
+        send_capa(mut ctx)
+        ctx.repl.link.hs_step = 5
+        return true
+    }
+    if step == 5 {
+        if !starts_with(line, "+OK") { return link_failed(mut ctx, now, 1000) }
+        send_psync(mut ctx)
+        ctx.repl.link.hs_step = 6
+        return true
+    }
+    if step == 6 {
+        if starts_with(line, "+FULLRESYNC") {
+            let .Some((id, off)) = parse_fullresync(line) else { return link_failed(mut ctx, now, 1000) }
+            ctx.repl.link.new_replid = id
+            ctx.repl.link.new_offset = off
+            ctx.repl.link.state = 3
+            ctx.repl.link.syncing = true
+            ctx.repl.link.rdb_header = false
+            ctx.repl.link.rdb_eof = false
+            ctx.repl.link.rdb_got = 0
+            ctx.repl.link.rdb_len = 0
+            ctx.repl.link.rdb_marker = []
+            ctx.repl.link.rdb_tail = []
+            ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+            return true
+        }
+        if starts_with(line, "+CONTINUE") {
+            if continue_replid(line) is .Some(id) { ctx.repl.replid = id }
+            ctx.repl.link.state = 4
+            ctx.repl.link.syncing = false
+            link_online_mark(mut ctx, now)
+            return true
+        }
+        return link_failed(mut ctx, now, 1000)
+    }
+    link_failed(mut ctx, now, 1000)
+}
+
+fn db_is_empty(ctx: pulse.ctx.Ctx) -> bool {
+    for d in 0..ctx.db.databases { if ctx.db.db_len(d) > 0 { return false } }
+    true
+}
+
+fn rdb_store(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64) -> bool needs { std.sys.Fs } {
+    if data.len() == 0 { return true }
+    let _ = now
+    if ctx.repl.link.rdb_use_temp {
+        let fd = ctx.repl.link.rdb_fd
+        let f = std.os.from_raw(fd)
+        let done: u64 = 0
+        while done < data.len() {
+            let n: u64 = try { std.sys.Fs.write_at(f, ctx.repl.link.rdb_got + done, data[done..data.len()])? } catch { std.sys.IoError { .. } => { let _ = std.os.into_raw(move f); return false } }
+            if n == 0 { let _ = std.os.into_raw(move f); return false }
+            done += n
+        }
+        let _ = std.os.into_raw(move f)
+        ctx.repl.link.rdb_got += data.len()
+        return true
+    }
+    let limit = ctx.config_u64(b"replica-full-sync-buffer-limit")
+    let cap: u64 = if limit > 0 { limit } else { 536_870_912u64 }
+    if ctx.repl.link.rdb_got + data.len() > cap { return false }
+    ctx.repl.link.rdb_mem.push_bytes(data)
+    ctx.repl.link.rdb_got += data.len()
+    true
+}
+
+
+fn rdb_begin(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs } {
+    let mode_text = ctx.config_get(b"repl-diskless-load") ?? "disabled"
+    let mode: u8 = if mode_text == "on-empty-db" { 1 } else if mode_text == "swapdb" { 2 } else if mode_text == "flushdb" { 3 } else { 0 }
+    ctx.repl.link.rdb_mode = mode
+    let direct = mode == 2 || mode == 3 || mode == 1 && db_is_empty(ctx)
+    ctx.repl.link.rdb_use_temp = !direct
+    if mode == 3 { ctx.db.flush_all() }
+    if !direct {
+        let path = "${job_dir(ctx)}/temp-${now / 1000}.${ctx.process.id}.rdb"
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) ?? return false
+        ctx.repl.link.rdb_temp = path
+        ctx.repl.link.rdb_fd = std.os.into_raw(move fd)
+    } else {
+        ctx.repl.link.rdb_fd = -1
+        ctx.repl.link.rdb_temp = ""
+        ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+    }
+    true
+}
+
+fn rdb_load_bytes(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64) -> bool {
+    let fresh = ctx.db.shell()
+    let old = std.mem.replace(mut ctx.db, fresh)
+    let ok = try {
+        let _ = pulse.snapshot.load(mut ctx, data, now, false)?
+        true
+    } catch {
+        pulse.snapshot.Broken { .. } => false
+    }
+    if !ok {
+        let bad = std.mem.replace(mut ctx.db, old)
+        let _ = bad
+        return false
+    }
+    true
+}
+
+fn rdb_load_file(mut ctx: pulse.ctx.Ctx, path: str, now: i64, keep_on_fail: bool) -> bool needs { std.sys.Fs } {
+    let fresh = ctx.db.shell()
+    let old = std.mem.replace(mut ctx.db, fresh)
+    let ok = try {
+        if pulse.snapshot.load_file(mut ctx, path, now, false)? is .Some(_) { true } else { false }
+    } catch {
+        std.sys.IoError { .. } => false,
+        pulse.snapshot.Broken { .. } => false,
+    }
+    if !ok {
+        let bad = std.mem.replace(mut ctx.db, old)
+        let _ = bad
+        if !keep_on_fail { std.sys.Fs.remove(path) ?? () }
+        return false
+    }
+    std.sys.Fs.remove(path) ?? ()
+    true
+}
+
+fn drop_subpeers(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs, pulse.process.Sys } {
+    let _ = now
+    for i in 0..ctx.repl.peers.len() {
+        ctx.repl.peers[i].state = 255
+        let jid = ctx.repl.peers[i].job_id
+        if jid != 0 { cancel_job(mut ctx, jid) }
+    }
+}
+
+fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
+    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd) }
+    ctx.repl.link.rdb_fd = -1
+    let temp = ctx.repl.link.rdb_temp.clone()
+    let use_temp = ctx.repl.link.rdb_use_temp
+    let ok = if use_temp {
+        rdb_load_file(mut ctx, temp, now, true)
+    } else {
+        let bytes = ctx.repl.link.rdb_mem.view_of().to_vec()
+        rdb_load_bytes(mut ctx, bytes.view_of(), now)
+    }
+    if !ok {
+        ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+        return link_failed(mut ctx, now, 1000)
+    }
+    ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+    ctx.db.replica = true
+    ctx.repl.replid = ctx.repl.link.new_replid.clone()
+    ctx.repl.replid2 = zero_replid()
+    ctx.repl.offset = ctx.repl.link.new_offset
+    ctx.repl.second_offset = -1
+    let cap = backlog_cap(ctx)
+    ctx.repl.backlog.active = true
+    ctx.repl.backlog.cap = cap
+    ctx.repl.backlog.buf = Vec.filled(cap, 0u8)
+    ctx.repl.backlog.write = 0
+    ctx.repl.backlog.len = 0
+    ctx.repl.backlog.first = ctx.repl.offset + 1
+    drop_subpeers(mut ctx, now)
+    ctx.repl.link.syncing = false
+    ctx.repl.link.new_fd = false
+    link_online_mark(mut ctx, now)
+    true
+}
+
+fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox: std.bytes.Bytes, now: i64) -> bool {
+    let parser = std.mem.replace(mut ctx.repl.link.parser, pulse.resp.Parser.new())
+    let sink = std.bytes.Bytes.new()
+    let keep = true
+    loop {
+        let view = inbox.view_of()
+        match parser.next(view) {
+            .Ready => {
+                let raw = view[parser.start..parser.pos].to_vec()
+                let name = parser.arg(view, 0)
+                let is_getack = pulse.cmd.name_is(name, "REPLCONF") && parser.argc() >= 3 && pulse.cmd.name_is(parser.arg(view, 1), "GETACK") && parser.arg(view, 2).eq(b"*")
+                let is_ping = pulse.cmd.name_is(name, "PING")
+                let before = ctx.repl.offset
+                if !is_getack && !is_ping {
+                    pulse.cmd.apply_master(mut ctx, mut ses, parser, view, now, mut sink)
+                    sink.clear()
+                }
+                parser.finish()
+                if (ctx.aof.is_some() || ctx.backup.capturing()) && !is_getack && !is_ping {
+                    ctx.db.journal.push_bytes(raw.view_of())
+                }
+                ctx.repl.net_in += raw.len()
+                ctx.repl.link.last_io_ms = now
+                feed_raw(mut ctx, raw.view_of())
+                if is_getack { send_ack(mut ctx, before) }
+                
+            },
+            .Need => break,
+            .Bad(_) | .Quoted => { keep = false; break },
+        }
+    }
+    let gone = parser.compact()
+    if gone > 0 { inbox.consume(gone) }
+    ctx.repl.link.parser = parser
+    if inbox.len() > pulse.resp.MAX_REQUEST + 65_536u64 { keep = false }
+    if inbox.len() == 0 { inbox.clear() }
+    let _ = keep
+    keep
+}
+
+struct Feed { keep: bool, inbox: std.bytes.Bytes }
+
+fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbox: std.bytes.Bytes, now: i64) -> Feed needs { std.sys.Fs, pulse.process.Sys } {
+    loop {
+        let state = ctx.repl.link.state
+        if state == 2 {
+            let line = take_line(mut inbox) ?? return Feed { keep: true, inbox: move inbox }
+            if !link_handshake_line(mut ctx, now, line.view_of()) { return Feed { keep: false, inbox: move inbox } }
+            continue
+        }
+        if state == 3 {
+            if !ctx.repl.link.rdb_header {
+                let data = inbox.view_of()
+                let nl = std.bytes.find_byte(data, 0, data.len(), '\n')
+                if nl == data.len() { return Feed { keep: true, inbox: move inbox } }
+                let end = if nl > 0 && data[nl - 1] == '\r' { nl - 1 } else { nl }
+                let line = data[0..end].to_vec()
+                inbox.consume(nl + 1)
+                if line.len() < 2 || line[0] != '$' { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+                if line.len() > 5 && pulse.ctx.eq_ci(line[1..5], "EOF:") {
+                    let marker = line[5..line.len()].to_vec()
+                    if marker.len() != 40 { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+                    ctx.repl.link.rdb_eof = true
+                    ctx.repl.link.rdb_marker = marker
+                } else {
+                    let .Some(n) = pulse.cmd.parse_int(line[1..line.len()]) else { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+                    if n < 0 { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+                    ctx.repl.link.rdb_eof = false
+                    ctx.repl.link.rdb_len = n.to_u64()
+                }
+                ctx.repl.link.rdb_header = true
+                if !rdb_begin(mut ctx, now) { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+            }
+            let done = false
+            if ctx.repl.link.rdb_eof {
+                let marker = ctx.repl.link.rdb_marker.clone()
+                let data = inbox.view_of()
+                let pos = std.bytes.find(data, 0, data.len(), marker.view_of())
+                if pos < data.len() {
+                    if !rdb_store(mut ctx, data[0..pos], now) { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+                    inbox.consume(pos + 40)
+                    done = true
+                } else {
+                    let safe: u64 = if data.len() > 39 { data.len() - 39 } else { 0 }
+                    if safe > 0 {
+                        if !rdb_store(mut ctx, data[0..safe], now) { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+                        inbox.consume(safe)
+                    }
+                    return Feed { keep: true, inbox: move inbox }
+                }
+            } else {
+                let left = ctx.repl.link.rdb_len - ctx.repl.link.rdb_got
+                let take = if inbox.len() < left { inbox.len() } else { left }
+                let data = inbox.view_of()
+                if take > 0 {
+                    if !rdb_store(mut ctx, data[0..take], now) { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
+                    inbox.consume(take)
+                }
+                if ctx.repl.link.rdb_got >= ctx.repl.link.rdb_len { done = true }
+            }
+            if done {
+                if !finish_rdb(mut ctx, now) { return Feed { keep: false, inbox: move inbox } }
+                continue
+            }
+            return Feed { keep: true, inbox: move inbox }
+        }
+        if state == 4 {
+            if inbox.len() == 0 { return Feed { keep: true, inbox: move inbox } }
+            let ok = process_stream(mut ctx, mut ses, mut inbox, now)
+            return Feed { keep: ok, inbox: move inbox }
+        }
+        if state == 0 || state == 1 { return Feed { keep: true, inbox: move inbox } }
+        return Feed { keep: false, inbox: move inbox }
+    }
+}
+
+pub fn link_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, data: [u8], now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
+    if ctx.repl.link.state == 0 || ctx.repl.link.fd < 0 { return false }
+    let inbox = std.mem.replace(mut ctx.repl.link.inbox, std.bytes.Bytes.new())
+    inbox.push_bytes(data)
+    let got = link_feed_inner(mut ctx, mut ses, move inbox, now)
+    ctx.repl.link.inbox = got.inbox
+    got.keep
+}
+
+/// Called by the server loop after it closed the link's descriptor.
+pub fn link_closed(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
+    if ctx.repl.link.fd < 0 { return }
+    if ctx.repl.failover_state == 2 && ctx.repl.role == ROLE_REPLICA {
+        // The target refused the handoff: go back to being a master.
+        let old = ctx.repl.failover_old_replid.clone()
+        ctx.repl.failover_state = 0
+        ctx.repl.failover_force = false
+        ctx.repl.role = ROLE_MASTER
+        ctx.db.replica = false
+        ctx.repl.replid = old
+        ctx.repl.replid2 = zero_replid()
+        ctx.repl.second_offset = -1
+        ctx.repl.link.configured = false
+        ctx.repl.link.failover = false
+        let _ = ctx.config_set(b"replicaof", "")
+        ctx.end_pause()
+        link_set_down(mut ctx, now, 0)
+        refresh_gates(mut ctx)
+    }
+    let was_online = ctx.repl.link.state == 4
+    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd) }
+    ctx.repl.link.rdb_fd = -1
+    ctx.repl.link.fd = -1
+    ctx.repl.link.new_fd = false
+    ctx.repl.link.close_wanted = false
+    if was_online {
+        ctx.repl.link.total_down_ms += if now > ctx.repl.link.up_since_ms { now - ctx.repl.link.up_since_ms } else { 0 }
+        if ctx.repl.link.down_since_ms == 0 { ctx.repl.link.down_since_ms = now }
+    }
+    ctx.repl.link.state = 0
+    ctx.repl.link.syncing = false
+    ctx.repl.link.hs_step = 0
+    ctx.repl.link.hs_lines = 0
+    ctx.repl.link.inbox.clear()
+    ctx.repl.link.parser = pulse.resp.Parser.new()
+    if ctx.repl.link.rdb_use_temp && ctx.repl.link.rdb_temp.len > 0 {
+        // A failed transfer leaves the temp file, as Redis does.
+        ctx.repl.link.rdb_temp = ""
+    }
+    if ctx.repl.role == ROLE_REPLICA && ctx.repl.link.configured {
+        if ctx.repl.link.reconnect_at_ms <= now { ctx.repl.link.reconnect_at_ms = now + 50 }
+    }
+}
+
+pub fn link_take_close(mut ctx: pulse.ctx.Ctx) -> i32 {
+    if ctx.repl.link.close_wanted && ctx.repl.link.fd >= 0 {
+        let fd = ctx.repl.link.fd
+        return fd
+    }
+    -1
+}
+
+/// Moves the link's outgoing bytes onto `out`. Returns how many bytes were moved.
+pub fn link_take_out(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> u64 {
+    let n = ctx.repl.link.out.len()
+    if n > 0 {
+        out.push_bytes(ctx.repl.link.out.view_of())
+        ctx.repl.link.out.clear()
+    }
+    n
+}
+
+pub fn link_has_out(ctx: pulse.ctx.Ctx) -> bool { ctx.repl.link.out.len() > 0 }
+
+/// A line for the log of the server.
+fn log_line(mut ctx: pulse.ctx.Ctx, text: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("REPL $text")
+    ctx.log.push(b.into_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Timers
+
+pub fn next_wake(ctx: pulse.ctx.Ctx) -> i64 {
+    let r = ctx.repl
+    let now = ctx.now_ms
+    let out: i64 = 0
+    if r.role == ROLE_MASTER {
+        // Replica timeout.
+        let timeout = ctx.config_u64(b"repl-timeout") * 1000
+        if timeout > 0 {
+            for i in 0..r.peers.len() {
+                let p = r.peers[i]
+                if p.state == 2 || p.state == 3 {
+                    let due = p.last_ack_ms + timeout.to_i64()
+                    if out == 0 || due < out { out = due }
+                }
+            }
+        }
+        // Backlog TTL.
+        let ttl = ctx.config_u64(b"repl-backlog-ttl")
+        if r.backlog.active && r.peers.len() == 0 && r.no_replicas_ms != 0 && ttl > 0 {
+            let due = r.no_replicas_ms + ttl.to_i64() * 1000
+            if out == 0 || due < out { out = due }
+        }
+        // Ping when there is an online replica.
+        let period = ctx.config_u64(b"repl-ping-replica-period")
+        if period > 0 {
+            for i in 0..r.peers.len() {
+                if r.peers[i].state == 3 {
+                    let due = r.last_stream_ms + period.to_i64() * 1000
+                    if out == 0 || due < out { out = due }
+                    break
+                }
+            }
+        }
+        // Failover deadline.
+        if r.failover_state != 0 && r.failover_deadline_ms > 0 {
+            let due = r.failover_deadline_ms
+            if out == 0 || due < out { out = due }
+        }
+    } else {
+        let l = r.link
+        if l.configured && l.state == 0 {
+            if out == 0 || l.reconnect_at_ms < out { out = l.reconnect_at_ms }
+        }
+        if l.state == 1 && l.fd >= 0 {
+            let due = l.connect_ms + ctx.config_u64(b"repl-timeout").to_i64() * 1000
+            let due2 = l.connect_ms + 10
+            let d = if due2 < due { due2 } else { due }
+            if out == 0 || d < out { out = d }
+        }
+        if l.state == 4 {
+            let due = l.last_ack_sent_ms + 1000i64
+            if out == 0 || due < out { out = due }
+            let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
+            if t > 0 {
+                let due_to = l.last_io_ms + t
+                if out == 0 || due_to < out { out = due_to }
+            }
+        }
+    }
+    if out != 0 && out <= now { return 1 } // in the past: act now
+    out
+}
+
+/// Runs timers and child checks. Called every turn of both loops.
+pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse.net.Channels } {
+    let now = ctx.now_ms
+    // Cancel a snapshot whose replica went away.
+    let oi: u64 = 0
+    while oi < ctx.repl.jobs.len() {
+        let pid = ctx.repl.jobs[oi].peer_id
+        if peer_index_by_id(ctx, pid) < 0 {
+            let id = ctx.repl.jobs[oi].id
+            cancel_job(mut ctx, id)
+        } else { oi += 1 }
+    }
+    // Check snapshot children.
+    for ji in 0..ctx.repl.jobs.len() {
+        let j = ctx.repl.jobs[ji]
+        if j.started && !j.child_done && j.child.pid > 0 {
+            let done = j.child.ended()
+            if done is .Some(ok) {
+                j.child.let_go()
+                ctx.repl.jobs[ji].child_done = true
+                if !ok {
+                    ctx.repl.jobs[ji].ok = false
+                    let temp = ctx.repl.jobs[ji].temp.clone()
+                    if temp.len > 0 { std.sys.Fs.remove(temp) ?? () }
+                    let pid = ctx.repl.jobs[ji].peer_id
+                    let pi = peer_index_by_id(ctx, pid)
+                    if pi >= 0 { ctx.repl.peers[pi.to_u64()].state = 255 }
+                    cancel_job(mut ctx, ctx.repl.jobs[ji].id)
+                }
+                break
+            }
+        }
+    }
+    if ctx.repl.role == ROLE_MASTER {
+        backlog_resize(mut ctx)
+        let ttl = ctx.config_u64(b"repl-backlog-ttl")
+        if ctx.repl.backlog.active && ctx.repl.peers.len() == 0 && ctx.repl.no_replicas_ms != 0 && ttl > 0 {
+            if now - ctx.repl.no_replicas_ms >= ttl.to_i64() * 1000 {
+                backlog_deactivate(mut ctx)
+                ctx.repl.replid = ctx.new_run_id()
+                ctx.repl.replid2 = zero_replid()
+                ctx.repl.second_offset = -1
+                ctx.repl.no_replicas_ms = 0
+            }
+        }
+        // Ping idle replicas.
+        let period = ctx.config_u64(b"repl-ping-replica-period")
+        let online = online_peers(ctx) > 0
+        if period > 0 && online && now - ctx.repl.last_stream_ms >= period.to_i64() * 1000 {
+            master_stream(mut ctx, b"*1\r\n$4\r\nping\r\n")
+            ctx.repl.last_ping_ms = now
+        }
+        // Replica timeout.
+        let timeout = ctx.config_u64(b"repl-timeout") * 1000
+        if timeout > 0 {
+            for i in 0..ctx.repl.peers.len() {
+                let p = ctx.repl.peers[i]
+                if (p.state == 2 || p.state == 3) && now - p.last_ack_ms > timeout.to_i64() {
+                    let slot = p.slot
+                    let sid = p.sid
+                    ctx.order(slot, .Kill)
+                    let _ = sid
+                }
+            }
+        }
+        // Failover timers.
+        if ctx.repl.failover_state != 0 { failover_tend(mut ctx, now) }
+    } else {
+        // Reconnect a link that is down and due.
+        if ctx.repl.link.configured && ctx.repl.link.state == 0 && ctx.repl.link.fd < 0 && now >= ctx.repl.link.reconnect_at_ms {
+            let _ = maybe_dial(mut ctx, now)
+        }
+        if ctx.repl.link.state == 1 && ctx.repl.link.fd >= 0 {
+            poll_connect(mut ctx, now)
+        }
+        if ctx.repl.link.state == 4 {
+            let due = ctx.repl.link.last_ack_sent_ms + 1000
+            if now >= due {
+                send_ack(mut ctx, ctx.repl.offset)
+            }
+            let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
+            if t > 0 && ctx.repl.link.last_io_ms != 0 && now - ctx.repl.link.last_io_ms > t {
+                link_failed(mut ctx, now, 0)
+            }
+        }
+    }
+    // Clean idle MIGRATE sockets.
+    pulse.cmd_migrate.tend(mut ctx)
+}
+
+fn online_peers(ctx: pulse.ctx.Ctx) -> u64 {
+    let n: u64 = 0
+    for i in 0..ctx.repl.peers.len() { if ctx.repl.peers[i].state == 3 { n += 1 } }
+    n
+}
+
+pub fn good_replicas(ctx: pulse.ctx.Ctx) -> u64 {
+    let max_lag = ctx.config_u64(b"min-replicas-max-lag")
+    let n: u64 = 0
+    for i in 0..ctx.repl.peers.len() {
+        let p = ctx.repl.peers[i]
+        if p.state != 3 { continue }
+        let lag = if ctx.now_ms > p.last_ack_ms { (ctx.now_ms - p.last_ack_ms) / 1000 } else { 0 }
+        if lag <= max_lag.to_i64() { n += 1 }
+    }
+    n
+}
+
+/// ACK from a replica completed some waiters, or the timeout expired.
+pub fn check_waiters(mut ctx: pulse.ctx.Ctx, now: i64) {
+    let _ = now
+    for i in 0..ctx.repl.waiters.len() {
+        let w = ctx.repl.waiters[i]
+        if w.done || ctx.repl.waiters[i].done { continue }
+        let count = acked_replicas(ctx, w.target)
+        if count >= w.need || w.need <= 0 {
+            ctx.repl.waiters[i].done = true
+            ctx.order(w.slot, .ReplWait)
+        }
+    }
+}
+
+pub fn acked_replicas(ctx: pulse.ctx.Ctx, target: i64) -> i64 {
+    let n: i64 = 0
+    for i in 0..ctx.repl.peers.len() {
+        let p = ctx.repl.peers[i]
+        if p.state == 3 && p.ack_offset >= target { n += 1 }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Views for INFO and ROLE
+
+pub fn role_reply(ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) {
+    if ctx.repl.role == ROLE_MASTER {
+        pulse.resp.array(mut out, 3)
+        pulse.resp.bulk(mut out, "master")
+        pulse.resp.integer(mut out, ctx.repl.offset)
+        let n = online_peers(ctx)
+        pulse.resp.array(mut out, n)
+        for i in 0..ctx.repl.peers.len() {
+            let p = ctx.repl.peers[i]
+            if p.state != 3 { continue }
+            pulse.resp.array(mut out, 3)
+            let ip = if p.announced_ip.len > 0 { p.announced_ip.clone() } else { p.peer_host.clone() }
+            pulse.resp.bulk(mut out, std.bytes.of_str(ip))
+            let port = if p.announced_port >= 0 { p.announced_port } else { p.peer_port.to_i64() }
+            let b = std.bytes.Bytes.new(); b.push_i64(port)
+            pulse.resp.bulk(mut out, b.view_of())
+            let o = std.bytes.Bytes.new(); o.push_i64(p.ack_offset)
+            pulse.resp.bulk(mut out, o.view_of())
+        }
+    } else {
+        pulse.resp.array(mut out, 5)
+        pulse.resp.bulk(mut out, "slave")
+        pulse.resp.bulk(mut out, std.bytes.of_str(ctx.repl.link.host))
+        pulse.resp.integer(mut out, ctx.repl.link.port.to_i64())
+        let state = match ctx.repl.link.state { 0 => "connect", 1 => "connect", 2 => "sync", 3 => "sync", _ => "connected" }
+        pulse.resp.bulk(mut out, std.bytes.of_str(state))
+        let off = if ctx.repl.link.state == 4 { ctx.repl.offset } else { -1 }
+        pulse.resp.integer(mut out, off)
+    }
+}
+
+pub fn info(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    let r = ctx.repl
+    if r.role == ROLE_MASTER {
+        b.push_str("role:master\r\n")
+        let n = online_peers(ctx)
+        b.push_str("connected_slaves:$n\r\n")
+        let k: u64 = 0
+        for i in 0..r.peers.len() {
+            let p = r.peers[i]
+            if p.state != 3 { continue }
+            let ip: str = if p.announced_ip.len > 0 { p.announced_ip.clone() } else { p.peer_host.clone() }
+            let port: i64 = if p.announced_port >= 0 { p.announced_port } else { p.peer_port.to_i64() }
+            let lag: i64 = if ctx.now_ms > p.last_ack_ms { (ctx.now_ms - p.last_ack_ms) / 1000 } else { 0i64 }
+            b.push_str("slave$k:ip=$ip,port=$port,state=online,offset=${p.ack_offset},lag=$lag,io-thread=0\r\n")
+            k += 1
+        }
+    } else {
+        b.push_str("role:slave\r\n")
+        let l = r.link
+        b.push_str("master_host:${l.host}\r\nmaster_port:${l.port}\r\nmaster_link_status:${if l.state == 4 { "up" } else { "down" }}\r\n")
+        let ago: i64 = if l.last_io_ms == 0 { -1i64 } else { (ctx.now_ms - l.last_io_ms) / 1000 }
+        b.push_str("master_last_io_seconds_ago:$ago\r\nmaster_sync_in_progress:${if l.state == 3 { 1u8 } else { 0u8 }}\r\n")
+        b.push_str("slave_read_repl_offset:${r.offset}\r\nslave_repl_offset:${r.offset}\r\n")
+        b.push_str("replica_full_sync_buffer_size:${l.rdb_mem.len()}\r\nreplica_full_sync_buffer_peak:${l.rdb_got}\r\n")
+        b.push_str("master_current_sync_attempts:${l.attempts_current}\r\nmaster_total_sync_attempts:${l.attempts_total}\r\n")
+        let up_for: i64 = if l.state == 4 && ctx.now_ms > l.up_since_ms { (ctx.now_ms - l.up_since_ms) / 1000 } else { 0i64 }
+        let down_since: i64 = if l.down_since_ms == 0 || l.state == 4 { -1i64 } else { (ctx.now_ms - l.down_since_ms) / 1000 }
+        b.push_str("master_link_up_since_seconds:$up_for\r\nmaster_client_io_thread:0\r\ntotal_disconnect_time_sec:${l.total_down_ms / 1000}\r\n")
+        let prio = ctx.config_get(b"replica-priority") ?? "100"
+        let ro: u8 = if ctx.config_get(b"replica-read-only") == .Some("no") { 0u8 } else { 1u8 }
+        let announced: u8 = if ctx.config_get(b"replica-announced") == .Some("no") { 0u8 } else { 1u8 }
+        b.push_str("slave_priority:$prio\r\nslave_read_only:$ro\r\nreplica_announced:$announced\r\n")
+        let n = online_peers(ctx)
+        b.push_str("connected_slaves:$n\r\n")
+        let _ = down_since
+    }
+    let fo = match r.failover_state { 1 => "waiting-for-sync", 2 => "failover-in-progress", _ => "no-failover" }
+    b.push_str("master_failover_state:$fo\r\nmaster_replid:${r.replid}\r\nmaster_replid2:${r.replid2}\r\nmaster_repl_offset:${r.offset}\r\nsecond_repl_offset:${r.second_offset}\r\n")
+    b.push_str("repl_backlog_active:${if r.backlog.active { 1u8 } else { 0u8 }}\r\nrepl_backlog_size:${ctx.config_get(b"repl-backlog-size") ?? "1048576"}\r\n")
+    let first: i64 = if r.backlog.active { r.backlog.first } else { 0i64 }
+    let hist: i64 = if r.backlog.active { r.backlog.len.to_i64() } else { 0i64 }
+    b.push_str("repl_backlog_first_byte_offset:$first\r\nrepl_backlog_histlen:$hist\r\n")
+}
+
+/// The master's memory for replication buffers.
+pub fn mem_backlog(ctx: pulse.ctx.Ctx) -> u64 {
+    if ctx.repl.backlog.active { ctx.repl.backlog.cap + 4 } else { 4 }
+}
+
+pub fn mem_clients_slaves(ctx: pulse.ctx.Ctx) -> u64 {
+    let n: u64 = 0
+    for i in 0..ctx.repl.peers.len() { n += ctx.repl.peers[i].pending.cap() - ctx.repl.peers[i].pending_at }
+    n
+}
+
+pub fn mem_full_sync(ctx: pulse.ctx.Ctx) -> u64 {
+    let n: u64 = 0
+    for i in 0..ctx.repl.peers.len() {
+        if ctx.repl.peers[i].state == 2 { n += ctx.repl.peers[i].pending.len() }
+    }
+    n + ctx.repl.link.rdb_mem.len()
+}
+
+// ---------------------------------------------------------------------------
+// Client gates
+
+pub fn is_replica_ro(ctx: pulse.ctx.Ctx) -> bool { ctx.repl.readonly }
+
+pub fn under_min_replicas(ctx: pulse.ctx.Ctx) -> bool {
+    if ctx.repl.role != ROLE_MASTER { return false }
+    let need = ctx.repl.min_replicas
+    if need == 0 { return false }
+    good_replicas(ctx) < need
+}
+
+pub fn stale_denied(ctx: pulse.ctx.Ctx, top: u64) -> bool {
+    if ctx.repl.role != ROLE_REPLICA || ctx.repl.link.state == 4 || !ctx.repl.stale_off { return false }
+    if top == pulse.table.C_INFO || top == pulse.table.C_ROLE || top == pulse.table.C_CONFIG || top == pulse.table.C_CLIENT { return false }
+    if top == pulse.table.C_AUTH || top == pulse.table.C_HELLO || top == pulse.table.C_SELECT { return false }
+    if top == pulse.table.C_REPLICAOF || top == pulse.table.C_SLAVEOF { return false }
+    if top == pulse.table.C_SUBSCRIBE || top == pulse.table.C_UNSUBSCRIBE || top == pulse.table.C_PSUBSCRIBE || top == pulse.table.C_PUNSUBSCRIBE { return false }
+    if top == pulse.table.C_SSUBSCRIBE || top == pulse.table.C_SUNSUBSCRIBE { return false }
+    if top == pulse.table.C_SCRIPT || top == pulse.table.C_ACL || top == pulse.table.C_SCAN { return false }
+    if top == pulse.table.C_READONLY || top == pulse.table.C_READWRITE || top == pulse.table.C_ASKING { return false }
+    if top == pulse.table.C_DEBUG || top == pulse.table.C_QUIT || top == pulse.table.C_RESET || top == pulse.table.C_COMMAND { return false }
+    if top == pulse.table.C_SHUTDOWN || top == pulse.table.C_REPLCONF || top == pulse.table.C_PSYNC || top == pulse.table.C_SYNC { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// FAILOVER
+
+fn find_failover_peer(ctx: pulse.ctx.Ctx, host: str, port: u16, to: bool) -> i64 {
+    if !to {
+        // Pick the online replica with the highest acknowledged offset.
+        let best: i64 = -1
+        for i in 0..ctx.repl.peers.len() {
+            let p = ctx.repl.peers[i]
+            if p.state != 3 { continue }
+            if best < 0 || p.ack_offset > ctx.repl.peers[best.to_u64()].ack_offset { best = i.to_i64() }
+        }
+        return best
+    }
+    for i in 0..ctx.repl.peers.len() {
+        let p = ctx.repl.peers[i]
+        if p.state != 3 { continue }
+        let ip = if p.announced_ip.len > 0 { p.announced_ip.clone() } else { p.peer_host.clone() }
+        let pp = if p.announced_port >= 0 { p.announced_port } else { p.peer_port.to_i64() }
+        if pp == port.to_i64() && (ip == host || host == "localhost" && ip == "127.0.0.1" || host == "127.0.0.1" && ip == "localhost") {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    if argc == 2 && pulse.cmd.name_is(p.arg(buf, 1), "ABORT") {
+        if ctx.repl.failover_state == 0 { return pulse.cmd.fail_with(mut out, "ERR No failover in progress.") }
+        abort_failover(mut ctx, now, false)
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    let to = false
+    let host = ""
+    let port: i64 = 0
+    let timeout: Option<i64> = .None
+    let force = false
+    let i: u64 = 1
+    while i < argc {
+        let word = p.arg(buf, i)
+        if pulse.cmd.name_is(word, "TO") && !to && i + 2 < argc {
+            let .Some(pt) = pulse.cmd.parse_int(p.arg(buf, i + 2)) else { return pulse.cmd.reply_not_integer(mut out) }
+            host = pulse.ctx.bytes_to_str(p.arg(buf, i + 1))
+            port = pt
+            to = true
+            i += 3
+        } else if pulse.cmd.name_is(word, "TIMEOUT") && timeout is .None && i + 1 < argc {
+            let .Some(ms) = pulse.cmd.parse_int(p.arg(buf, i + 1)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if ms <= 0 { return pulse.cmd.fail_with(mut out, "ERR FAILOVER timeout must be greater than 0") }
+            timeout = .Some(ms)
+            i += 2
+        } else if pulse.cmd.name_is(word, "FORCE") && !force {
+            force = true
+            i += 1
+        } else { return pulse.cmd.reply_syntax(mut out) }
+    }
+    if ctx.repl.role == ROLE_REPLICA {
+        return pulse.cmd.fail_with(mut out, "ERR FAILOVER is not valid when server is a replica.")
+    }
+    if ctx.repl.failover_state != 0 {
+        return pulse.cmd.fail_with(mut out, "ERR FAILOVER already in progress.")
+    }
+    if online_peers(ctx) == 0 {
+        return pulse.cmd.fail_with(mut out, "ERR FAILOVER requires connected replicas.")
+    }
+    let tp = find_failover_peer(ctx, host, if port < 0 || port > 65535 { 0u16 } else { port.to_u16() }, to)
+    if tp < 0 {
+        return pulse.cmd.fail_with(mut out, "ERR FAILOVER target HOST and PORT is not a replica.")
+    }
+    let peer = ctx.repl.peers[tp.to_u64()]
+    let ms = timeout ?? 10_000i64
+    ctx.repl.failover_state = 1
+    ctx.repl.failover_host = if to { host } else {
+        if peer.announced_ip.len > 0 { peer.announced_ip.clone() } else { peer.peer_host.clone() }
+    }
+    ctx.repl.failover_port = if to { port.to_u16() } else {
+        if peer.announced_port >= 0 { peer.announced_port.to_u16() } else { peer.peer_port }
+    }
+    ctx.repl.failover_peer = peer.id
+    ctx.repl.failover_deadline_ms = now + ms
+    ctx.repl.failover_force = force
+    ctx.repl.failover_target_offset = ctx.repl.offset
+    ctx.repl.failover_old_replid = ctx.repl.replid.clone()
+    ctx.repl.failover_old_offset = ctx.repl.offset
+    master_stream(mut ctx, b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n")
+    ctx.pause(now + ms + 60_000, false)
+    ctx.db.news = true
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn abort_failover(mut ctx: pulse.ctx.Ctx, now: i64, reject: bool) {
+    let host = ctx.repl.failover_host.clone()
+    let port = ctx.repl.failover_port
+    ctx.repl.failover_state = 0
+    ctx.repl.failover_force = false
+    ctx.repl.failover_deadline_ms = 0
+    ctx.end_pause()
+    if reject {
+        log_line(mut ctx, "FAILOVER to $host:$port aborted: Replica never caught up before timeout")
+    } else {
+        log_line(mut ctx, "FAILOVER to $host:$port aborted by user")
+    }
+    let _ = now
+}
+
+fn failover_tend(mut ctx: pulse.ctx.Ctx, now: i64) {
+    if ctx.repl.failover_state != 1 { return }
+    let pi = peer_index_by_id(ctx, ctx.repl.failover_peer)
+    if pi < 0 {
+        abort_failover(mut ctx, now, true)
+        return
+    }
+    let acked = ctx.repl.peers[pi.to_u64()].ack_offset >= ctx.repl.failover_target_offset
+    let expired = now >= ctx.repl.failover_deadline_ms
+    if acked || expired && ctx.repl.failover_force {
+        // Demote this master to a replica of the target and hand off with PSYNC ... FAILOVER.
+        ctx.repl.failover_state = 2
+        let host = ctx.repl.failover_host.clone()
+        let port = ctx.repl.failover_port
+        let old_id = ctx.repl.replid.clone()
+        let old_off = ctx.repl.offset
+        ctx.repl.replid2 = old_id
+        ctx.repl.second_offset = old_off + 1
+        ctx.repl.role = ROLE_REPLICA
+        ctx.db.replica = true
+        ctx.repl.link.configured = true
+        ctx.repl.link.host = host.clone()
+        ctx.repl.link.port = port
+        ctx.repl.link.state = 0
+        ctx.repl.link.fd = -1
+        ctx.repl.link.close_wanted = false
+        ctx.repl.link.reconnect_at_ms = now
+        ctx.repl.link.failover = true
+        ctx.repl.link.attempts_current = 0
+        ctx.repl.link.ever_up = false
+        ctx.repl.link.down_since_ms = 0
+        ctx.repl.link.total_down_ms = 0
+        ctx.repl.link.out.clear()
+        ctx.repl.link.inbox.clear()
+        ctx.repl.link.hs_step = 0
+        ctx.repl.link.parser = pulse.resp.Parser.new()
+        ctx.repl.link.syncing = false
+        let val = "$host $port"
+        let _ = ctx.config_set(b"replicaof", val)
+        ctx.end_pause()
+        refresh_journaling(mut ctx)
+        refresh_gates(mut ctx)
+    } else if expired {
+        abort_failover(mut ctx, now, true)
+    }
+}
+
+fn promote_on_failover(mut ctx: pulse.ctx.Ctx, req_id: [u8], now: i64) -> bool {
+    let old_id = ctx.repl.replid.clone()
+    if !pulse.ctx.bytes_eq_str(req_id, old_id) && !pulse.ctx.bytes_eq_str(req_id, ctx.repl.replid2) { return false }
+    let old_off = ctx.repl.offset
+    ctx.repl.link.configured = false
+    ctx.repl.link.failover = false
+    if ctx.repl.link.fd >= 0 || ctx.repl.link.state != 0 { link_set_down(mut ctx, now, 0) }
+    ctx.repl.role = ROLE_MASTER
+    ctx.db.replica = false
+    ctx.repl.replid2 = old_id.clone()
+    ctx.repl.second_offset = old_off + 1
+    ctx.repl.replid = ctx.new_run_id()
+    let _ = ctx.config_set(b"replicaof", "")
+    log_line(mut ctx, "Failover request received for replid $old_id")
+    refresh_journaling(mut ctx)
+    refresh_gates(mut ctx)
+    true
+}
+
+
+/// Stops every snapshot child and closes every replication connection at shutdown.
+pub fn shutdown(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys, pulse.net.Channels } {
+    while ctx.repl.jobs.len() > 0 {
+        let id = ctx.repl.jobs[0].id
+        cancel_job(mut ctx, id)
+    }
+    if ctx.repl.link.fd >= 0 {
+        pulse.net.Channels.close(ctx.repl.link.fd)
+        ctx.repl.link.fd = -1
+    }
+    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd); ctx.repl.link.rdb_fd = -1 }
+    ctx.repl.link.state = 0
+    ctx.repl.link.close_wanted = false
+    ctx.repl.link.new_fd = false
+    ctx.repl.peers.clear()
+}

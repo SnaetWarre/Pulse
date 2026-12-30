@@ -148,14 +148,14 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     let net = ctx.net
     b.push_str("# Stats\r\ntotal_connections_received:${ctx.connections_received}\r\ntotal_commands_processed:${ctx.commands_processed}\r\n")
     b.push_str("instantaneous_ops_per_sec:${net.rate(0)}\r\ntotal_net_input_bytes:${net.bytes_in}\r\ntotal_net_output_bytes:${net.bytes_out}\r\n")
-    push_zeros(mut b, "total_net_repl_input_bytes total_net_repl_output_bytes")
+    b.push_str("total_net_repl_input_bytes:${ctx.repl.net_in}\r\ntotal_net_repl_output_bytes:${ctx.repl.net_out}\r\n")
     b.push_str("instantaneous_input_kbps:")
     pulse.cmd_stats.push_hundredths(mut b, net.rate(1) * 100 / 1024)
     b.push_str("\r\ninstantaneous_output_kbps:")
     pulse.cmd_stats.push_hundredths(mut b, net.rate(2) * 100 / 1024)
     b.push_str("\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\n")
     b.push_str("rejected_connections:${ctx.refused}\r\n")
-    push_zeros(mut b, "sync_full sync_partial_ok sync_partial_err")
+    b.push_str("sync_full:${ctx.repl.stats_full}\r\nsync_partial_ok:${ctx.repl.stats_partial_ok}\r\nsync_partial_err:${ctx.repl.stats_partial_err}\r\n")
     b.push_str("expired_subkeys:${ctx.db.expired_subkeys}\r\nexpired_subkeys_active:${ctx.db.swept_subkeys}\r\n")
     b.push_str("expired_keys:${ctx.db.expired_keys}\r\nexpired_keys_active:${ctx.db.swept_keys}\r\nexpired_stale_perc:0.00\r\n")
     push_zeros(mut b, "expired_time_cap_reached_count expire_cycle_cpu_milliseconds")
@@ -165,7 +165,8 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("keyspace_hits:${ctx.db.hits}\r\nkeyspace_misses:${ctx.db.misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")
     b.push_str("pubsub_patterns:${ctx.topic_names(pulse.ctx.PATTERN).len()}\r\npubsubshard_channels:${ctx.topic_names(pulse.ctx.SHARD).len()}\r\n")
     b.push_str("latest_fork_usec:${ctx.save.fork_us}\r\ntotal_forks:${ctx.save.forks}\r\n")
-    push_zeros(mut b, "migrate_cached_sockets slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time")
+    b.push_str("migrate_cached_sockets:${ctx.migrate.sockets.len()}\r\n")
+    push_zeros(mut b, "slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time")
     b.push_str("tracking_total_keys:${ctx.track.keys()}\r\ntracking_total_items:${ctx.track.items}\r\ntracking_total_prefixes:${ctx.track.prefixes()}\r\n")
     b.push_str("unexpected_error_replies:0\r\ntotal_error_replies:${ctx.stats.error_replies}\r\ndump_payload_sanitizations:0\r\n")
     b.push_str("total_reads_processed:${net.reads}\r\ntotal_writes_processed:${net.writes}\r\n")
@@ -187,8 +188,8 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
 }
 
 fn replication(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
-    b.push_str("# Replication\r\nrole:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:${ctx.replid}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\n")
-    b.push_str("master_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:${ctx.config_get(b"repl-backlog-size") ?? "1048576"}\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n")
+    b.push_str("# Replication\r\n")
+    pulse.repl.info(mut b, ctx)
 }
 
 fn push_seconds(mut b: std.bytes.Bytes, name: str, us: u64) {

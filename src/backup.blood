@@ -162,7 +162,7 @@ fn stop_child(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys } {
 fn release_journal(mut ctx: pulse.ctx.Ctx) {
     if ctx.backup.own_journal && ctx.aof.is_none() {
         ctx.db.journaling = false
-        ctx.db.journal.clear()
+        ctx.db.journal.clear(); ctx.db.journal_epoch += 1
     }
     ctx.backup.own_journal = false
     ctx.backup.journal_from = 0
@@ -239,7 +239,7 @@ pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     let bytes = ctx.db.journal.view_of()[ctx.backup.journal_from..len].to_vec()
     ctx.backup.journal_from = len
     append_incr(mut ctx, bytes.view_of())
-    if ctx.aof.is_none() { ctx.db.journal.clear() }
+    if ctx.aof.is_none() { ctx.db.journal.clear(); ctx.db.journal_epoch += 1 }
 }
 
 // ---------------------------------------------------------------------------

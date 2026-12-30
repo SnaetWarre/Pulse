@@ -4,7 +4,7 @@ namespace pulse.files
 
 /// What a command wants done.
 @derive(Copy, Eq)
-pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Disk(pulse.save.Ask), Migrate }
+pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Disk(pulse.save.Ask), Migrate, ReplSync }
 
 /// `back` is how far before the end of the output the reply starts, in case it goes wrong, and 0 if the
 /// client gets none. `text` is what to save, and `changed` the settings with their old and new values, to
@@ -39,7 +39,7 @@ pub fn wish_listen(mut ctx: pulse.ctx.Ctx, command: u64, move changed: Vec<(str,
 }
 
 /// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
-pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels } {
+pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.net.Channels, pulse.repl.Spawn } {
     let gone = false
     let wishes = std.mem.take(mut ctx.wishes)
     for i in 0..wishes.len() {
@@ -73,6 +73,7 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
             },
             .Disk(ask) => pulse.save.Disk.perform(mut ctx, ask),
             .Migrate => .None,
+            .ReplSync => { pulse.repl.start_sync_job(mut ctx, wishes[i].job); .None },
         }
         // Who stops the server hears nothing.
         let text = why ?? if ctx.shutdown { "" } else { continue }

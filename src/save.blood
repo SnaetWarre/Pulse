@@ -270,7 +270,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
         ctx.save.log_size = end
         ctx.save.log_base = end
         ctx.save.log_whole = whole
-        ctx.db.journal.clear()
+        ctx.db.journal.clear(); ctx.db.journal_epoch += 1
         ctx.db.journaling = true
         ctx.db.journal_db = std.u64.MAX
         if ctx.save.aof_error.len() > 0 { aof_ok(mut ctx) }
@@ -303,7 +303,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
             ctx.aof_on = false
             ctx.db.journaling = ctx.backup.capturing()
             if ctx.backup.capturing() { ctx.backup.own_journal = true }
-            ctx.db.journal.clear()
+            ctx.db.journal.clear(); ctx.db.journal_epoch += 1
             ctx.save.log_whole = false
             ctx.save.log_size = 0
             ctx.save.log_base = 0
@@ -398,7 +398,7 @@ fn reload(mut ctx: pulse.ctx.Ctx, save: bool, flush: bool, merge: bool) -> Optio
     }
     // The log doesn't say how the keys came to be what they are now.
     if logging && !(save && flush) {
-        ctx.db.journal.clear()
+        ctx.db.journal.clear(); ctx.db.journal_epoch += 1
         if ctx.save.aof_error.len() > 0 { aof_ok(mut ctx) }
         ctx.save.want_rewrite = true
     }

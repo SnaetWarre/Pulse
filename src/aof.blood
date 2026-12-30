@@ -311,6 +311,7 @@ pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { 
     a.dirty = true
     let keep: bool = db.journal.cap() > JOURNAL_CAP
     db.journal.clear()
+    db.journal_epoch += 1
     if keep {
         db.journal = std.bytes.Bytes.new()
     }

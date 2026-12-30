@@ -426,14 +426,14 @@ pub fn fulfil_job(mut ctx: pulse.ctx.Ctx, id: u64, mut out: std.bytes.Bytes) nee
                 }
             }
         }
+        if deleted.len() > 0 {
+            ctx.prop_start()
+            ctx.prop_array(1 + deleted.len())
+            ctx.prop_bulk(b"DEL")
+            for k in deleted { ctx.prop_bulk(k.view_of()) }
+            pulse.cmd.emit_override(mut ctx)
+        }
         if ctx.db.active != home { let _ = ctx.db.use_db(home) }
-    }
-    if deleted.len() > 0 {
-        ctx.prop_start()
-        ctx.prop_array(1 + deleted.len())
-        ctx.prop_bulk(b"DEL")
-        for k in deleted { ctx.prop_bulk(k.view_of()) }
-        pulse.cmd.emit_override(mut ctx)
     }
     if first_error.len() > 0 {
         let b = std.bytes.Bytes.new()

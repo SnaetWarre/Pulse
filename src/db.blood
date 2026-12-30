@@ -252,6 +252,10 @@ pub struct Db {
     lfu_rng: u64 = 0x9e37_79b9_7f4a_7c15
     /// Whether changes are recorded in `journal`.
     pub journaling: bool = false
+    /// A replica hides expired keys without removing or logging them.
+    pub replica: bool = false
+    /// Counts how often the journal was emptied, so a reader knows where it is.
+    pub journal_epoch: u64 = 0
     /// The database that the last request of the log runs in.
     pub journal_db: u64 = 0
     /// About how much memory the keys and values of all databases take. A value that is a collection
@@ -470,7 +474,9 @@ pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
     let hash = hash_of(db, k)
     let flags = 0u8
     let used: Option<u32> = .None
-    if seek(db, k, hash) is .Some(i) && late(db, i) { drop_expired(mut db, k, i) }
+    if seek(db, k, hash) is .Some(i) && late(db, i) {
+        if db.replica { remove_at(mut db, i) } else { drop_expired(mut db, k, i) }
+    }
     if seek(db, k, hash) is .Some(i) {
         flags = db.entries[i].flags & KEY_NO_EVICT
         used = .Some(db.entries[i].access)
@@ -956,6 +962,7 @@ pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> {
     let .Some(i) = seek(db, k, hash_of(db, k)) else { return .None }
     let exp = db.entries[i].expire_ms
     if exp != 0 && now != 0 && exp <= now {
+        if db.replica { return .None }
         drop_expired(mut db, k, i)
         return .None
     }
@@ -1075,7 +1082,10 @@ pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let hash = hash_of(db, k)
     let found = seek(db, k, hash)
     if found is .Some(old) {
-        if late(db, old) { drop_expired(mut db, k, old); found = .None }
+        if late(db, old) {
+            if db.replica { remove_at(mut db, old) } else { drop_expired(mut db, k, old) }
+            found = .None
+        }
     }
     let .Some(i) = found else {
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
@@ -1544,7 +1554,7 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
 /// Looks at up to `budget` entries from `cursor` on, wrapping round, and removes and journals the
 /// expired ones. Returns how many it removed.
 pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
-    if db.volatile == 0 || now == 0 || budget == 0 { return 0 }
+    if db.replica || db.volatile == 0 || now == 0 || budget == 0 { return 0 }
     let n = db.entries.len()
     if n == 0 { return 0 }
     let limit = if budget < n { budget } else { n }
@@ -1780,6 +1790,7 @@ pub fn Db.expiring(db: Db) -> bool {
 /// ten times a second, and sooner when it returns true: then there was more to do than `budget`,
 /// the number of keys it may remove from each database.
 pub fn Db.tend(mut db: Db, now: i64, budget: u64) -> bool {
+    if db.replica { return false }
     let home = db.active
     let more = tend_active(mut db, now, budget)
     for n in 0..db.saved.len() {
@@ -2010,4 +2021,46 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
         db.entries[i].blob[pos] = db.entries[i].blob[pos] & (255u8 ^ mask)
     }
     BitResult { old, grown: byte >= old_len }
+}
+
+/// An empty keyspace that keeps the settings and accounting of `db`.
+pub fn Db.shell(db: Db) -> Db {
+    let out = Db.new(db.key)
+    out.databases = db.databases
+    out.journaling = db.journaling
+    out.journal_db = db.journal_db
+    out.journal_epoch = db.journal_epoch
+    out.other = db.other
+    out.hooked = db.hooked
+    out.tell_misses = db.tell_misses
+    out.tell_new = db.tell_new
+    out.replica = db.replica
+    out
+}
+
+/// Replaces the keys and values of `db` with those of `src`, keeping its settings.
+pub fn Db.adopt_data(mut db: Db, mut src: Db) {
+    db.active = src.active
+    db.clock = src.clock
+    db.at_ms = src.at_ms
+    db.entries = std.mem.take(mut src.entries)
+    db.slots = std.mem.take(mut src.slots)
+    db.next = std.mem.take(mut src.next)
+    db.volatile = src.volatile
+    db.cursor = src.cursor
+    db.sizes = std.mem.take(mut src.sizes)
+    db.waste = std.mem.take(mut src.waste)
+    db.due = std.mem.replace(mut src.due, Due {})
+    db.hash_heap = std.mem.take(mut src.hash_heap)
+    db.hash_seq = src.hash_seq
+    db.lists = std.mem.replace(mut src.lists, Pool<List> { at: [] })
+    db.hashes = std.mem.replace(mut src.hashes, Pool<Hash> { at: [] })
+    db.zsets = std.mem.replace(mut src.zsets, Pool<ZSet> { at: [] })
+    db.streams = std.mem.replace(mut src.streams, Pool<pulse.stream.Stream> { at: [] })
+    db.saved = std.mem.take(mut src.saved)
+    db.held = src.held
+    db.tables = src.tables
+    db.open_kind = src.open_kind
+    db.open_id = src.open_id
+    db.pending_expired = std.mem.take(mut src.pending_expired)
 }

@@ -21,6 +21,11 @@ pub layer NoChannels: pulse.net.Channels {
     fn local_port(_fd: i32) -> u16 { 0u16 }
 }
 
+/// No snapshot children in the model.
+pub layer NoSpawn: pulse.repl.Spawn {
+    fn snapshot(mut _ctx: pulse.ctx.Ctx, _path: str, _pack: bool, _sum: bool) -> Option<pulse.process.Child> { .None }
+}
+
 /// How the client's stream ends, after its INCRs.
 @derive(Copy, Eq, Hash)
 priv enum Tail { Plain, Quit, Bad }
@@ -285,7 +290,7 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(boo
     let expect = replies(w, s.tail)
     let n = s
     provide { FakeKernel } {
-        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars, NoChannels } {
+        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars, NoChannels, NoSpawn } {
             let made0 = s.made.to_u64()
             let c = conn_new(3)
             c.inbox.push_bytes(input[s.in_from.to_u64()..s.taken.to_u64()])

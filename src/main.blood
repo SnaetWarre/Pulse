@@ -63,7 +63,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Unix,
         .Run(given, lines) => {
             try {
                 let cfg = settle(given.clone(), lines)?
-                provide { pulse.process.Sys, pulse.ears.Host, pulse.net.Live } { pulse.server.run(cfg)? }
+                provide { pulse.process.Sys, pulse.ears.Host, pulse.net.Live, pulse.repl.SpawnLive } { pulse.server.run(cfg)? }
                 0
             } catch {
                 std.sys.IoError { path, kind } => {

@@ -197,6 +197,8 @@ pub fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64) {
     if c.spoiled { b.push_byte('d') }
     if c.no_evict { b.push_byte('e') }
     if c.no_touch { b.push_byte('T') }
+    if c.replica_link { b.push_byte('S') }
+    if c.master_link { b.push_byte('M') }
     if b.len() == from { b.push_byte('N') }
     b.push_str(" db="); b.push_u64(c.db)
     b.push_str(" sub="); b.push_u64(ctx.sub_count(slot, pulse.ctx.CHANNEL))
@@ -291,7 +293,11 @@ fn parse_type(s: [u8], mut out: std.bytes.Bytes) -> Option<ClientType> {
     .None
 }
 
-fn type_of(ctx: pulse.ctx.Ctx, slot: u64) -> ClientType { if ctx.is_subscriber(slot) { .Pubsub } else { .Normal } }
+fn type_of(ctx: pulse.ctx.Ctx, slot: u64) -> ClientType {
+    if ctx.clients[slot].master_link { return .Master }
+    if ctx.clients[slot].replica_link { return .Replica }
+    if ctx.is_subscriber(slot) { .Pubsub } else { .Normal }
+}
 
 fn client_list(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()

@@ -464,6 +464,18 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
         return .None
     }
+    if !ses.from_master {
+        let changes = writes(id) && id != pulse.table.C_PUBLISH && id != pulse.table.C_SPUBLISH || id == pulse.table.C_EXEC && ses.multi_writes
+        if changes && pulse.repl.is_replica_ro(ctx) {
+            return refuse(mut ctx, mut ses, mut out, id, "READONLY You can't write against a read only replica.")
+        }
+        if changes && pulse.repl.under_min_replicas(ctx) {
+            return refuse(mut ctx, mut ses, mut out, id, "NOREPLICAS Not enough good replicas to write.")
+        }
+        if pulse.repl.stale_denied(ctx, top) {
+            return refuse(mut ctx, mut ses, mut out, id, "MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.")
+        }
+    }
     // Nothing seems to change during a pause.
     if ctx.pause_until_ms == 0 && ctx.db.over() && !ctx.make_room(ses.id) && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
         return refuse(mut ctx, mut ses, mut out, id, "OOM command not allowed when used memory > 'maxmemory'.")
@@ -569,6 +581,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
         && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0 && !ctx.save.refusing
+        && ctx.repl.role == 0 && !ctx.repl.readonly && ctx.repl.min_replicas == 0
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:
@@ -609,6 +622,17 @@ fn resolve(p: pulse.resp.Parser, buf: [u8]) -> Option<u64> {
     let .Some(id) = pulse.table.lookup(p.arg(buf, 0)) else { return .None }
     if pulse.table.SUBS[id] != 0 && p.argc() >= 2 { return pulse.table.lookup_sub(id, p.arg(buf, 1)) }
     .Some(id)
+}
+
+/// Runs one command applied from the master's stream, with no client gates and no re-logging.
+pub fn apply_master(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) {
+    let .Some(id) = resolve(p, buf) else { return }
+    if !arity_ok(id, p.argc()) { return }
+    let logging = std.mem.replace(mut ctx.db.journaling, false)
+    ses.from_master = true
+    let _ = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+    ses.from_master = false
+    ctx.db.journaling = logging
 }
 
 /// Runs one queued command inside EXEC.
