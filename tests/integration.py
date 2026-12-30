@@ -1799,7 +1799,11 @@ def ways_in(ctx):
         path = os.path.join(home, "s")
         with open(path, "w") as f:
             f.write("left over")
-        ports = [free_port() for _ in range(3)]
+        ports = []
+        while len(ports) < 3:
+            port = free_port()
+            if port not in ports:
+                ports.append(port)
         got = []
 
         def tidy(x):
