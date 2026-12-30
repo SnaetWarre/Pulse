@@ -1193,7 +1193,7 @@ fn syncslots(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parse
         let dest_id = pulse.ctx.bytes_to_str(p.arg(buf, 4))
         let dest_epoch = (pulse.cmd.parse_int(p.arg(buf, 5)) ?? 0).to_u64()
         let .Some(dest_idx) = ctx.cluster.node_index(std.bytes.of_str(dest_id)) else { return reply_err(mut out, "ERR Unknown node") }
-        let deleted: Vec<Vec<u8>> = []
+        let keys: Vec<Vec<u8>> = []
         let home = ctx.db.active
         let _ = ctx.db.use_db(0)
         for r in ranges {
@@ -1202,16 +1202,18 @@ fn syncslots(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parse
                 let entries: Vec<u64> = []
                 ctx.db.slot_entries(s, 1_000_000u64, mut entries)
                 for idx in entries {
-                    if !ctx.db.entry_live(idx, now) { continue }
-                    let key = ctx.db.entry_key(idx).to_vec()
-                    if ctx.db.remove(key.view_of(), now) {
-                        ctx.changed(key.view_of())
-                        ctx.event(pulse.ctx.EV_GENERIC, "del", key.view_of())
-                        deleted.push(key)
-                    }
+                    if ctx.db.entry_live(idx, now) { keys.push(ctx.db.entry_key(idx).to_vec()) }
                 }
                 if s == r.1 || r.1 == 65535u16 { break }
                 s += 1
+            }
+        }
+        let deleted: Vec<Vec<u8>> = []
+        for key in keys {
+            if ctx.db.remove(key.view_of(), now) {
+                ctx.changed(key.view_of())
+                ctx.event(pulse.ctx.EV_GENERIC, "del", key.view_of())
+                deleted.push(key.clone())
             }
         }
         if ctx.db.active != home { let _ = ctx.db.use_db(home) }
@@ -1439,23 +1441,25 @@ pub fn fulfil_slot_import(mut ctx: pulse.ctx.Ctx, ranges: Vec<(u16, u16)>, task_
     // Remove any keys left in these slots by an interrupted earlier import.
     let home = ctx.db.active
     let _ = ctx.db.use_db(0)
-    let stale: Vec<Vec<u8>> = []
+    let old_keys: Vec<Vec<u8>> = []
     for r in ranges {
         let s = r.0
         loop {
             let entries: Vec<u64> = []
             ctx.db.slot_entries(s, 1_000_000u64, mut entries)
             for idx in entries {
-                if !ctx.db.entry_live(idx, now) { continue }
-                let key = ctx.db.entry_key(idx).to_vec()
-                if ctx.db.remove(key.view_of(), now) {
-                    ctx.changed(key.view_of())
-                    ctx.event(pulse.ctx.EV_GENERIC, "del", key.view_of())
-                    stale.push(key)
-                }
+                if ctx.db.entry_live(idx, now) { old_keys.push(ctx.db.entry_key(idx).to_vec()) }
             }
             if s == r.1 || r.1 == 65535u16 { break }
             s += 1
+        }
+    }
+    let stale: Vec<Vec<u8>> = []
+    for key in old_keys {
+        if ctx.db.remove(key.view_of(), now) {
+            ctx.changed(key.view_of())
+            ctx.event(pulse.ctx.EV_GENERIC, "del", key.view_of())
+            stale.push(key.clone())
         }
     }
     if stale.len() > 0 {

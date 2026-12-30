@@ -794,11 +794,11 @@ pub fn cleanup_stale_import(mut ctx: pulse.ctx.Ctx, now: i64) {
     for s in ctx.cluster.import_cleanup {
         let entries: Vec<u64> = []
         ctx.db.slot_entries(s, 1_000_000u64, mut entries)
+        let keys: Vec<Vec<u8>> = []
         for idx in entries {
-            if !ctx.db.entry_live(idx, now) { continue }
-            let key = ctx.db.entry_key(idx).to_vec()
-            let _ = ctx.db.remove(key.view_of(), now)
+            if ctx.db.entry_live(idx, now) { keys.push(ctx.db.entry_key(idx).to_vec()) }
         }
+        for key in keys { let _ = ctx.db.remove(key.view_of(), now) }
     }
     if ctx.db.active != home { let _ = ctx.db.use_db(home) }
     ctx.cluster.import_cleanup = []

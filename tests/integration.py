@@ -11478,7 +11478,7 @@ def cluster_slot_migration(ctx):
         _cluster2_wait_state(conns, "ok")
         import binascii
         def key_for(slot, prefix):
-            for j in range(20000):
+            for j in range(200000):
                 k = f"{prefix}{j}"
                 if (binascii.crc_hqx(k.encode(), 0) & 16383) == slot:
                     return k
@@ -11510,13 +11510,26 @@ def cluster_slot_migration(ctx):
                   (early, mig, asked_after, got_imported, moved, dest_val))
 
         assert conns[0].command("SET", k3, "v3")[0] == b"+OK\r\n"
+        moved_expected = [(k3, b"v3")]
+        for j in range(12):
+            k = key_for(200, f"m{j}x")
+            assert conns[0].command("SET", k, f"mv{j}")[0] == b"+OK\r\n"
+            moved_expected.append((k, f"mv{j}".encode()))
+        keep_expected = []
+        for j in range(12):
+            k = key_for(210, f"keep{j}x")
+            assert conns[0].command("SET", k, f"kv{j}")[0] == b"+OK\r\n"
+            keep_expected.append((k, f"kv{j}".encode()))
         task_raw, _ = conns[1].command("CLUSTER", "MIGRATION", "IMPORT", "200", "200")
         task = _cluster2_text(task_raw).decode("ascii", "replace")
         status_raw, _ = conns[1].command("CLUSTER", "MIGRATION", "STATUS", "ID", task)
         moved2 = conns[0].command("GET", k3)[0] == f"-MOVED 200 127.0.0.1:{cports[1]}\r\n".encode()
-        val2 = conns[1].command("GET", k3)[0] == reply_bulk(b"v3")
-        ctx.check("atomic", len(task) == 40 and b"completed" in status_raw and moved2 and val2,
-                  (task, status_raw[:200], moved2, val2))
+        val2 = all(conns[1].command("GET", k)[0] == reply_bulk(v)
+                   for k, v in moved_expected)
+        kept = all(conns[0].command("GET", k)[0] == reply_bulk(v)
+                   for k, v in keep_expected)
+        ctx.check("atomic", len(task) == 40 and b"completed" in status_raw and moved2 and val2 and kept,
+                  (task, status_raw[:200], moved2, val2, kept))
     finally:
         for c in conns:
             try: c.close()
