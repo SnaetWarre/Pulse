@@ -9,6 +9,10 @@ priv fn bad_is(buf: [u8], want: str) -> bool {
     }
 }
 
+priv fn bad_is2(mut p: Parser, buf: [u8], want: str) -> bool {
+    if p.next(buf) is .Bad(msg) { msg == want } else { false }
+}
+
 priv fn check_pipeline(src: [u8], cuts: [u64]) needs { std.test.Asserts } {
     let p = Parser.new()
     let buf = std.bytes.Bytes.with_capacity(src.len())
@@ -232,6 +236,11 @@ test "multibulk length boundaries" {
     assert p.next(b"*1048576\r\n") is .Need
     assert p.left == 1_048_576u64
     assert p.start == 0u64 && p.pos == 10u64
+    let big = Parser.new()
+    assert big.next(b"*2147483647\r\n") is .Need
+    assert big.left == 2_147_483_647u64
+    let over = Parser.new()
+    assert over.next(b"*2147483648\r\n") is .Bad(msg) && msg == "Protocol error: invalid multibulk length"
 }
 
 test "protocol errors" {
@@ -241,7 +250,7 @@ test "protocol errors" {
     assert bad_is(b"* 1\r\n", "Protocol error: invalid multibulk length")
     assert bad_is(b"*01\r\n", "Protocol error: invalid multibulk length")
     assert bad_is(b"*-0\r\n", "Protocol error: invalid multibulk length")
-    assert bad_is(b"*1048577\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*2147483648\r\n", "Protocol error: invalid multibulk length")
     assert bad_is(b"*99999999999999999999\r\n", "Protocol error: invalid multibulk length")
     assert bad_is(b"*-99999999999999999999\r\n", "Protocol error: invalid multibulk length")
 
@@ -252,7 +261,7 @@ test "protocol errors" {
     assert bad_is(b"*1\r\n$01\r\n", "Protocol error: invalid bulk length")
     assert bad_is(b"*1\r\n$-0\r\n", "Protocol error: invalid bulk length")
     assert bad_is(b"*1\r\n$-1\r\n", "Protocol error: invalid bulk length")
-    assert bad_is(b"*1\r\n$67108865\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$536870913\r\n", "Protocol error: invalid bulk length")
     assert bad_is(b"*1\r\n$99999999999999999999\r\n", "Protocol error: invalid bulk length")
 
     assert bad_is(b"*1\r\nx", "Protocol error: expected '$', got 'x'")
@@ -262,8 +271,6 @@ test "protocol errors" {
     assert bad_is(b"*1\r\n$4\r\nPINGXX", "Protocol error: expected CRLF after bulk")
     assert bad_is(b"*1\r\n$4\r\nPING\rX", "Protocol error: expected CRLF after bulk")
 
-    assert bad_is(b"*1\r\n$67108864\r\n", "Protocol error: request too large")
-    assert bad_is(b"*2\r\n$1\r\na\r\n$67108847\r\n", "Protocol error: request too large")
 
     let big_mbulk = std.bytes.Bytes.with_capacity(MAX_LINE + 8u64)
     big_mbulk.push_byte(42u8)
@@ -310,9 +317,38 @@ test "quotes in an inline request" {
     }
 }
 
-test "request size boundary" {
+test "request size follows proto-max-bulk-len, not a total limit" {
     let p = Parser.new()
     assert p.next(b"*1\r\n$67108847\r\n") is .Need
+    let at_max = Parser.new()
+    assert at_max.next(b"*1\r\n$536870912\r\n") is .Need
+    assert bad_is(b"*1\r\n$536870913\r\n", "Protocol error: invalid bulk length")
+
+    let small = Parser.new()
+    small.limit_bulk(1024u64)
+    assert bad_is2(mut small, b"*1\r\n$1025\r\n", "Protocol error: invalid bulk length")
+
+    // Two arguments each under `max_bulk` are fine even when the request is longer than it.
+    let body = std.bytes.Bytes.with_capacity(4096u64)
+    body.push_bytes(b"*3\r\n$3\r\nDEL\r\n$1024\r\n")
+    for _ in 0..1024u64 { body.push_byte(97u8) }
+    body.push_bytes(b"\r\n$1024\r\n")
+    for _ in 0..1024u64 { body.push_byte(98u8) }
+    body.push_bytes(b"\r\n")
+    let q = Parser.new()
+    q.limit_bulk(1024u64)
+    assert q.next(body.view_of()) is .Ready
+    assert q.argc() == 3u64
+    assert q.arg(body.view_of(), 2u64).len() == 1024u64
+}
+
+test "proto-max-bulk-len is checked before the guest limit" {
+    let p = Parser.new()
+    p.limit_bulk(1_048_576u64)
+    assert p.next_for(b"*2\r\n$3\r\nGET\r\n$2000000\r\n", true) is .Bad(msg) && msg == "Protocol error: invalid bulk length"
+    let q = Parser.new()
+    q.limit_bulk(1_048_576u64)
+    assert q.next_for(b"*2\r\n$3\r\nGET\r\n$20000\r\n", true) is .Bad(msg) && msg == "Protocol error: unauthenticated bulk length"
 }
 
 test "a client that has to log in can't announce much" {
@@ -401,6 +437,20 @@ test "seeded random garbage never traps" (seed: u64) {
         }
     }
     assert steps >= 64u64
+}
+
+test "input buffer stays below 4 GiB" {
+    assert buffer_fits(0u64, MAX_BUFFER - 1u64)
+    assert !buffer_fits(0u64, MAX_BUFFER)
+    assert !buffer_fits(MAX_BUFFER - 1u64, 1u64)
+}
+
+test "receive copy clips at the buffer limit" {
+    assert clip_read(0u64, 100u64, 1000u64) == 100u64
+    assert clip_read(900u64, 100u64, 1000u64) == 99u64
+    assert clip_read(999u64, 100u64, 1000u64) == 0u64
+    assert clip_read(0u64, 2000u64, 1000u64) == 999u64
+    assert clip_read(5u64, 0u64, 0u64) == 0u64
 }
 
 test "encoders" {

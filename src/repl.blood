@@ -1811,7 +1811,7 @@ const MASTER_BULK_MAX: u64 = 536_870_912;
 
 fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox: std.bytes.Bytes, now: i64) -> bool {
     let max_request: u64 = if ctx.max_bulk_len > MASTER_BULK_MAX { ctx.max_bulk_len } else { MASTER_BULK_MAX }
-    let parser = std.mem.replace(mut ctx.repl.link.parser, pulse.resp.Parser { max: max_request, max_args: pulse.resp.MAX_ARGS })
+    let parser = std.mem.replace(mut ctx.repl.link.parser, pulse.resp.Parser { max_bulk: max_request, max_args: pulse.resp.MAX_ARGS })
     let sink = std.bytes.Bytes.new()
     let keep = true
     loop {
