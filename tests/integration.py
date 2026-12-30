@@ -8843,17 +8843,11 @@ def tls_fork_children_quiet(ctx):
     expect_raw(tls, ("PING",), b"+PONG\r\n")
 
     def children():
-        out = []
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                fields = open(f"/proc/{entry}/stat").read().rsplit(")", 1)[1].split()
-                if int(fields[1]) == srv.proc.pid:
-                    out.append(int(entry))
-            except (OSError, ValueError, IndexError):
-                continue
-        return out
+        try:
+            with open(f"/proc/{srv.proc.pid}/task/{srv.proc.pid}/children") as f:
+                return [int(x) for x in f.read().split()]
+        except (OSError, ValueError):
+            return []
 
     def run_child(command, reply, check, key):
         stop = threading.Event()
