@@ -365,6 +365,10 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     for h in cfg.hosts { if hosts.len() > 0 { hosts.push_byte(32) }; hosts.push_str(h) }
     let _ = ctx.config_set(b"bind", hosts.to_str() ?? "")
     let _ = ctx.config_set(b"databases", "${cfg.databases}")
+    // As Redis does, a configured maxclients that the open-file limit can't hold is lowered to it.
+    if !pulse.config.max_clients_ok(ctx.config_u64(b"maxclients"), ctx.process.open_files) {
+        let _ = ctx.config_set(b"maxclients", pulse.num.format_u64(pulse.config.max_clients_for(ctx.process.open_files)))
+    }
     if cfg.aof is .Some(_) { let _ = ctx.config_set(b"appendonly", "yes") }
     pulse.save.configure(mut ctx)
     if (ctx.config_get(b"aclfile") ?? "").len > 0 {
