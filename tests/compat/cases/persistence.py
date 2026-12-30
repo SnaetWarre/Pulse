@@ -69,8 +69,8 @@ def _aof_restart_custom(worker):
             ct.close()
             cr.close()
         # Graceful stop: both persist their log before exiting.
-        tp.stop(timeout=3.0, graceful=True)
-        rp.stop(timeout=3.0, graceful=True)
+        tp.stop(timeout=3.0)
+        rp.stop(timeout=3.0)
         procs = []
         tp2 = start_target()
         procs.append(tp2)
@@ -143,11 +143,24 @@ def build():
         sleep_ms(350),
         cmd("BGSAVE", "BOGUS"),
         cmd("BGSAVE", "SCHEDULE", "extra"),
-        cmd("BGREWRITEAOF", cmp=shape(
-            "BGREWRITEAOF reply wording depends on rewrite scheduling state")),
-        sleep_ms(350),
         cmd("BGREWRITEAOF", "extra"),
+        cmd("MULTI"),
+        cmd("BGSAVE"),
+        cmd("BGSAVE", "SCHEDULE"),
+        cmd("SAVE"),
+        cmd("EXEC"),
+        cmd("DEBUG", "RELOAD", "BOGUS"),
+        cmd("SHUTDOWN", "ABORT"),
+        cmd("SHUTDOWN", "SAVE", "NOSAVE"),
+        cmd("SHUTDOWN", "NOW", "ABORT"),
         cmd("LASTSAVE", cmp=shape("LASTSAVE is a wall-clock timestamp")),
+    ]))
+
+    cases.append(C("rewrite", "bgrewriteaof", [
+        cmd("BGREWRITEAOF"),
+        sleep_ms(350),
+        cmd("BGREWRITEAOF"),
+        sleep_ms(350),
     ]))
 
     cases.append(C("backup-lifecycle", "backup|start", [

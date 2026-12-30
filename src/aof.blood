@@ -9,13 +9,17 @@ pub struct Corrupt {
 }
 
 /// An open, exclusively locked append-only file.
-pub linear struct Aof {
-    fd: std.os.Fd
+pub struct Aof {
+    fd: i32
     /// Whether bytes were written since the last sync.
     dirty: bool
     path: str = ""
     /// Offset where the next append writes.
     end: u64 = 0
+    /// How much came since the last step of `catch_up`.
+    fresh: u64 = 0
+    /// It is an ordinary file, which another one can replace.
+    whole: bool = false
 }
 
 const CHUNK: u64 = 1_048_576
@@ -28,45 +32,146 @@ priv fn named(e: std.sys.IoError, path: str) -> std.sys.IoError {
     e.with_path(path)
 }
 
-priv fn truncate_quiet(fd: std.os.Fd, len: u64) needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.truncate(fd, len)?
+priv fn truncate_quiet(raw: i32, len: u64) needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    let outcome: Option<std.sys.IoError> = try {
+        std.sys.Fs.truncate(f, len)?
+        .None
     } catch {
-        e => { let _ = e.kind }
+        e => .Some(e)
+    }
+    let _ = std.os.into_raw(move f)
+    let _ = outcome
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn read_at_raw(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let n: u64 = 0
+    let outcome: Option<std.sys.IoError> = try {
+        n = std.sys.Fs.read_at(f, at, len, mut into)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let _ = std.os.into_raw(move f)
+    match outcome {
+        .None => n,
+        .Some(e) => fail e,
     }
 }
 
-/// Reads every whole request into `db` and cuts off a crash tail at the end.
-priv fn replay(fd: std.os.Fd, path: str, mut db: pulse.db.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+priv fn write_at_raw(raw: i32, at: u64, data: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let n: u64 = 0
+    let outcome: Option<std.sys.IoError> = try {
+        n = std.sys.Fs.write_at(f, at, data)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let _ = std.os.into_raw(move f)
+    match outcome {
+        .None => n,
+        .Some(e) => fail e,
+    }
+}
+
+priv fn sync_raw(raw: i32, how: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let outcome: Option<std.sys.IoError> = try {
+        std.sys.Fs.sync(f, how)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let _ = std.os.into_raw(move f)
+    match outcome {
+        .None => {},
+        .Some(e) => fail e,
+    }
+}
+
+/// Where the new log is while it isn't complete.
+pub fn temp_of(path: str) -> str { "$path.rewrite" }
+/// Where the log goes when the Redis settings name it: `dir/appenddirname/appendfilename`.
+pub fn default_path(ctx: pulse.ctx.Ctx) -> str {
+    let dir = ctx.config_get(b"dir") ?? "."
+    let ad = ctx.config_get(b"appenddirname") ?? "appendonlydir"
+    let af = ctx.config_get(b"appendfilename") ?? "appendonly.aof"
+    if ad.len == 0 { "$dir/$af" } else { "$dir/$ad/$af" }
+}
+
+/// Makes the directory of `appendpath` when it is missing.
+pub fn ensure_dir(ctx: pulse.ctx.Ctx) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ctx.config_get(b"dir") ?? "."
+    let ad = ctx.config_get(b"appenddirname") ?? ""
+    if ad.len == 0 { return }
+    let path = "$dir/$ad"
+    try {
+        std.sys.Fs.create_dir_mode(path, 0o755)?
+    } catch {
+        e => if e.kind is .Exists {} else { fail e }
+    }
+}
+
+
+/// The permissions of the log, for the one that replaces it.
+pub fn mode_of(path: str) -> u32 needs { std.sys.Fs } {
+    let about = std.sys.Fs.stat(path) ?? return 0o600
+    about.mode.to_u32() & 0o777
+}
+
+/// Reads every whole request into `db` and cuts off a crash tail at the end. `settings` says up to
+/// which size values stay small.
+priv fn replay(fd: std.os.Fd, path: str, mut db: pulse.db.Db, settings: Vec<(str, str)>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, pulse.snapshot.Broken } {
     let ctx = pulse.cmd.lend(mut db, 0)
     defer pulse.cmd.give_back(mut ctx, mut db)
-    let blank = pulse.db.Db.new(ctx.db.key)
-    blank.databases = ctx.db.databases
-    blank.loaded_ms = ctx.db.loaded_ms
-    let (whole, dropped) = replay_into(fd, path, mut ctx, std.u64.MAX)?
-    if whole is .Some(at) {
-        // The last transaction has no end, so nothing of it may stay. That is rare enough to begin again.
-        ctx.db = move blank
-        ctx.scripts = pulse.script.Scripts {}
-        let (_, more) = replay_into(fd, path, mut ctx, at)?
-        dropped += more
-    }
+    for (name, value) in settings { if name.contains("-max-") { let _ = ctx.config_set(std.bytes.of_str(name), value) } }
+    let dropped = replay_into(fd, path, mut ctx)?
     ctx.db.journal_db = ctx.db.active
     dropped
 }
 
-/// Repeats what is in the first `most` bytes of the file. Returns where a transaction begins that has
-/// no end, and how many bytes after the last whole request were cut off.
-priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx, most: u64) -> (Option<u64>, u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
-    let multi: Option<u64> = .None
+/// Replays the requests of a transaction in `bytes`, which only complete ones receive.
+fn replay_tx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, bytes: [u8], at: u64) fails { Corrupt } {
+    let parser = pulse.resp.Parser { max: MAX_LOGGED, max_args: MAX_LOGGED }
+    let sink = std.bytes.Bytes.new()
+    loop {
+        match parser.next(bytes) {
+            .Ready => {
+                if !pulse.cmd.replay(mut ctx, mut ses, parser, bytes, mut sink) {
+                    fail Corrupt { at }
+                }
+                parser.finish()
+            }
+            .Need => {
+                if parser.start == bytes.len() { return }
+                fail Corrupt { at }
+            }
+            .Bad(_) | .Quoted => fail Corrupt { at },
+        }
+    }
+}
+
+priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, pulse.snapshot.Broken } {
     let ses = pulse.ctx.Session.new()
     let sink = std.bytes.Bytes.new()
     let parser = pulse.resp.Parser { max: MAX_LOGGED, max_args: MAX_LOGGED }
     let buf = std.bytes.Bytes.with_capacity(CHUNK)
-    let base: u64 = 0
-    let end: u64 = 0
+    // A transaction that a crash cut short is not applied at all.
+    let tx = std.bytes.Bytes.new()
+    let in_tx = false
+    let tx_at: u64 = 0
+    // A log that was rewritten starts with a snapshot, in which nothing has expired yet.
+    let head = std.bytes.Bytes.new()
+    let _ = try { std.sys.Fs.read_at(fd, 0, 5, mut head)? } catch { e => fail named(e, path) }
+    let base = if head.view_of().eq(b"REDIS") { pulse.snapshot.load_from(mut ctx, fd, path, 0, false)?.end } else { 0 }
+    let end = base
     let eof: bool = false
-    let size = try { std.sys.Fs.size(fd)? } catch { e => fail named(e, path) }
     loop {
         if buf.len() > 0 && parser.start < buf.len() && buf.view_of()[parser.start] != '*' {
             fail Corrupt { at: base + parser.start }
@@ -74,19 +179,29 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx, most: u64)
         match parser.next(buf.view_of()) {
             .Ready => {
                 let at: u64 = base + parser.start
-                if parser.start >= buf.len() || buf.view_of()[parser.start] != '*' {
+                let view = buf.view_of()
+                if parser.start >= view.len() || view[parser.start] != '*' {
                     fail Corrupt { at }
                 }
-                let good = if is_word(parser, buf.view_of(), "MULTI") {
-                    let first = multi is .None
-                    multi = .Some(at)
-                    first
-                } else if is_word(parser, buf.view_of(), "EXEC") {
-                    let open = multi is .Some(_)
-                    multi = .None
-                    open
-                } else { pulse.cmd.replay(mut ctx, mut ses, parser, buf.view_of(), mut sink) }
-                if !good { fail Corrupt { at } }
+                let name = parser.arg(view, 0)
+                let is_multi = pulse.cmd.name_is(name, "MULTI")
+                let is_exec = pulse.cmd.name_is(name, "EXEC")
+                if !in_tx && is_multi {
+                    in_tx = true
+                    tx_at = at
+                    tx.clear()
+                } else if in_tx && is_exec {
+                    replay_tx(mut ctx, mut ses, tx.view_of(), tx_at)?
+                    tx.clear()
+                    in_tx = false
+                } else if in_tx {
+                    if is_multi { fail Corrupt { at } }
+                    tx.push_bytes(view[parser.start..parser.pos])
+                } else if is_exec {
+                    fail Corrupt { at }
+                } else if !pulse.cmd.replay(mut ctx, mut ses, parser, view, mut sink) {
+                    fail Corrupt { at }
+                }
                 parser.finish()
             }
             .Bad(_) | .Quoted => {
@@ -97,9 +212,8 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx, most: u64)
                 buf.consume(gone)
                 base = base + gone
                 if eof {
-                    let start: u64 = base + parser.start
-                    let dropped: u64 = size - start
-                    if multi is .Some(_) { return (multi, 0) }
+                    let start: u64 = if in_tx { tx_at } else { base + parser.start }
+                    let dropped: u64 = end - start
                     if dropped > 0 {
                         try {
                             std.sys.Fs.truncate(fd, start)?
@@ -112,10 +226,10 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx, most: u64)
                             e => fail named(e, path)
                         }
                     }
-                    return (.None, dropped)
+                    return dropped
                 }
                 let n: u64 = try {
-                    if end >= most { 0 } else { std.sys.Fs.read_at(fd, end, pulse.cmd.least(CHUNK, most - end), mut buf)? }
+                    std.sys.Fs.read_at(fd, end, CHUNK, mut buf)?
                 } catch {
                     e => fail named(e, path)
                 }
@@ -126,12 +240,9 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx, most: u64)
     }
 }
 
-/// Whether a request is this word and nothing else.
-priv fn is_word(p: pulse.resp.Parser, buf: [u8], word: str) -> bool { p.argc() == 1 && pulse.cmd.name_is(p.arg(buf, 0), word) }
-
 /// Opens (or creates) and locks the file at `path`, then replays it into `db`. A request cut short at
 /// the end, as a crash leaves, is cut off the file; its size in bytes is returned beside the handle.
-pub fn Aof.open(path: str, mut db: pulse.db.Db) -> (Aof, u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+pub fn Aof.open(path: str, mut db: pulse.db.Db, settings: Vec<(str, str)> = []) -> (Aof, u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, pulse.snapshot.Broken } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
     errdefer std.sys.Fs.close_quiet(move fd)
     try {
@@ -153,13 +264,32 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db) -> (Aof, u64) needs { std.sys.Fs
             e => if e.kind is .Denied {} else { fail named(e, path) }
         }
     }
-    let dropped: u64 = replay(fd, path, mut db)?
+    // What a crash left of a rewrite.
+    std.sys.Fs.remove(temp_of(path)) ?? ()
+    let dropped: u64 = replay(fd, path, mut db, settings)?
     let end: u64 = try {
         std.sys.Fs.size(fd)?
     } catch {
         e => fail named(e, path)
     }
-    (Aof { fd: move fd, dirty: false, path: path.clone(), end: end }, dropped)
+    let about = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail named(e, path) }
+    // A rewrite puts a new file in the place of this one, not of a link to it.
+    (Aof { fd: std.os.into_raw(move fd), dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, whole: about.kind is .File }, dropped)
+}
+
+/// Opens an existing log for appending, without replaying it.
+pub fn Aof.attach(path: str) -> Aof needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    } catch {
+        e => fail named(e, path)
+    }
+    let end: u64 = try { std.sys.Fs.size(fd)? } catch { e => fail named(e, path) }
+    let about = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail named(e, path) }
+    let raw = std.os.into_raw(move fd)
+    Aof { fd: raw, dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, whole: about.kind is .File }
 }
 
 /// Writes `db.journal` to the end of the file and clears it. Call it before sending the replies the
@@ -169,7 +299,7 @@ pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { 
     if n == 0 { return }
     let at: u64 = a.end
     let written: u64 = try {
-        std.sys.Fs.write_at(a.fd, at, db.journal.view_of())?
+        write_at_raw(a.fd, at, db.journal.view_of())?
     } catch {
         e => {
             truncate_quiet(a.fd, at)
@@ -177,6 +307,7 @@ pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { 
         }
     }
     a.end = at + written
+    a.fresh += written
     a.dirty = true
     let keep: bool = db.journal.cap() > JOURNAL_CAP
     db.journal.clear()
@@ -189,14 +320,64 @@ pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { 
 pub fn Aof.sync(mut a: Aof) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !a.dirty { return }
     try {
-        std.sys.Fs.sync(a.fd, .Ordered)?
+        sync_raw(a.fd, .Stable)?
     } catch {
         e => fail named(e, a.path)
     }
     a.dirty = false
 }
 
+/// Adds to the new log what the old one has from `from` on, or a part of it when that is much. `to` is
+/// where the new log ends, 0 to ask. Returns both for the next step, or nothing when the new log was
+/// complete and took the place of the old one. If this fails, the old one is as it was.
+pub fn Aof.catch_up(mut a: Aof, from: u64, to: u64) -> Option<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = temp_of(a.path)
+    let fd = std.sys.Fs.open(temp, .ReadWrite)?
+    let (done, at) = try { a.copy_part(fd, from, to)? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail named(e, temp)
+        }
+    }
+    if done < a.end {
+        std.sys.Fs.close_quiet(move fd)
+        return .Some((done, at))
+    }
+    let old = std.mem.replace(mut a.fd, std.os.into_raw(move fd))
+    close_raw(old)
+    a.end = at
+    a.dirty = false
+    pulse.snapshot.sync_dir(a.path)?
+    .None
+}
+
+/// Does a step of `catch_up` with `fd`, the new log. After the last one that has the name of the log.
+priv fn Aof.copy_part(mut a: Aof, fd: std.os.Fd, from: u64, to: u64) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = if to == 0 { std.sys.Fs.size(fd)? } else { to }
+    let done = from
+    if from < a.end {
+        // More than came in the meantime, or it would never end.
+        let part = std.bytes.Bytes.new()
+        done += read_at_raw(a.fd, from, pulse.cmd.least(a.end - from, CHUNK + a.fresh * 2), mut part)?
+        at += std.sys.Fs.write_at(fd, at, part.view_of())?
+    }
+    a.fresh = 0
+    if done == a.end {
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        std.sys.Fs.rename(temp_of(a.path), a.path)?
+    }
+    (done, at)
+}
+
+/// Puts all keys into the log, in the place of what it has.
+pub fn Aof.rewrite(mut a: Aof, mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
+    let style = pulse.snapshot.Style.of(ctx, true)
+    pulse.snapshot.write_file(mut ctx, temp_of(a.path), style, mode_of(a.path))?
+    let _ = a.catch_up(a.end, 0)?
+    ctx.db.journal_db = std.u64.MAX
+}
+
 pub fn Aof.close(move a: Aof) needs { std.sys.Fs } {
-    let Aof { fd, dirty: _, path: _, end: _ } = move a
-    std.sys.Fs.close_quiet(move fd)
+    close_raw(a.fd)
 }

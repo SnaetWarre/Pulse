@@ -2,7 +2,7 @@
 /// clock. Every `now` is wall-clock milliseconds, and `now == 0` means nothing expires (AOF replay).
 namespace pulse.db
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Variants)
 pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Array, Json }
 
 /// A list. `big` reports whether the raw item bytes no longer fit one compact listpack.
@@ -686,42 +686,6 @@ priv fn journal_select(mut db: Db) {
     pulse.resp.array(mut db.journal, 2)
     pulse.resp.bulk(mut db.journal, "SELECT")
     pulse.resp.bulk(mut db.journal, n.view_of())
-}
-
-/// Makes what is in the journal from `mark` on one transaction, so that it is loaded whole or not at
-/// all. A single request is that already.
-pub fn Db.journal_group(mut db: Db, mark: u64) {
-    let all: [u8] = db.journal.view_of()
-    let at = mark
-    let n: u64 = 0
-    while at < all.len() && n < 2 {
-        // Every request here is an array of strings.
-        let left = 1 + 2 * header(all, mut at)
-        if !all[at..all.len()].starts_with(b"$6\r\nSELECT\r\n") { n += 1 }
-        while left > 1 {
-            let size = header(all, mut at)
-            at += size + 2
-            left -= 2
-        }
-    }
-    if n < 2 { return }
-    let tail = db.journal.view_of()[mark..db.journal.len()].to_vec()
-    db.journal.truncate(mark)
-    db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
-    db.journal.push_bytes(tail)
-    db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
-}
-
-/// The number in the line at `at`, which moves on to the next one.
-priv fn header(all: [u8], mut at: u64) -> u64 {
-    let n: u64 = 0
-    at += 1
-    while all[at] != '\r' {
-        if all[at] >= '0' && all[at] <= '9' { n = n * 10 + (all[at] - '0').to_u64() }
-        at += 1
-    }
-    at += 2
-    n
 }
 
 /// Appends `DEL k` to the journal when journaling is on.
@@ -1434,6 +1398,37 @@ pub fn Db.entry_key(db: Db, i: u64) -> [u8] from { db } {
 
 /// The value kind of entry `i`.
 pub fn Db.entry_kind(db: Db, i: u64) -> Kind { db.entries[i].kind }
+
+/// The place of entry `i`'s value in the pool of its type.
+pub fn Db.entry_id(db: Db, i: u64) -> u32 { db.entries[i].id }
+
+/// The value of entry `i`, which must be a string.
+pub fn Db.entry_text(db: Db, i: u64) -> [u8] from { db } { text(db, i) }
+
+/// When entry `i` expires, 0 for never.
+pub fn Db.entry_expiry(db: Db, i: u64) -> i64 { db.entries[i].expire_ms }
+
+/// How many seconds ago entry `i` was used, or how often under an LFU policy.
+pub fn Db.entry_access(db: Db, i: u64) -> u64 {
+    if db.lfu { lfu_count(db, i).to_u64() } else { db.clock.saturating_sub(db.entries[i].access).to_u64() * 1024 / 1000 }
+}
+
+/// Makes room for `n` keys in the active database, which must be empty.
+pub fn Db.reserve(mut db: Db, n: u64) {
+    if db.entries.len() > 0 || n < GROW_AT_ONCE { return }
+    // A damaged RDB names a huge count without the keys; never take more memory than this for it.
+    // Real keys grow the tables as they arrive.
+    let want = if n > 65_536u64 { 65_536u64 } else { n }
+    let before = table_size(db)
+    let cap: u64 = 8
+    while want >= cap / 4 * 3 { cap *= 2 }
+    db.slots = Vec.filled(cap, 0)
+    db.next = Next {}
+    db.entries.reserve(want)
+    let after = table_size(db)
+    db.held = db.held + after - before
+    db.tables = db.tables + after - before
+}
 
 /// The metadata flags of entry `i`.
 pub fn Db.flags_of_entry(db: Db, i: u64) -> u8 { db.entries[i].flags & KEY_NO_EVICT }

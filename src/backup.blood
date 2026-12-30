@@ -1,0 +1,625 @@
+/// Online backups: `BACKUP START`, `BACKUP SEAL`, and the files that hold a point-in-time snapshot
+/// followed by every change made after it.
+namespace pulse.backup
+
+@derive(Copy, Eq)
+enum Phase { Idle, Pending, Snapshotting, Incrementing, Sealed, Failed }
+
+struct Work {
+    child: pulse.process.Child
+    temp: str
+}
+
+pub struct State {
+    phase: Phase = .Idle
+    pub error: str = ""
+    pub start_ms: i64 = 0
+    pub end_ms: i64 = 0
+    seq: u64 = 0
+    next_seq: u64 = 0
+    incr_fd: i32 = -1
+    incr_end: u64 = 0
+    incr_cmds: u64 = 0
+    journal_from: u64 = 0
+    own_journal: bool = false
+    ttl_secs: u64 = 0
+    base_path: str = ""
+    incr_path: str = ""
+    manifest_path: str = ""
+    base_temp: str = ""
+    incr_temp: str = ""
+    manifest_temp: str = ""
+    child: Option<Work> = .None
+}
+
+pub fn State.in_progress(s: State) -> bool {
+    s.phase is .Pending || s.phase is .Snapshotting || s.phase is .Incrementing
+}
+
+pub fn State.capturing(s: State) -> bool {
+    (s.phase is .Snapshotting || s.phase is .Incrementing) && s.incr_fd >= 0
+}
+
+pub fn State.busy(s: State) -> bool {
+    s.phase is .Pending || s.phase is .Snapshotting || s.phase is .Sealed && s.ttl_secs > 0
+}
+
+pub fn State.name(s: State) -> str {
+    match s.phase {
+        .Idle => "idle",
+        .Pending => "pending",
+        .Snapshotting => "snapshotting",
+        .Incrementing => "incrementing",
+        .Sealed => "sealed",
+        .Failed => "failed",
+    }
+}
+
+pub fn State.listed(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.phase is .Incrementing && s.base_path.len > 0 { out.push(s.base_path.clone()) }
+    if s.phase is .Sealed {
+        if s.base_path.len > 0 { out.push(s.base_path.clone()) }
+        if s.incr_path.len > 0 { out.push(s.incr_path.clone()) }
+        if s.manifest_path.len > 0 { out.push(s.manifest_path.clone()) }
+    }
+    out
+}
+
+/// Makes the backup state if this server has not had a BACKUP command yet.
+pub fn ensure(mut ctx: pulse.ctx.Ctx) {
+    if ctx.backup.len() == 0 { ctx.backup.push(State {}) }
+}
+
+pub fn busy(ctx: pulse.ctx.Ctx) -> bool { ctx.backup.len() > 0 && ctx.backup[0].busy() }
+pub fn capturing(ctx: pulse.ctx.Ctx) -> bool { ctx.backup.len() > 0 && ctx.backup[0].capturing() }
+pub fn in_progress(ctx: pulse.ctx.Ctx) -> bool { ctx.backup.len() > 0 && ctx.backup[0].in_progress() }
+pub fn adopt_journal(mut ctx: pulse.ctx.Ctx) { if ctx.backup.len() > 0 { ctx.backup[0].own_journal = true } }
+
+// ---------------------------------------------------------------------------
+// Small file helpers
+
+fn close_raw(raw: i32) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+fn write_all_raw(raw: i32, at: u64, data: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let total: u64 = data.len()
+    let done: u64 = 0
+    let outcome: Option<std.sys.IoError> = try {
+        while done < total {
+            done += std.sys.Fs.write_at(f, at.saturating_add(done), data[done..total])?
+        }
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let _ = std.os.into_raw(move f)
+    match outcome {
+        .None => done,
+        .Some(e) => fail e,
+    }
+}
+
+fn sync_raw(raw: i32, how: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let outcome: Option<std.sys.IoError> = try {
+        std.sys.Fs.sync(f, how)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let _ = std.os.into_raw(move f)
+    match outcome {
+        .None => {},
+        .Some(e) => fail e,
+    }
+}
+
+fn open_new_raw(path: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    pulse.snapshot.remove_regular(path)
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { e => fail e.with_path(path) }
+    std.os.into_raw(move fd)
+}
+
+fn put_text(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    pulse.snapshot.remove_regular(path)
+    let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch { e => fail e.with_path(path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => fail e.with_path(path)
+    }
+}
+
+fn backup_dir(ctx: pulse.ctx.Ctx) -> str {
+    let dir = ctx.config_get(b"dir") ?? "."
+    let name = ctx.config_get(b"backupdirname") ?? "backupdir"
+    pulse.config.absolute(name, dir)
+}
+
+fn base_named(ctx: pulse.ctx.Ctx, seq: u64) -> str {
+    "${ctx.config_get(b"appendfilename") ?? "appendonly.aof"}.$seq.base.rdb"
+}
+
+fn incr_named(ctx: pulse.ctx.Ctx, seq: u64) -> str {
+    "${ctx.config_get(b"appendfilename") ?? "appendonly.aof"}.$seq.incr.aof"
+}
+
+fn manifest_named(ctx: pulse.ctx.Ctx) -> str {
+    "${ctx.config_get(b"appendfilename") ?? "appendonly.aof"}.manifest"
+}
+
+fn ends_with(text: str, suffix: str) -> bool {
+    if suffix.len > text.len { return false }
+    text[text.len - suffix.len..text.len] == suffix
+}
+
+fn all_digits(text: str) -> bool {
+    if text.len == 0 { return false }
+    for i in 0..text.len {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// The part after `appendfilename.`, when `name` has that own prefix.
+fn after_append(ctx: pulse.ctx.Ctx, name: str) -> Option<str> {
+    let af = ctx.config_get(b"appendfilename") ?? "appendonly.aof"
+    let prefix = "$af."
+    if !name.starts_with(prefix) { return .None }
+    .Some(name[prefix.len..name.len].clone())
+}
+
+/// A final file of a backup Pulse made.
+fn is_backup_file(ctx: pulse.ctx.Ctx, name: str) -> bool {
+    let af = ctx.config_get(b"appendfilename") ?? "appendonly.aof"
+    if name == "$af.manifest" { return true }
+    let .Some(rest) = after_append(ctx, name) else { return false }
+    for suffix in [".base.rdb", ".incr.aof"] {
+        if ends_with(rest, suffix) && all_digits(rest[0..rest.len - suffix.len]) { return true }
+    }
+    false
+}
+
+/// A temporary file that building a backup makes and removes.
+fn is_backup_temp(ctx: pulse.ctx.Ctx, name: str) -> bool {
+    let af = ctx.config_get(b"appendfilename") ?? "appendonly.aof"
+    if name == "$af.manifest.tmp" { return true }
+    let .Some(rest) = after_append(ctx, name) else { return false }
+    for suffix in [".base.rdb.tmp", ".incr.aof.tmp"] {
+        if ends_with(rest, suffix) && all_digits(rest[0..rest.len - suffix.len]) { return true }
+    }
+    false
+}
+
+fn dir_is_real(ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
+    let about = try { std.sys.Fs.lstat(backup_dir(ctx))? } catch { std.sys.IoError { .. } => return false }
+    about.kind is .Dir
+}
+
+/// Removes only regular files with the names Pulse gives its own backup files.
+fn clear_dir(ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    if !dir_is_real(ctx) { return }
+    let path = backup_dir(ctx)
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) ?? return
+    for e in entries {
+        if is_backup_file(ctx, e.name) || is_backup_temp(ctx, e.name) { pulse.snapshot.remove_regular("$path/${e.name}") }
+    }
+}
+
+/// Removes only stale temporary files made by a backup, leaving final files and anything else.
+fn clear_temps(ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    if !dir_is_real(ctx) { return }
+    let path = backup_dir(ctx)
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) ?? return
+    for e in entries { if is_backup_temp(ctx, e.name) { pulse.snapshot.remove_regular("$path/${e.name}") } }
+}
+
+fn close_incr(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    if ctx.backup[0].incr_fd >= 0 {
+        close_raw(ctx.backup[0].incr_fd)
+        ctx.backup[0].incr_fd = -1
+    }
+}
+
+fn stop_child(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys } {
+    let took = std.mem.take(mut ctx.backup[0].child)
+    if took is .Some(w) { w.child.stop() }
+}
+
+fn release_journal(mut ctx: pulse.ctx.Ctx) {
+    if ctx.backup[0].own_journal && ctx.aof.is_none() {
+        ctx.db.journaling = false
+        ctx.db.journal.clear()
+    }
+    ctx.backup[0].own_journal = false
+    ctx.backup[0].journal_from = 0
+}
+
+fn forget(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
+    stop_child(mut ctx)
+    close_incr(mut ctx)
+    clear_dir(ctx)
+    release_journal(mut ctx)
+    ctx.backup[0].phase = .Idle
+    ctx.backup[0].error = ""
+    ctx.backup[0].start_ms = 0
+    ctx.backup[0].end_ms = 0
+    ctx.backup[0].seq = 0
+    ctx.backup[0].ttl_secs = 0
+    ctx.backup[0].base_path = ""
+    ctx.backup[0].incr_path = ""
+    ctx.backup[0].manifest_path = ""
+    ctx.backup[0].base_temp = ""
+    ctx.backup[0].incr_temp = ""
+    ctx.backup[0].manifest_temp = ""
+    ctx.backup[0].incr_end = 0
+    ctx.backup[0].incr_cmds = 0
+}
+
+fn count_commands(bytes: [u8]) -> u64 {
+    let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
+    let n: u64 = 0
+    loop {
+        match parser.next(bytes) {
+            .Ready => {
+                if !pulse.cmd.name_is(parser.arg(bytes, 0), "SELECT") { n += 1 }
+                parser.finish()
+            }
+            _ => break,
+        }
+    }
+    n
+}
+
+fn append_incr(mut ctx: pulse.ctx.Ctx, data: [u8]) needs { std.sys.Fs } {
+    if ctx.backup[0].incr_fd < 0 || data.len() == 0 { return }
+    let outcome: Option<std.sys.IoError> = try {
+        let _ = write_all_raw(ctx.backup[0].incr_fd, ctx.backup[0].incr_end, data)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match outcome {
+        .None => {
+            ctx.backup[0].incr_end = ctx.backup[0].incr_end.saturating_add(data.len())
+            ctx.backup[0].incr_cmds = ctx.backup[0].incr_cmds.saturating_add(count_commands(data))
+        },
+        .Some(e) => {
+            close_incr(mut ctx)
+            ctx.backup[0].phase = .Failed
+            ctx.backup[0].error = "can't write the backup increment: ${pulse.save.io_reason(e.kind)}"
+            ctx.backup[0].end_ms = 0
+            if ctx.aof.is_none() { ctx.db.journaling = false }
+            ctx.backup[0].own_journal = false
+        },
+    }
+}
+
+/// Copies the unflushed journal to the backup increment. Called before the journal is appended or
+/// cleared, and before a backup is sealed.
+pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    if ctx.backup.len() == 0 || !ctx.backup[0].capturing() { return }
+    let len = ctx.db.journal.len()
+    if len < ctx.backup[0].journal_from { ctx.backup[0].journal_from = 0 }
+    if len <= ctx.backup[0].journal_from { return }
+    let bytes = ctx.db.journal.view_of()[ctx.backup[0].journal_from..len].to_vec()
+    ctx.backup[0].journal_from = len
+    append_incr(mut ctx, bytes.view_of())
+    if ctx.aof.is_none() { ctx.db.journal.clear() }
+}
+
+// ---------------------------------------------------------------------------
+// Starting, sealing, aborting and cleaning up
+
+fn begin_snapshot(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    let seq: u64 = if ctx.aof_on {
+        let n = if ctx.backup[0].next_seq < 2 { 2u64 } else { ctx.backup[0].next_seq }
+        ctx.backup[0].next_seq = n.saturating_add(1)
+        n
+    } else { 1 }
+    let dirpath = backup_dir(ctx)
+    let bn = base_named(ctx, seq)
+    let inn = incr_named(ctx, seq)
+    let mn = manifest_named(ctx)
+    let base_path = "$dirpath/$bn"
+    let incr_path = "$dirpath/$inn"
+    let manifest_path = "$dirpath/$mn"
+    let base_temp = "$base_path.tmp"
+    let incr_temp = "$incr_path.tmp"
+    let manifest_temp = "$manifest_path.tmp"
+    pulse.snapshot.remove_regular(base_temp)
+    pulse.snapshot.remove_regular(incr_temp)
+    pulse.snapshot.remove_regular(manifest_temp)
+    let top: i32 = 1024
+    for c in ctx.clients { if c.fd >= top { top = c.fd + 1 } }
+    let side = pulse.process.split(top)
+    if side is .Child(pipe) {
+        let style = pulse.snapshot.Style.of(ctx, true)
+        style.pipe = pipe
+        style.parent = ctx.process.id
+        let ok = try { pulse.snapshot.write_file(mut ctx, base_temp, style)?; true } catch { std.sys.IoError { .. } => false }
+        pulse.process.leave(ok)
+    }
+    if side is .Failed { return .Some("can't fork to create the base snapshot") }
+    let .Parent(child) = side else { return .Some("can't fork to create the base snapshot") }
+    let raw: i32 = try { open_new_raw(incr_temp)? } catch {
+        e => {
+            child.stop()
+            pulse.snapshot.remove_regular(base_temp)
+            return .Some("can't create the backup increment: ${pulse.save.io_reason(e.kind)}")
+        }
+    }
+    ctx.backup[0].phase = .Snapshotting
+    ctx.backup[0].error = ""
+    ctx.backup[0].start_ms = ctx.now_ms
+    ctx.backup[0].end_ms = 0
+    ctx.backup[0].seq = seq
+    ctx.backup[0].incr_fd = raw
+    ctx.backup[0].incr_end = 0
+    ctx.backup[0].incr_cmds = 0
+    ctx.backup[0].ttl_secs = 0
+    ctx.backup[0].base_path = base_path
+    ctx.backup[0].incr_path = incr_path
+    ctx.backup[0].manifest_path = manifest_path
+    ctx.backup[0].base_temp = base_temp.clone()
+    ctx.backup[0].incr_temp = incr_temp
+    ctx.backup[0].manifest_temp = manifest_temp
+    ctx.backup[0].child = .Some(Work { child, temp: base_temp })
+    if !ctx.db.journaling {
+        ctx.db.journaling = true
+        ctx.backup[0].own_journal = true
+    }
+    ctx.db.journal_db = std.u64.MAX
+    ctx.backup[0].journal_from = ctx.db.journal.len()
+    .None
+}
+
+fn clear_run(mut ctx: pulse.ctx.Ctx) {
+    ctx.backup[0].error = ""
+    ctx.backup[0].start_ms = 0
+    ctx.backup[0].end_ms = 0
+    ctx.backup[0].seq = 0
+    ctx.backup[0].ttl_secs = 0
+    ctx.backup[0].base_path = ""
+    ctx.backup[0].incr_path = ""
+    ctx.backup[0].manifest_path = ""
+    ctx.backup[0].base_temp = ""
+    ctx.backup[0].incr_temp = ""
+    ctx.backup[0].manifest_temp = ""
+    ctx.backup[0].incr_end = 0
+    ctx.backup[0].incr_cmds = 0
+    ctx.backup[0].journal_from = 0
+}
+
+pub fn start(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    ensure(mut ctx)
+    if ctx.backup[0].in_progress() { return .Some("ERR A backup is already in progress, ABORT it first") }
+    if ctx.backup[0].phase is .Sealed { return .Some("ERR A sealed backup exists, CLEANUP it first") }
+    let bakname = ctx.config_get(b"backupdirname") ?? "backupdir"
+    let dirpath = backup_dir(ctx)
+    let found = false
+    let is_dir = false
+    try {
+        let about = std.sys.Fs.stat(dirpath)?
+        found = true
+        is_dir = about.kind is .Dir
+    } catch {
+        e => {
+            if e.kind is .NotFound { found = false } else { return .Some("ERR Can't create backup directory $bakname: ${pulse.save.io_reason(e.kind)}") }
+        }
+    }
+    if found && !is_dir { return .Some("ERR Can't create backup directory $bakname: Not a directory") }
+    if !found {
+        try {
+            std.sys.Fs.create_dir_mode(dirpath, 0o755)?
+        } catch {
+            e => return .Some("ERR Can't create backup directory $bakname: ${pulse.save.io_reason(e.kind)}")
+        }
+    } else {
+        clear_temps(ctx)
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dirpath) ?? []
+        if entries.len() > 0 { return .Some("ERR Backup directory $bakname is not empty, CLEANUP it first") }
+    }
+    clear_run(mut ctx)
+    if ctx.save.running(.Save) || ctx.save.running(.Rewrite) {
+        ctx.backup[0].phase = .Pending
+        return .None
+    }
+    ctx.backup[0].phase = .Idle
+    match begin_snapshot(mut ctx) {
+        .None => .None,
+        .Some(why) => {
+            ctx.backup[0].phase = .Failed
+            ctx.backup[0].error = why.clone()
+            .Some("ERR Can't start backup: $why")
+        },
+    }
+}
+
+pub fn seal(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.process.Sys } {
+    ensure(mut ctx)
+    if !(ctx.backup[0].phase is .Incrementing) { return .Some("ERR No backup ready to seal (must be in the incrementing state)") }
+    tap(mut ctx)
+    if ctx.backup[0].incr_fd < 0 {
+        ctx.backup[0].phase = .Failed
+        ctx.backup[0].error = "the backup increment is not open"
+        ctx.backup[0].end_ms = 0
+        return .Some("ERR The backup increment is not open")
+    }
+    let outcome: Option<std.sys.IoError> = try {
+        sync_raw(ctx.backup[0].incr_fd, .Stable)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    close_incr(mut ctx)
+    if outcome is .Some(e) {
+        ctx.backup[0].phase = .Failed
+        ctx.backup[0].error = "can't sync the backup increment: ${pulse.save.io_reason(e.kind)}"
+        ctx.backup[0].end_ms = 0
+        release_journal(mut ctx)
+        return .Some("ERR Can't sync backup increment: ${pulse.save.io_reason(e.kind)}")
+    }
+    try {
+        std.sys.Fs.rename(ctx.backup[0].incr_temp, ctx.backup[0].incr_path)?
+        pulse.snapshot.sync_dir(ctx.backup[0].incr_path)?
+    } catch {
+        e => {
+            ctx.backup[0].phase = .Failed
+            ctx.backup[0].error = "can't pin the backup increment: ${pulse.save.io_reason(e.kind)}"
+            ctx.backup[0].end_ms = 0
+            release_journal(mut ctx)
+            return .Some("ERR Can't pin backup increment: ${pulse.save.io_reason(e.kind)}")
+        }
+    }
+    let seq = ctx.backup[0].seq
+    let manifest = "file ${base_named(ctx, seq)} seq $seq type b\nfile ${incr_named(ctx, seq)} seq $seq type i startoffset 0 endoffset ${ctx.backup[0].incr_cmds}\n"
+    let manifest_temp = ctx.backup[0].manifest_temp.clone()
+    try {
+        put_text(manifest_temp, std.bytes.of_str(manifest))?
+        std.sys.Fs.rename(manifest_temp, ctx.backup[0].manifest_path)?
+        pulse.snapshot.sync_dir(ctx.backup[0].manifest_path)?
+    } catch {
+        e => {
+            pulse.snapshot.remove_regular(manifest_temp)
+            ctx.backup[0].phase = .Failed
+            ctx.backup[0].error = "can't write the backup manifest: ${pulse.save.io_reason(e.kind)}"
+            ctx.backup[0].end_ms = 0
+            release_journal(mut ctx)
+            return .Some("ERR Can't write backup manifest: ${pulse.save.io_reason(e.kind)}")
+        }
+    }
+    ctx.backup[0].phase = .Sealed
+    ctx.backup[0].error = ""
+    ctx.backup[0].end_ms = ctx.now_ms
+    ctx.backup[0].ttl_secs = ctx.config_u64(b"backup-sealed-ttl")
+    ctx.backup[0].incr_temp = ""
+    ctx.backup[0].base_temp = ""
+    ctx.backup[0].manifest_temp = ""
+    release_journal(mut ctx)
+    ctx.backup[0].journal_from = 0
+    .None
+}
+
+pub fn abort(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.process.Sys } {
+    ensure(mut ctx)
+    if !ctx.backup[0].in_progress() { return .Some("ERR No backup in progress") }
+    stop_child(mut ctx)
+    close_incr(mut ctx)
+    clear_dir(ctx)
+    release_journal(mut ctx)
+    ctx.backup[0].phase = .Failed
+    ctx.backup[0].error = "aborted by user"
+    ctx.backup[0].end_ms = 0
+    ctx.backup[0].ttl_secs = 0
+    ctx.backup[0].seq = 0
+    ctx.backup[0].base_path = ""
+    ctx.backup[0].incr_path = ""
+    ctx.backup[0].manifest_path = ""
+    ctx.backup[0].base_temp = ""
+    ctx.backup[0].incr_temp = ""
+    ctx.backup[0].manifest_temp = ""
+    ctx.backup[0].incr_end = 0
+    ctx.backup[0].incr_cmds = 0
+    .None
+}
+
+pub fn cleanup(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.process.Sys } {
+    ensure(mut ctx)
+    if ctx.backup[0].in_progress() { return .Some("ERR Backup is in progress") }
+    forget(mut ctx)
+    .None
+}
+
+/// Looks after a running snapshot, waits for a pending one and expires sealed ones.
+pub fn tend(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if ctx.backup.len() == 0 { return }
+    if ctx.backup[0].phase is .Pending {
+        if !ctx.save.running(.Save) && !ctx.save.running(.Rewrite) {
+            match begin_snapshot(mut ctx) {
+                .None => {},
+                .Some(why) => {
+                    ctx.backup[0].phase = .Failed
+                    ctx.backup[0].error = why
+                    ctx.backup[0].end_ms = 0
+                },
+            }
+        }
+    }
+    if ctx.backup[0].phase is .Snapshotting {
+        let done: Option<bool> = if ctx.backup[0].child is .Some(w) { w.child.ended() } else { .None }
+        if done is .Some(ok) {
+            let took = std.mem.take(mut ctx.backup[0].child)
+            if took is .Some(w) {
+                w.child.let_go()
+                if ok {
+                    let moved = try {
+                        std.sys.Fs.rename(w.temp, ctx.backup[0].base_path)?
+                        pulse.snapshot.sync_dir(ctx.backup[0].base_path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if moved {
+                        ctx.backup[0].base_temp = ""
+                        ctx.backup[0].phase = .Incrementing
+                        ctx.backup[0].error = ""
+                    } else {
+                        pulse.snapshot.remove_regular(w.temp)
+                        close_incr(mut ctx)
+                        clear_dir(ctx)
+                        release_journal(mut ctx)
+                        ctx.backup[0].phase = .Failed
+                        ctx.backup[0].error = "can't pin the backup base snapshot"
+                        ctx.backup[0].end_ms = 0
+                        ctx.backup[0].base_path = ""
+                        ctx.backup[0].incr_path = ""
+                        ctx.backup[0].manifest_path = ""
+                        ctx.backup[0].base_temp = ""
+                        ctx.backup[0].incr_temp = ""
+                        ctx.backup[0].manifest_temp = ""
+                    }
+                } else {
+                    pulse.snapshot.remove_regular(w.temp)
+                    close_incr(mut ctx)
+                    clear_dir(ctx)
+                    release_journal(mut ctx)
+                    ctx.backup[0].phase = .Failed
+                    ctx.backup[0].error = "failed to create the base snapshot"
+                    ctx.backup[0].end_ms = 0
+                    ctx.backup[0].ttl_secs = 0
+                    ctx.backup[0].base_path = ""
+                    ctx.backup[0].incr_path = ""
+                    ctx.backup[0].manifest_path = ""
+                    ctx.backup[0].base_temp = ""
+                    ctx.backup[0].incr_temp = ""
+                    ctx.backup[0].manifest_temp = ""
+                }
+            }
+        }
+    }
+    if ctx.backup[0].phase is .Sealed {
+        let ttl = ctx.config_u64(b"backup-sealed-ttl")
+        if ttl > 0 {
+            let now: u64 = if ctx.now_ms > 0 { ctx.now_ms.to_u64() } else { 0 }
+            let end: u64 = if ctx.backup[0].end_ms > 0 { ctx.backup[0].end_ms.to_u64() } else { 0 }
+            if now.saturating_sub(end) >= ttl.saturating_mul(1000) { forget(mut ctx) }
+        }
+    }
+}
+
+/// Stops a child or lets go of an unfinished backup when the server exits.
+pub fn close(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
+    if ctx.backup.len() == 0 { return }
+    if ctx.backup[0].phase is .Idle || ctx.backup[0].phase is .Sealed || ctx.backup[0].phase is .Failed { return }
+    stop_child(mut ctx)
+    close_incr(mut ctx)
+    clear_temps(ctx)
+    release_journal(mut ctx)
+}
