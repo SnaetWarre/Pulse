@@ -18,8 +18,7 @@ pub fn cmd_dump(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i6
 
 /// Writes the type of the value at `k` and its bytes. Returns false when there is no such key.
 pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) -> bool {
-    let _ = ctx.db.look_any(k, now) ?? return false
-    let i = ctx.db.find(k, now) ?? return false
+    let .Some(i) = ctx.db.visit(k, now) else { return false }
     let pack = (ctx.config_get(b"rdbcompression") ?? "yes") == "yes"
     out.push_byte(type_of(ctx.db, i))
     write_value(ctx.db, i, mut out, pack)
@@ -32,14 +31,18 @@ pub fn type_of(db: pulse.db.Db, i: u64) -> u8 {
         .Str => 0,
         .List => 18,
         .Hash | .Set => {
-            let h = db.hashes.at[id]
             let values = db.entry_kind(i) == .Hash
-            if h.ints { 11 }
-            else if h.timed && !(values && h.big && !h.map.has_expiries()) { if h.big { if values { 24 } else { 35 } } else if values { 25 } else { 34 } }
-            else if h.big { if values { 4 } else { 2 } }
-            else if values { 16 } else { 20 }
+            if id == pulse.db.FOLDED {
+                if !values && db.folded_ints(i) { 11 } else if values { 16 } else { 20 }
+            } else {
+                let h = db.hashes.at[id]
+                if h.ints { 11 }
+                else if h.timed && !(values && h.big && !h.map.has_expiries()) { if h.big { if values { 24 } else { 35 } } else if values { 25 } else { 34 } }
+                else if h.big { if values { 4 } else { 2 } }
+                else if values { 16 } else { 20 }
+            }
         },
-        .ZSet => if db.zsets.at[id].big { 5 } else { 17 },
+        .ZSet => if id == pulse.db.FOLDED { 17 } else if db.zsets.at[id].big { 5 } else { 17 },
         .Stream => pulse.stream.DUMP_TYPE,
         .Array => pulse.array.DUMP_TYPE,
         .Vector => pulse.vector.DUMP_TYPE,
@@ -61,61 +64,97 @@ pub fn write_value(db: pulse.db.Db, i: u64, mut out: Vec<u8>, pack: bool) -> boo
             w.finish(mut out)
         },
         .Hash | .Set => {
-            let h = db.hashes.at[id]
-            let n = h.map.len()
             let values = kind == .Hash
-            if h.ints {
-                let xs: Vec<i64> = Vec.with_capacity(n)
-                for i in 0..n { xs.push(pulse.cmd.parse_int(h.map.at(i).0) ?? return false) }
-                xs.sort()
-                pulse.rdb.write_intset(mut out, xs, pack)
-            } else if h.timed && !(values && h.big && !h.map.has_expiries()) {
-                let xs: Vec<pulse.rdb.HashField> = Vec.with_capacity(n)
-                for i in 0..n {
-                    let (field, value) = h.map.at(i)
-                    xs.push(pulse.rdb.HashField { field: field.to_vec(), value: value.to_vec(), expire_ms: h.map.expiry_at(i) })
-                }
-                if h.big { pulse.rdb.write_timed(mut out, xs, values, pack) } else { pulse.rdb.write_compact_timed(mut out, xs, values, pack) }
-            } else if h.big {
-                pulse.rdb.push_len(mut out, n)
-                for i in 0..n {
-                    let (field, value) = h.map.at(i)
-                    pulse.rdb.write_string(mut out, field, pack)
-                    if values { pulse.rdb.write_string(mut out, value, pack) }
+            if id == pulse.db.FOLDED {
+                if kind == .Set && db.folded_ints(i) {
+                    pulse.rdb.write_intset(mut out, db.folded_sorted(i), pack)
+                } else {
+                    let lp = pulse.rdb.lp_new()
+                    let field_at: u64 = 0
+                    let found = pulse.db.Found { entry: i, id }
+                    while db.hash_next(found, mut field_at) is .Some((field, value)) {
+                        pulse.rdb.lp_push_bytes(mut lp, field)
+                        if values { pulse.rdb.lp_push_bytes(mut lp, value) }
+                    }
+                    pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp), pack)
                 }
             } else {
-                let lp = pulse.rdb.lp_new()
-                for i in 0..n {
-                    let (field, value) = h.map.at(i)
-                    pulse.rdb.lp_push_bytes(mut lp, field)
-                    if values { pulse.rdb.lp_push_bytes(mut lp, value) }
+                let h = db.hashes.at[id]
+                let n = h.map.len()
+                if h.ints {
+                    let xs: Vec<i64> = Vec.with_capacity(n)
+                    for i in 0..n { xs.push(pulse.cmd.parse_int(h.map.at(i).0) ?? return false) }
+                    xs.sort()
+                    pulse.rdb.write_intset(mut out, xs, pack)
+                } else if h.timed && !(values && h.big && !h.map.has_expiries()) {
+                    let xs: Vec<pulse.rdb.HashField> = Vec.with_capacity(n)
+                    for i in 0..n {
+                        let (field, value) = h.map.at(i)
+                        xs.push(pulse.rdb.HashField { field: field.to_vec(), value: value.to_vec(), expire_ms: h.map.expiry_at(i) })
+                    }
+                    if h.big { pulse.rdb.write_timed(mut out, xs, values, pack) } else { pulse.rdb.write_compact_timed(mut out, xs, values, pack) }
+                } else if h.big {
+                    pulse.rdb.push_len(mut out, n)
+                    for i in 0..n {
+                        let (field, value) = h.map.at(i)
+                        pulse.rdb.write_string(mut out, field, pack)
+                        if values { pulse.rdb.write_string(mut out, value, pack) }
+                    }
+                } else {
+                    let lp = pulse.rdb.lp_new()
+                    for i in 0..n {
+                        let (field, value) = h.map.at(i)
+                        pulse.rdb.lp_push_bytes(mut lp, field)
+                        if values { pulse.rdb.lp_push_bytes(mut lp, value) }
+                    }
+                    pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp), pack)
                 }
-                pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp), pack)
             }
         },
         .ZSet => {
-            let z = db.zsets.at[id]
-            let n = z.order.len()
-            // Redis writes a large one from the highest score down, which is the quickest to load.
-            let c = z.order.cursor_at(if z.big { n - 1 } else { 0 }) ?? return false
-            if z.big {
-                pulse.rdb.push_len(mut out, n)
-                for _ in 0..n {
-                    let (score, member) = c.prev(z.order) ?? break
-                    pulse.rdb.write_string(mut out, member, pack)
-                    out.push_u64_le(score.to_bits())
+            if id == pulse.db.FOLDED {
+                let pairs: Vec<(f64, Vec<u8>)> = Vec.with_capacity(db.folded_len(i))
+                let member_at: u64 = 0
+                let found = pulse.db.Found { entry: i, id }
+                while db.hash_next(found, mut member_at) is .Some((member, score_bytes)) {
+                    pairs.push((pulse.db.folded_score_of(score_bytes), member.to_vec()))
                 }
-            } else {
+                pairs.sort_by(|a: (f64, Vec<u8>), b: (f64, Vec<u8>)| -> std.Ordering {
+                    if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { std.bytes.cmp(a.1.view_of(), b.1.view_of()) }
+                })
                 let lp = pulse.rdb.lp_new()
                 let text: str = ""
-                for _ in 0..n {
-                    let (score, member) = c.next(z.order) ?? break
-                    pulse.rdb.lp_push_bytes(mut lp, member)
+                for p in pairs {
+                    pulse.rdb.lp_push_bytes(mut lp, p.1.view_of())
                     text.clear()
-                    pulse.num.push_double(mut text, score)
+                    pulse.num.push_double(mut text, p.0)
                     pulse.rdb.lp_push_bytes(mut lp, std.bytes.of_str(text))
                 }
                 pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp), pack)
+            } else {
+                let z = db.zsets.at[id]
+                let n = z.order.len()
+                // Redis writes a large one from the highest score down, which is the quickest to load.
+                let c = z.order.cursor_at(if z.big { n - 1 } else { 0 }) ?? return false
+                if z.big {
+                    pulse.rdb.push_len(mut out, n)
+                    for _ in 0..n {
+                        let (score, member) = c.prev(z.order) ?? break
+                        pulse.rdb.write_string(mut out, member, pack)
+                        out.push_u64_le(score.to_bits())
+                    }
+                } else {
+                    let lp = pulse.rdb.lp_new()
+                    let text: str = ""
+                    for _ in 0..n {
+                        let (score, member) = c.next(z.order) ?? break
+                        pulse.rdb.lp_push_bytes(mut lp, member)
+                        text.clear()
+                        pulse.num.push_double(mut text, score)
+                        pulse.rdb.lp_push_bytes(mut lp, std.bytes.of_str(text))
+                    }
+                    pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp), pack)
+                }
             }
         },
         .Stream => {
@@ -152,7 +191,7 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
         } else { return pulse.cmd.reply_syntax(mut out) }
         i += 1
     }
-    let exists = ctx.db.look_any(k, now) is .Some(_)
+    let exists = ctx.db.exists(k, now)
     let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_of(k, now) } else { .None }
     if exists && !replace { return pulse.cmd.fail_with(mut out, "BUSYKEY Target key name already exists.") }
     let at = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return pulse.cmd.reply_not_integer(mut out)

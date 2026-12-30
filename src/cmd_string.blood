@@ -547,7 +547,7 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
     }
     let kind: Option<pulse.db.Kind> = if want_get {
         ctx.db.read_kind(k, now)
-    } else if ctx.db.look_any(k, now) is .Some((kd, _)) { .Some(kd) } else { .None }
+    } else { ctx.db.kind_visit(k, now) }
     let exists = kind is .Some(_)
     let old_exp: i64 = ctx.db.expiry(k, now) ?? 0
     let old: Option<Vec<u8>> = if exists {
@@ -1169,7 +1169,7 @@ fn delex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     let k = p.arg(buf, 1)
     let kind: Option<pulse.db.Kind> = if argc == 4 {
         ctx.db.read_kind(k, now)
-    } else if ctx.db.look_any(k, now) is .Some((kd, _)) { .Some(kd) } else { .None }
+    } else { ctx.db.kind_visit(k, now) }
     if kind is .None {
         pulse.resp.integer(mut out, 0)
         return .Continue
