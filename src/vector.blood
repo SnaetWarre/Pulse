@@ -1074,7 +1074,10 @@ fn attach_node(mut vs: VectorSet, slot: u32, level: u8, ef: u64) {
             r += 1u64
             let nb = res.node
             if nb == slot || nb.to_u64() >= vs.nodes.len() || !vs.nodes[nb.to_u64()].alive { continue }
-            let w = sim_links(vs, slot, nb)
+            let shadowed = vs.quant == Q_F32 && vs.dim >= 64u64
+            let w = if !shadowed && vs.quant == Q_Q8 {
+                res.s * (vs.nodes[slot.to_u64()].range / 16129.0f32)
+            } else { res.s }
             let good = true
             let curlinks = vs.nodes[slot.to_u64()].links[layer_i]
             let k: u64 = 0u64
@@ -1083,7 +1086,8 @@ fn attach_node(mut vs: VectorSet, slot: u32, level: u8, ef: u64) {
                 k += 1u64
             }
             if good {
-                if add_edge(mut vs, slot, nb, layer_i, w) { chosen += 1u64 }
+                let we = if shadowed { sim_links(vs, slot, nb) } else { w }
+                if add_edge(mut vs, slot, nb, layer_i, we) { chosen += 1u64 }
             } else {
                 rejected.push(Link { node: nb, w: w })
             }
