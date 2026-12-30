@@ -376,20 +376,23 @@ fn set_slot(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: st
         }
         if prev == 0u16 {
             // Releasing a slot I own only changes my local table.
+            if ctx.db.slot_count(slot) > 0 { return reply_err(mut out, "ERR Can't assign hashslot $slot to a different node while I still hold keys for this hash slot.") }
             ctx.cluster.set_owner(slot.to_u64(), ni.to_u16())
             ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
             ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
             ctx.cluster_slot_change()
             saved(mut ctx)
-            if ni != 0 && ctx.cluster.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) == 0 {
+            if pulse.cluster_io.owned_by_node(ctx, 0) == 0 && pulse.cluster_io.migration_allowed(ctx) {
                 pulse.cluster_io.demote_self(mut ctx, ni, ctx.now_ms)
             }
             return reply_ok(mut out)
         }
         if ni == 0 {
-            // Taking a slot bumps our epoch only when the previous owner has the same or a newer one.
+            // Finishing an import needs the newest epoch, so that every node takes our word for the slot.
+            // Without an import only the previous owner's epoch counts.
             let pe = if prev == pulse.cluster.NONE { 0 } else if prev.to_u64() < ctx.cluster.nodes.len() { ctx.cluster.nodes[prev.to_u64()].config_epoch } else { 0 }
-            if ctx.cluster.nodes[0].config_epoch <= pe {
+            let importing = ctx.cluster.importing[slot.to_u64()] != pulse.cluster.NONE
+            if ctx.cluster.nodes[0].config_epoch <= pe || importing && ctx.cluster.nodes[0].config_epoch < pulse.cluster_io.max_epoch(ctx) {
                 let base = if ctx.cluster.current_epoch > pe { ctx.cluster.current_epoch } else { pe }
                 if base == std.u64.MAX { return reply_err(mut out, "ERR cluster epoch is at maximum") }
                 ctx.cluster.current_epoch = base + 1

@@ -309,10 +309,8 @@ priv fn cluster_pattern_ok(ctx: pulse.ctx.Ctx, base_slot: u16, pat: Pattern) -> 
         let open = std.bytes.find_byte(keypart, 0, n, '{')
         if open >= n { return false }
         let close = std.bytes.find_byte(keypart, open + 1, n, '}')
-        if close >= n || close == open + 1 { return false }
-        let tag = keypart[open + 1..close]
-        if std.bytes.find_byte(tag, 0, tag.len, '*') < tag.len { return false }
-        return pulse.crc.key_slot(keypart) == base_slot
+        // An element put in front of the tag could bring a tag of its own.
+        if close >= n || close == open + 1 || pat.star < close { return false }
     }
     pulse.crc.key_slot(keypart) == base_slot
 }

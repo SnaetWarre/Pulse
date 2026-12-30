@@ -408,7 +408,6 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     }
     ctx.aof = load(cfg, mut ctx)?
     defer close_ctx_aof(mut ctx)
-    if ctx.cluster.on { pulse.cluster.cleanup_stale_import(mut ctx, ctx.now_ms) }
     defer pulse.backup.close(mut ctx)
     defer pulse.cmd_migrate.close_all(mut ctx)
     ctx.startup_bytes = unloaded
@@ -1932,9 +1931,10 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
             .Moved(slot, owner) => {
                 let from = conns[i].outbox.len()
                 let silent = conns[i].session.silent_wait
-                let ep = pulse.cluster.redirect_to(ctx.cluster, owner.to_u64())
                 let text = std.bytes.Bytes.new()
-                text.push_str("MOVED $slot $ep")
+                if owner != pulse.cluster.NONE { text.push_str("MOVED $slot ${pulse.cluster.redirect_to(ctx.cluster, owner.to_u64())}") }
+                else if ctx.cluster_io.down || ctx.cluster.require_full { text.push_str("CLUSTERDOWN The cluster is down") }
+                else { text.push_str("CLUSTERDOWN Hash slot not served") }
                 pulse.resp.error(mut conns[i].outbox, text.view_of())
                 end_wait(mut ctx, mut conns[i], from)
                 if silent { conns[i].outbox.truncate(from) }

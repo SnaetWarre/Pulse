@@ -73,6 +73,8 @@ pub struct State {
     pub gossip_cursor: u64 = 0
     pub next_replica_migrate_ms: i64 = 0
     pub beat_now: bool = false
+    /// Keys can't be served here, as of the last `tend`.
+    pub down: bool = false
     pub poll_seq: u32 = 0
     pub cancel_polls: Vec<u32> = []
 }
@@ -478,14 +480,6 @@ fn bump_self_epoch(mut ctx: pulse.ctx.Ctx, floor: u64) -> u64 {
     ctx.cluster.nodes[0].config_epoch = next
     ctx.cluster.dirty = true
     next
-}
-
-fn bitmap_overlaps_self(ctx: pulse.ctx.Ctx, bits: [u8]) -> bool {
-    if ctx.cluster.owners.len() != pulse.cluster.SLOTS { return false }
-    for s in 0..pulse.cluster.SLOTS {
-        if ctx.cluster.owners[s] == 0u16 && pulse.cluster_bus.bitmap_get(bits, s.to_u16()) { return true }
-    }
-    false
 }
 
 /// CLUSTER MEET: records a handshake node; the event loop connects and sends MEET.
@@ -989,9 +983,9 @@ pub fn arm_uring(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx, now: i64) need
         let l = ctx.cluster_io.links[i]
         if l.fd < 0 || l.connecting || l.remove || l.poll_armed { continue }
         let f = std.os.from_raw(l.fd)
-        let seq = ctx.cluster_io.poll_seq + 1u32
-        if seq == 0u32 { ctx.cluster_io.poll_seq = 1u32 } else { ctx.cluster_io.poll_seq = seq }
-        let tok = ctx.cluster_io.poll_seq
+        // A token of its own, because the kernel can still report an old poll of the same descriptor.
+        let tok = if ctx.cluster_io.poll_seq >= 0x7fff_ffffu32 { 1u32 } else { ctx.cluster_io.poll_seq + 1u32 }
+        ctx.cluster_io.poll_seq = tok
         let ok = if std.sys.Net.native_fd(f) is .Some(nat) {
             ring.push_poll_mshot(nat, op_data(URING_OP_BUS_POLL, tok.to_i32()))
         } else { false }
@@ -1059,21 +1053,6 @@ pub fn uring_accepted(mut ctx: pulse.ctx.Ctx, listener_idx: u32, fd: i32, now: i
 
 // ---------------------------------------------------------------------------
 // Membership
-
-fn find_placeholder(ctx: pulse.ctx.Ctx, ip: str, port: u16) -> i64 {
-    for i in 1..ctx.cluster.nodes.len() {
-        let n = ctx.cluster.nodes[i].clone()
-        if (n.flags & pulse.cluster.HANDSHAKE) == 0 { continue }
-        let default_bus = port.to_u64() + 10_000u64
-        if n.port == port && (n.ip == ip || n.bus_port.to_u64() == default_bus) { return i.to_i64() }
-    }
-    -1
-}
-
-fn set_owners_for_new_node(mut ctx: pulse.ctx.Ctx, removed_idx: u64, new_idx: u64) {
-    // add_node appended at the end, so the new node's index is new_idx. remove_node remapped old ones.
-    let _ = (removed_idx, new_idx)
-}
 
 fn new_node_from_frame(ctx: pulse.ctx.Ctx, frame: pulse.cluster_bus.Frame, ip: str, now: i64) -> Option<pulse.cluster.Node> {
     let flags = clean_flags(frame.flags)
@@ -1246,12 +1225,8 @@ fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch_in: u64, now:
                 ctx.cluster.importing[s] = pulse.cluster.NONE
                 changed = true
             }
-        } else if raw.to_u64() == idx && raw != pulse.cluster.NONE {
-            ctx.cluster.set_owner(s, pulse.cluster.NONE)
-            ctx.cluster.migrating[s] = pulse.cluster.NONE
-            ctx.cluster.importing[s] = pulse.cluster.NONE
-            changed = true
         }
+        // A slot that its owner no longer claims stays with it until somebody else does.
     }
     changed
 }
@@ -1395,7 +1370,7 @@ fn process_gossip(mut ctx: pulse.ctx.Ctx, sender_idx: u64, frame: pulse.cluster_
     let changed = false
     let sender_master = sender_idx < ctx.cluster.nodes.len() && ctx.cluster.nodes[sender_idx].is_master()
         && (ctx.cluster.nodes[sender_idx].flags & pulse.cluster.HANDSHAKE) == 0
-    if !sender_master { return false }
+    if sender_idx < ctx.cluster.nodes.len() && (ctx.cluster.nodes[sender_idx].flags & pulse.cluster.HANDSHAKE) != 0 { return false }
     let sender_id = if sender_idx < ctx.cluster.nodes.len() { ctx.cluster.nodes[sender_idx].id.clone() } else { "" }
     for g in frame.gossip {
         if g.id.len != 40 { continue }
@@ -1441,7 +1416,7 @@ fn process_gossip(mut ctx: pulse.ctx.Ctx, sender_idx: u64, frame: pulse.cluster_
     changed
 }
 
-fn max_epoch(ctx: pulse.ctx.Ctx) -> u64 {
+pub fn max_epoch(ctx: pulse.ctx.Ctx) -> u64 {
     let m = ctx.cluster.current_epoch
     for n in ctx.cluster.nodes { if n.config_epoch > m { m = n.config_epoch } }
     m
@@ -1666,6 +1641,9 @@ pub fn command_failover(mut ctx: pulse.ctx.Ctx, mode: u8, now: i64) -> bool {
     true
 }
 
+/// Whether a master that ran out of slots may become a replica.
+pub fn migration_allowed(ctx: pulse.ctx.Ctx) -> bool { (ctx.config_get(b"cluster-allow-replica-migration") ?? "yes") == "yes" }
+
 /// Turns this master into a replica of `master_idx` after it loses its last slot.
 pub fn demote_self(mut ctx: pulse.ctx.Ctx, master_idx: u64, now: i64) {
     if !ctx.cluster.nodes[0].is_master() || master_idx == 0 || master_idx >= ctx.cluster.nodes.len() { return }
@@ -1688,7 +1666,7 @@ fn replica_migration_step(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs }
     if !ctx.cluster.nodes[0].is_slave() { return }
     if now < ctx.cluster_io.next_replica_migrate_ms { return }
     ctx.cluster_io.next_replica_migrate_ms = now + 1000
-    if (ctx.config_get(b"cluster-allow-replica-migration") ?? "yes") != "yes" { return }
+    if !migration_allowed(ctx) { return }
     if (ctx.cluster.nodes[0].flags & (pulse.cluster.FAIL | pulse.cluster.PFAIL)) != 0 { return }
     if !ctx.cluster.state_ok { return }
     let barrier = ctx.config_u64(b"cluster-migration-barrier").to_i64()
@@ -1756,12 +1734,28 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
     let found = ctx.cluster.node_by_id(frame.sender.clone())
     let changed = false
     let idx: u64 = 0
-    let only_self = ctx.cluster.nodes.len() == 1
+    // The node that we are introducing ourselves to on this link, with MEET.
+    let greeted = if !ctx.cluster_io.links[li].inbound && kind == 1u16 { ctx.cluster_io.links[li].peer.clone() } else { "" }
+    let was_replica = false
     if found is .Some(known) {
         idx = known
-        if (ctx.cluster.nodes[idx].flags & pulse.cluster.HANDSHAKE) != 0
-            && !(kind == 0u16 || kind == 1u16 || kind == 2u16) {
+        was_replica = ctx.cluster.nodes[idx].is_slave() && ctx.cluster.nodes[idx].master_id == ctx.cluster.nodes[0].id
+            || ctx.cluster.nodes[idx].shard_id == ctx.cluster.nodes[0].shard_id
+        // A node in handshake is trusted once it answers at the address where we called it.
+        if (ctx.cluster.nodes[idx].flags & pulse.cluster.HANDSHAKE) != 0 && greeted.len == 0 {
+            if kind == 0u16 || kind == 2u16 {
+                let pong = frame_bytes_to(mut ctx, 1u16, true, true, [], frame.sender.clone())
+                let _ = queue_link(mut ctx, li, pong, 1u16)
+            }
             return true
+        }
+        if greeted.len > 0 && greeted != frame.sender && ctx.cluster.node_by_id(greeted) is .Some(ph) {
+            // We called an address, and a node that we know by now lives there.
+            if (ctx.cluster.nodes[ph].flags & pulse.cluster.HANDSHAKE) != 0 {
+                ctx.cluster.remove_node(ph)
+                idx = ctx.cluster.node_by_id(frame.sender.clone()) ?? 0
+                if idx == 0 { return true }
+            }
         }
         if state_kind {
             if update_node(mut ctx, idx, frame, source.clone(), now) { changed = true }
@@ -1769,20 +1763,15 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
             touch_node(mut ctx, idx, frame, now)
         }
     } else {
-        if ctx.cluster.nodes.len() >= MAX_NODES { return true }
-        // Complete our own handshake only with a PONG or MEET from that exact address.
-        let ph = find_placeholder(ctx, ip_hint.clone(), frame.port)
-        if ph >= 0 && (kind == 1u16 || kind == 2u16) {
-            let ph_id = ctx.cluster.nodes[ph.to_u64()].id.clone()
-            ctx.cluster.remove_node(ph.to_u64())
+        if ctx.cluster.nodes.len() >= MAX_NODES && greeted.len == 0 { return true }
+        let ph: Option<u64> = if greeted.len > 0 { ctx.cluster.node_by_id(greeted) } else { .None }
+        if ph is .Some(pi) {
+            // The answer to our MEET tells us the real id.
+            if (ctx.cluster.nodes[pi].flags & pulse.cluster.HANDSHAKE) == 0 { return true }
+            ctx.cluster.remove_node(pi)
             let .Some(nn) = new_node_from_frame(ctx, frame, ip_hint.clone(), now) else { return true }
             idx = ctx.cluster.add_node(nn)
-            for i in 0..ctx.cluster_io.links.len() {
-                if ctx.cluster_io.links[i].peer == ph_id { ctx.cluster_io.links[i].peer = frame.sender.clone() }
-            }
-            if frame.kind == 2u16 && only_self && ctx.cluster.nodes[0].config_epoch == 0 && frame.current_epoch == 0 {
-                let _ = bump_self_epoch(mut ctx, 0);
-            }
+            ctx.cluster_io.links[li].peer = frame.sender.clone()
             changed = true
         } else if kind == 2u16 {
             // An unknown node may introduce itself with MEET, but only as a handshake entry.
@@ -1794,15 +1783,12 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
             }
             let _ = ctx.cluster.add_node(node)
             if ctx.cluster_io.links[li].peer.len == 0 { ctx.cluster_io.links[li].peer = frame.sender.clone() }
-            ctx.cluster.dirty = true
             ctx.cluster.refresh_state(now)
-            let _ = pulse.cluster.save(mut ctx)
             let pong = frame_bytes_to(mut ctx, 1u16, true, true, [], frame.sender.clone())
             let _ = queue_link(mut ctx, li, pong, 1u16)
             return true
         } else {
-            // PING, PONG without a pending handshake, FAIL, PUBLISH, votes, UPDATE or module
-            // frames from a sender outside the node table have no effect.
+            // Other frames from a sender outside the node table have no effect.
             return true
         }
     }
@@ -1821,11 +1807,9 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
     let mut_self_master_owned_before: u64 = if mut_self_master_idx != 99999 { owned_by_node(ctx, mut_self_master_idx) } else { 0 }
     if state_kind {
         if frame.current_epoch > ctx.cluster.current_epoch { ctx.cluster.current_epoch = frame.current_epoch; changed = true }
-        // Two masters with the same non-zero config epoch and overlapping slots: bump ours and
-        // let the next heartbeat carry the higher epoch, as Redis resolves the collision.
-        if frame.kind != 2u16 && idx != 0 && ctx.cluster.nodes[0].is_master() && ctx.cluster.nodes[idx].is_master()
-            && frame.config_epoch > 0 && frame.config_epoch == ctx.cluster.nodes[0].config_epoch
-            && owned_by_self(ctx) > 0 && bitmap_overlaps_self(ctx, frame.slots) {
+        // Two masters with the same config epoch: the one with the smaller id takes a new one.
+        if idx != 0 && ctx.cluster.nodes[0].is_master() && ctx.cluster.nodes[idx].is_master()
+            && frame.config_epoch == ctx.cluster.nodes[0].config_epoch && ctx.cluster.nodes[0].id < frame.sender {
             let _ = bump_self_epoch(mut ctx, frame.current_epoch);
             changed = true
         }
@@ -1849,17 +1833,9 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
             let before = owned_by_self(ctx)
             if apply_slots(mut ctx, idx, frame.slots, frame.config_epoch, now) { changed = true }
             let after = owned_by_self(ctx)
-            if ctx.cluster.nodes[0].is_master() && before > 0 && after == 0 {
-                // Losing our last slot to another master turns us into its replica.
-                let sender = ctx.cluster.nodes[idx].clone()
-                ctx.cluster.nodes[0].flags = (ctx.cluster.nodes[0].flags & ~pulse.cluster.MASTER) | pulse.cluster.SLAVE
-                ctx.cluster.nodes[0].master_id = sender.id.clone()
-                if sender.shard_id.len > 0 { ctx.cluster.nodes[0].shard_id = sender.shard_id.clone() }
-                ctx.cluster.nodes[0].config_epoch = sender.config_epoch
-                ctx.end_pause()
-                if sender.port > 0 { pulse.repl.set_replica(mut ctx, sender.ip, sender.port, now, true) }
-                clear_election(mut ctx)
-                ctx.cluster.dirty = true
+            // Losing our last slot to another master turns us into its replica. When it was our replica, that was a failover.
+            if before > 0 && after == 0 && (migration_allowed(ctx) || was_replica) {
+                demote_self(mut ctx, idx, now)
                 changed = true
             }
         }
@@ -2031,15 +2007,13 @@ fn reconcile_links(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels,
         let l = ctx.cluster_io.links[i]
         if l.remove || l.peer.len == 0 { continue }
         if is_banned(ctx.cluster, ctx.cluster_io, l.peer.clone(), now) || ctx.cluster.node_by_id(l.peer.clone()) is .None {
-            if l.fd >= 0 { pulse.net.Channels.close(l.fd) }
-            ctx.cluster_io.links[i].fd = -1
-            ctx.cluster_io.links[i].remove = true
+            close_fd(mut ctx, i, now, false)
         }
     }
     compact_links(mut ctx)
     // Keep one outgoing link per known node, with its current address.
     for ni in 1..ctx.cluster.nodes.len() {
-        let n = ctx.cluster.nodes[ni]
+        let n = ctx.cluster.nodes[ni].clone()
         if n.ip.len == 0 || n.bus_port == 0 { continue }
         if is_banned(ctx.cluster, ctx.cluster_io, n.id.clone(), now) { continue }
         let out_i: i64 = -1
@@ -2047,17 +2021,11 @@ fn reconcile_links(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels,
             let l = ctx.cluster_io.links[i]
             if l.inbound || l.peer != n.id { continue }
             if l.ip != n.ip || l.port != n.bus_port {
-                if l.fd >= 0 { pulse.net.Channels.close(l.fd) }
-                ctx.cluster_io.links[i].fd = -1
-                ctx.cluster_io.links[i].remove = true
+                close_fd(mut ctx, i, now, false)
                 continue
             }
             if out_i < 0 { out_i = i.to_i64() }
-            else {
-                if ctx.cluster_io.links[i].fd >= 0 { pulse.net.Channels.close(ctx.cluster_io.links[i].fd) }
-                ctx.cluster_io.links[i].fd = -1
-                ctx.cluster_io.links[i].remove = true
-            }
+            else { close_fd(mut ctx, i, now, false) }
         }
         let oi = out_i
         if oi < 0 {
@@ -2092,8 +2060,9 @@ fn reconcile_links(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels,
     compact_links(mut ctx)
 }
 
-fn earlier(best: i64, x: i64) -> i64 {
-    if x <= 0 { return best }
+/// `tend` has already dealt with moments in the past.
+fn earlier(now: i64, best: i64, x: i64) -> i64 {
+    if x < now { return best }
     if best == 0 || x < best { return x }
     best
 }
@@ -2110,27 +2079,27 @@ pub fn next_wake(ctx: pulse.ctx.Ctx, now: i64) -> i64 {
     let at: i64 = if ctx.cluster.nodes.len() > 1 && ctx.cluster_io.last_beat_ms > 0 {
         ctx.cluster_io.last_beat_ms + interval
     } else if ctx.cluster.nodes.len() > 1 { now } else { 0 }
-    let mut_best = at
+    let mut_best = if at != 0 && at < now { now } else { at }
     for i in 1..ctx.cluster.nodes.len() {
         let n = ctx.cluster.nodes[i]
-        if (n.flags & pulse.cluster.HANDSHAKE) != 0 { mut_best = earlier(mut_best, n.created_ms + timeout) }
-        else if (n.flags & pulse.cluster.PFAIL) == 0 { mut_best = earlier(mut_best, n.last_frame_ms + timeout) }
-        else { mut_best = earlier(mut_best, n.last_frame_ms + timeout * 2) }
+        if (n.flags & pulse.cluster.HANDSHAKE) != 0 { mut_best = earlier(now, mut_best, n.created_ms + timeout) }
+        else if (n.flags & pulse.cluster.PFAIL) == 0 { mut_best = earlier(now, mut_best, n.last_frame_ms + timeout) }
+        else { mut_best = earlier(now, mut_best, n.last_frame_ms + timeout * 2) }
     }
     for l in ctx.cluster_io.links {
         if l.remove { continue }
-        if l.connecting { mut_best = earlier(mut_best, now + 5) }
-        else if !l.inbound && l.fd < 0 { mut_best = earlier(mut_best, l.retry_at) }
+        if l.connecting { mut_best = earlier(now, mut_best, now + 5) }
+        else if !l.inbound && l.fd < 0 { mut_best = earlier(now, mut_best, l.retry_at) }
         else if l.fd >= 0 {
-            if l.peer.len == 0 { mut_best = earlier(mut_best, l.create_ms + timeout) }
-            mut_best = earlier(mut_best, l.last_io_ms + timeout * 2)
+            if l.peer.len == 0 { mut_best = earlier(now, mut_best, l.create_ms + timeout) }
+            mut_best = earlier(now, mut_best, l.last_io_ms + timeout * 2)
         }
     }
-    if ctx.cluster_io.election == 2 { mut_best = earlier(mut_best, ctx.cluster_io.election_due_ms) }
-    else if ctx.cluster_io.election == 3 { mut_best = earlier(mut_best, ctx.cluster_io.election_deadline_ms) }
-    else if ctx.cluster_io.election == 1 { mut_best = earlier(mut_best, ctx.cluster_io.election_due_ms) }
-    if ctx.cluster.nodes[0].is_slave() { mut_best = earlier(mut_best, ctx.cluster_io.next_replica_migrate_ms) }
-    if mut_best != 0 && mut_best < now { now } else { mut_best }
+    if ctx.cluster_io.election == 2 { mut_best = earlier(now, mut_best, ctx.cluster_io.election_due_ms) }
+    else if ctx.cluster_io.election == 3 { mut_best = earlier(now, mut_best, ctx.cluster_io.election_deadline_ms) }
+    else if ctx.cluster_io.election == 1 { mut_best = earlier(now, mut_best, ctx.cluster_io.election_due_ms) }
+    if ctx.cluster.nodes[0].is_slave() { mut_best = earlier(now, mut_best, ctx.cluster_io.next_replica_migrate_ms) }
+    mut_best
 }
 
 /// Checks timers: connecting, failure detection, heartbeats and handshake timeouts.
@@ -2157,11 +2126,7 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
         if (ctx.cluster.nodes[hi].flags & pulse.cluster.HANDSHAKE) != 0 && now - ctx.cluster.nodes[hi].created_ms > timeout {
             let id = ctx.cluster.nodes[hi].id.clone()
             for i in 0..ctx.cluster_io.links.len() {
-                if ctx.cluster_io.links[i].peer == id && ctx.cluster_io.links[i].fd >= 0 {
-                    pulse.net.Channels.close(ctx.cluster_io.links[i].fd)
-                    ctx.cluster_io.links[i].fd = -1
-                }
-                if ctx.cluster_io.links[i].peer == id { ctx.cluster_io.links[i].remove = true }
+                if ctx.cluster_io.links[i].peer == id { close_fd(mut ctx, i, now, false) }
             }
             ctx.cluster.remove_node(hi)
             ctx.cluster.dirty = true
@@ -2228,6 +2193,9 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
         }
     }
     if ctx.cluster.dirty { ctx.cluster.refresh_state(now) }
+    let down = !ctx.cluster.allow_reads_when_down && (ctx.cluster.require_full && !ctx.cluster.state_ok
+        || owned_by_node(ctx, 0) > 0 && !majority_healthy(ctx))
+    if down != ctx.cluster_io.down { ctx.cluster_io.down = down; ctx.cluster_slot_change() }
     election_step(mut ctx, now)
     replica_migration_step(mut ctx, now)
     // Heartbeat.

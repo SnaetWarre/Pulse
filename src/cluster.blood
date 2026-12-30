@@ -72,8 +72,6 @@ pub struct State {
     pub last_vote_epoch: u64 = 0
     pub config_file: str = ""
     pub config_path: str = ""
-    /// Slots that were importing when this node last stopped; partial keys are dropped after load.
-    pub import_cleanup: Vec<u16> = []
     /// Slot statistics counters, filled when cluster mode is on.
     pub slot_keys: Vec<u64> = []
     pub slot_mem: Vec<u64> = []
@@ -428,19 +426,19 @@ pub fn State.config_text(st: State) -> str {
         if copy.flags & MYSELF != 0 { copy.flags = copy.flags | MYSELF }
         b.push_str(flag_names(copy))
         b.push_byte(' ')
-        if n.is_slave() { b.push_str(n.master_id) } else { b.push_byte('-') }
+        if n.is_slave() && n.master_id.len == 40 { b.push_str(n.master_id) } else { b.push_byte('-') }
         b.push_str(" ${if n.is_self() { 0 } else { n.ping_sent }} ${if n.is_self() { 0 } else { n.pong_recv }} ${n.config_epoch} ${if n.link_state != 0 { "connected" } else { "disconnected" }}")
         let slots = std.bytes.Bytes.new()
         st.ranges_of(i, mut slots)
         for s in 0..SLOTS {
-            if st.migrating[s] != NONE && st.owners[s].to_u64() == i {
+            if st.migrating[s] != NONE && st.owners[s].to_u64() == i && st.nodes[st.migrating[s].to_u64()].flags & HANDSHAKE == 0 {
                 if slots.len() > 0 { slots.push_byte(' ') }
                 slots.push_str("[$s->-${st.nodes[st.migrating[s].to_u64()].id}]")
             }
         }
         if i == 0 {
             for s in 0..SLOTS {
-                if st.importing[s] != NONE {
+                if st.importing[s] != NONE && st.nodes[st.importing[s].to_u64()].flags & HANDSHAKE == 0 {
                     if slots.len() > 0 { slots.push_byte(' ') }
                     slots.push_str("[$s-<-${st.nodes[st.importing[s].to_u64()].id}]")
                 }
@@ -541,7 +539,8 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
     if (f & MASTER) != 0 && (f & SLAVE) != 0 { return .None }
     if (f & (MASTER | SLAVE | HANDSHAKE)) == 0 { return .None }
     if (f & SLAVE) != 0 {
-        if !valid_hex_id(std.bytes.of_str(master)) { return .None }
+        // A replica that we only know from gossip has no known master yet.
+        if master != "-" && !valid_hex_id(std.bytes.of_str(master)) { return .None }
     } else if master != "-" {
         return .None
     }
@@ -594,7 +593,7 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
             }
         }
     }
-    let master_id = if f & SLAVE != 0 { master.clone() } else { "" }
+    let master_id = if f & SLAVE != 0 && master != "-" { master.clone() } else { "" }
     let node = Node {
         id, shard_id, ip, port, bus_port, tls_port, hostname, nodename,
         flags: f, master_id, ping_sent: ping_n.to_i64(), pong_recv: pong_n.to_i64(),
@@ -684,7 +683,8 @@ pub fn State.parse_config(mut st: State, text: [u8]) -> bool {
         let idx = st.nodes.len()
         if parse_node_line(line, idx, mut st, mut brackets) is .None { return false }
     }
-    if !have_vars { return false }
+    // Without the last newline a digit of an epoch can be missing.
+    if !have_vars || text[text.len - 1] != '\n' { return false }
     // Exactly one self node.
     let self_count: u64 = 0
     let self_idx: i64 = -1
@@ -705,11 +705,6 @@ pub fn State.parse_config(mut st: State, text: [u8]) -> bool {
         let .Some(ti) = st.node_index(std.bytes.of_str(target)) else { return false }
         if is_migrating { st.migrating[slot.to_u64()] = ti.to_u16() }
         else { st.importing[slot.to_u64()] = ti.to_u16() }
-    }
-    for i in 1..st.nodes.len() {
-        if st.nodes[i].is_slave() {
-            let .Some(_) = st.node_by_id(st.nodes[i].master_id.clone()) else { return false }
-        }
     }
     for i in 0..st.nodes.len() {
         if st.nodes[i].is_master() && st.nodes[i].shard_id.len == 0 {
@@ -796,19 +791,22 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } fails { pulse
     st.config_file = name.clone()
     let dir = ctx.config_get(b"dir") ?? "."
     st.config_path = pulse.config.absolute(name, dir)
-    let have_file = std.sys.Fs.exists(st.config_path) ?? false
+    let have_file = std.sys.Fs.exists(st.config_path) ?? true
     let loaded = false
     if have_file {
         let text = try { std.sys.Fs.read(st.config_path)? } catch {
             std.sys.IoError { .. } => fail pulse.config.Fault { text: "Unrecoverable error: corrupted cluster config file." }
         }
-        if !st.parse_config(text) {
-            fail pulse.config.Fault { text: "Unrecoverable error: corrupted cluster config file." }
+        // Like Redis, an empty file is a new node.
+        if text.len() > 0 {
+            if !st.parse_config(text) {
+                fail pulse.config.Fault { text: "Unrecoverable error: corrupted cluster config file." }
+            }
+            loaded = true
         }
-        loaded = true
     }
     if !loaded {
-        // No existing file: make a fresh node id and shard id.
+        // No file yet: make a fresh node id and shard id.
         let id = ctx.new_run_id()
         let shard = ctx.new_run_id()
         st.nodes.clear()
@@ -817,11 +815,6 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } fails { pulse
         st.migrating = Vec.filled(SLOTS, NONE)
         st.add_self(id, shard)
     }
-    // Interrupted slot migrations do not survive a restart.
-    st.import_cleanup = []
-    for s in 0..SLOTS { if st.importing[s] != NONE { st.import_cleanup.push(s.to_u16()) } }
-    st.migrating = Vec.filled(SLOTS, NONE)
-    st.importing = Vec.filled(SLOTS, NONE)
     let port = ctx.port
     let cluster_port = ctx.config_u64(b"cluster-port")
     let busy_port: u16 = if cluster_port > 0 { cluster_port.to_u16() } else if port > 0 { port.saturating_add(10_000) } else { 0 }
@@ -854,24 +847,6 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } fails { pulse
     ctx.db.enable_slot_index()
     let saved = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id)
     if !saved { ctx.log.push(b"CLUSTER failed to save nodes.conf") }
-}
-
-/// Drops keys left in slots whose import was interrupted by a crash or restart.
-pub fn cleanup_stale_import(mut ctx: pulse.ctx.Ctx, now: i64) {
-    if !ctx.cluster.on || ctx.cluster.import_cleanup.len() == 0 { return }
-    let home = ctx.db.active
-    let _ = ctx.db.use_db(0)
-    for s in ctx.cluster.import_cleanup {
-        let entries: Vec<u64> = []
-        ctx.db.slot_entries(s, 1_000_000u64, mut entries)
-        let keys: Vec<Vec<u8>> = []
-        for idx in entries {
-            if ctx.db.entry_live(idx, now) { keys.push(ctx.db.entry_key(idx).to_vec()) }
-        }
-        for key in keys { let _ = ctx.db.remove(key.view_of(), now) }
-    }
-    if ctx.db.active != home { let _ = ctx.db.use_db(home) }
-    ctx.cluster.import_cleanup = []
 }
 
 /// Saves nodes.conf if cluster mode is on.

@@ -259,7 +259,7 @@ pub enum Errand {
     Unblock
     /// A WAIT or WAITAOF whose replicas caught up.
     ReplWait
-    /// Its slot moved to another node: reply -MOVED with the slot and owner index.
+    /// Its slot moved to another node: reply -MOVED with the slot and owner index, or -CLUSTERDOWN without an owner.
     Moved(u16, u16)
 }
 
@@ -1324,11 +1324,8 @@ pub fn Ctx.cluster_slot_change(mut ctx: Ctx) {
         if !c.blocked || c.postponed || c.id == 0 || c.wait.turn == 0 || c.wait.keys.len() == 0 { continue }
         let s = pulse.crc.key_slot(c.wait.keys[0].view_of())
         let owner = ctx.cluster.owners[s.to_u64()]
-        if owner != pulse.cluster.NONE && !ctx.cluster.slot_local(s) {
-            let before = ctx.orders.len()
-            ctx.order(slot, .Moved(s, owner))
-            if ctx.orders.len() != before { touched = true }
-        }
+        if ctx.cluster_io.down || owner == pulse.cluster.NONE { ctx.order(slot, .Moved(s, pulse.cluster.NONE)) }
+        else if !ctx.cluster.slot_local(s) { ctx.order(slot, .Moved(s, owner)) }
     }
     for slot in 1..ctx.clients.len() {
         if ctx.clients[slot].id == 0 || ctx.clients[slot].subs.len() == 0 || ctx.clients[slot].subs[SHARD].len() == 0 { continue }

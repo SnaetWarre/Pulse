@@ -19,6 +19,7 @@ pub fn abandon(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session) {
     ses.multi_writes = false
     ses.multi_grows = false
     ses.multi_queue.clear()
+    ses.asking = false
     ses.traffic.queued = 0
     ctx.remove_watches(ses.slot)
 }
@@ -70,9 +71,8 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return pulse.cmd.fail_with(mut out, "EXECABORT Transaction discarded because of previous errors.")
     }
     if ctx.cluster.on {
-        if pulse.cluster_route.check_transaction(ctx, ses.multi_queue) is .Some(why) {
+        if !pulse.cluster_route.exec_allowed(mut ctx, ses, mut out) {
             abandon(mut ctx, mut ses)
-            pulse.resp.error(mut out, why)
             return .Continue
         }
     }
