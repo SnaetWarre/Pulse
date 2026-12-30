@@ -1445,10 +1445,8 @@ priv fn append_aof(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } fails { std.sys.
     close_aof(move evicted)
     match outcome {
         .None => {
-            if had {
-                pulse.save.aof_ok(mut ctx)
-                pulse.backup.reset_tap(mut ctx)
-            }
+            if had { pulse.save.aof_ok(mut ctx) }
+            pulse.backup.reset_tap(mut ctx)
         },
         .Some(err) => {
             // When the reply waits for the log (appendfsync always, WAITAOF), a failed write must

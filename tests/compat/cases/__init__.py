@@ -1,6 +1,6 @@
 import importlib
 
-FAMILY_MODULES = ['strings', 'keys', 'lists', 'hashes', 'sets', 'zsets', 'geo', 'streams', 'bitmaps', 'hyperloglog', 'array', 'pubsub', 'transactions', 'blocking', 'scripting', 'acl', 'client', 'config', 'command', 'server', 'persistence', 'replication', 'cluster', 'module']
+FAMILY_MODULES = ['strings', 'keys', 'lists', 'hashes', 'sets', 'zsets', 'geo', 'streams', 'bitmaps', 'hyperloglog', 'array', 'vector', 'pubsub', 'transactions', 'blocking', 'scripting', 'acl', 'client', 'config', 'command', 'server', 'persistence', 'replication', 'cluster', 'module']
 
 def load_hand_cases():
     out = []

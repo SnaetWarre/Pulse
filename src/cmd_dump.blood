@@ -45,6 +45,7 @@ pub fn type_of(db: pulse.db.Db, i: u64) -> u8 {
         .ZSet => if id == pulse.db.FOLDED { 17 } else if db.zsets.at[id].big { 5 } else { 17 },
         .Stream => pulse.stream.DUMP_TYPE,
         .Array => pulse.array.DUMP_TYPE,
+        .Vector => pulse.vector.DUMP_TYPE,
         .Json => 0,
     }
 }
@@ -160,6 +161,7 @@ pub fn write_value(db: pulse.db.Db, i: u64, mut out: Vec<u8>, pack: bool) -> boo
             db.streams.at[id].write(mut out, pack)
         },
         .Array => db.arrays.at[id].write(mut out, pack),
+        .Vector => pulse.vector.write_dump(db.vectors.at[id], mut out),
         .Json => return false,
     }
     true
@@ -242,6 +244,7 @@ pub enum Ready {
     ZSet(pulse.db.ZSet)
     Stream(pulse.stream.Stream)
     Array(pulse.array.Array)
+    Vector(pulse.vector.VectorSet)
 }
 
 /// A hash, or a set.
@@ -276,7 +279,7 @@ fn read_payload(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Ba
 /// Whether a value has nothing in it. Only a string and a stream may be like that.
 pub fn is_empty(v: Ready) -> bool {
     match v {
-        .Str(_) | .Stream(_) | .Array(_) => false,
+        .Str(_) | .Stream(_) | .Array(_) | .Vector(_) => false,
         .List(l) => l.items.len() == 0,
         .Hash(h) => h.map.len() == 0,
         .ZSet(z) => z.scores.len() == 0,
@@ -288,6 +291,7 @@ pub fn read(ctx: pulse.ctx.Ctx, kind: u8, mut r: pulse.rdb.Rd) -> Ready fails { 
     let key = ctx.db.dict_key()
     r.start()
     if kind == pulse.array.DUMP_TYPE { return Ready.Array(pulse.array.Array.read(mut r, ctx.shape)?) }
+    if kind == pulse.vector.DUMP_TYPE { return Ready.Vector(read_vector(ctx, mut r)?) }
     if kind == 16 || kind == 17 || kind == 18 || kind == 20 { return read_packed(ctx, kind, mut r)? }
     let from = r.i
     match pulse.rdb.read_value(mut r, kind, key)? {
@@ -427,5 +431,172 @@ pub fn put(mut ctx: pulse.ctx.Ctx, k: [u8], move v: Ready) {
             let id = ctx.db.replace(k, .Array).id
             ctx.db.arrays.at[id] = move a
         },
+        .Vector(v) => {
+            let id = ctx.db.replace(k, .Vector).id
+            ctx.db.vectors.at[id] = move v
+            if ctx.db.vectors.at[id].uid >= ctx.next_vset_uid { ctx.next_vset_uid = ctx.db.vectors.at[id].uid + 1u64 }
+            ctx.db.watch_size(.Vector, id)
+        },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vector set module payload (RDB_TYPE_MODULE_2, module id of vectorset)
+
+fn mod_uint(mut r: pulse.rdb.Rd) -> u64 fails { pulse.rdb.Bad } {
+    let op = pulse.rdb.rd_len(mut r)?
+    if op != 2u64 { fail pulse.rdb.Bad {} }
+    pulse.rdb.rd_len(mut r)?
+}
+
+fn mod_str(mut r: pulse.rdb.Rd) -> Vec<u8> fails { pulse.rdb.Bad } {
+    let op = pulse.rdb.rd_len(mut r)?
+    if op != 5u64 { fail pulse.rdb.Bad {} }
+    pulse.rdb.rd_string(mut r)?
+}
+
+fn read_vector(ctx: pulse.ctx.Ctx, mut r: pulse.rdb.Rd) -> pulse.vector.VectorSet fails { pulse.rdb.Bad } {
+    let key = ctx.db.dict_key()
+    let uid = ctx.next_vset_uid
+    let id = pulse.rdb.rd_len(mut r)?
+    if id != 0xbde72da2bb1eb400u64 { fail pulse.rdb.Bad {} }
+    let dim = mod_uint(mut r)?
+    let n = mod_uint(mut r)?
+    let mq = mod_uint(mut r)?
+    let flags = mod_uint(mut r)?
+    if dim == 0u64 || dim > pulse.vector.MAX_DIM { fail pulse.rdb.Bad {} }
+    if n == 0u64 || n > 100_000_000u64 { fail pulse.rdb.Bad {} }
+    if flags & ~3u64 != 0u64 { fail pulse.rdb.Bad {} }
+    let m = mq >> 8u64
+    let quant = (mq & 255u64).to_u8()
+    if m < pulse.vector.MIN_M || m > pulse.vector.MAX_M || quant > 2u8 { fail pulse.rdb.Bad {} }
+    let proj_in: u64 = 0u64
+    if flags & 1u64 != 0u64 {
+        proj_in = mod_uint(mut r)?
+        if proj_in == 0u64 || proj_in > pulse.vector.MAX_DIM || dim > proj_in { fail pulse.rdb.Bad {} }
+        let mat = mod_str(mut r)?
+        if mat.len() != dim * proj_in * 4u64 { fail pulse.rdb.Bad {} }
+    }
+    let vs = pulse.vector.new(key, uid, dim, proj_in, m, quant)
+    let attrs = flags & 2u64 != 0u64
+    let by_uid: Map<u64, u32> = Map.new()
+    let seen: u64 = 0u64
+    while seen < n {
+        let name = mod_str(mut r)?
+        if pulse.vector.index_of(vs, name.view_of()) is .Some(_) { fail pulse.rdb.Bad {} }
+        let attr: Vec<u8> = if attrs { mod_str(mut r)? } else { [] }
+        let blob = mod_str(mut r)?
+        let fc = mod_uint(mut r)?
+        if fc < 6u64 || fc > 1_000_000_000u64 { fail pulse.rdb.Bad {} }
+        let used: u64 = 2u64
+        let uid_field = mod_uint(mut r)?
+        if uid_field == 0u64 || uid_field > 0xffff_ffffu64 { fail pulse.rdb.Bad {} }
+        let flags_field = mod_uint(mut r)?
+        let lvl = (flags_field & 255u64).to_u8()
+        if lvl > pulse.vector.MAX_LEVEL { fail pulse.rdb.Bad {} }
+        let raw_links: Vec<Vec<pulse.vector.Link>> = []
+        let l: u64 = 0u64
+        while l <= lvl.to_u64() {
+            let cnt = mod_uint(mut r)?
+            let cap = mod_uint(mut r)?
+            if cnt > 2u64 * pulse.vector.MAX_M || cnt > cap { fail pulse.rdb.Bad {} }
+            let one: Vec<pulse.vector.Link> = Vec.with_capacity(cnt)
+            let k: u64 = 0u64
+            while k < cnt {
+                let lid = mod_uint(mut r)?
+                if lid == 0u64 || lid > 0xffff_ffffu64 { fail pulse.rdb.Bad {} }
+                one.push(pulse.vector.Link { node: lid.to_u32(), w: 0.0f32 })
+                k += 1u64
+            }
+            let _worst = mod_uint(mut r)?
+            raw_links.push(move one)
+            used += 3u64 + cnt
+            l += 1u64
+        }
+        let last = mod_uint(mut r)?
+        used += 1u64
+        if used != fc { fail pulse.rdb.Bad {} }
+        let norm = std.f32.from_bits((last & 4294967295u64).to_u32())
+        let range: f32 = if quant == pulse.vector.Q_Q8 {
+            std.f32.from_bits(((last >> 32u64) & 4294967295u64).to_u32())
+        } else { 0.0f32 }
+        let uid32 = uid_field.to_u32()
+        let has_attr = attrs && attr.len() > 0u64
+        let .Some(slot) = pulse.vector.restore_raw_node(mut vs, name.view_of(), attr.view_of(), has_attr, lvl, norm, range, blob.view_of(), uid32) else {
+            fail pulse.rdb.Bad {}
+        }
+        vs.nodes[slot.to_u64()].links = move raw_links
+        by_uid.insert(uid_field, slot)
+        seen += 1u64
+    }
+    let eof = pulse.rdb.rd_len(mut r)?
+    if eof != 0u64 { fail pulse.rdb.Bad {} }
+    // Remap link ids (node uids in the dump) to slots and fill the link weights.
+    let slots = vs.nodes.len()
+    let s: u64 = 0u64
+    while s < slots {
+        if vs.nodes[s].alive {
+            let layers = vs.nodes[s].links.len()
+            let l: u64 = 0u64
+            while l < layers {
+                let raw = std.mem.take(mut vs.nodes[s].links[l])
+                let i: u64 = 0u64
+                while i < raw.len() {
+                    let .Some(target) = by_uid.get_cloned(raw[i].node.to_u64()) else { fail pulse.rdb.Bad {} }
+                    if target == s.to_u32() { fail pulse.rdb.Bad {} }
+                    let j: u64 = 0u64
+                    while j < i {
+                        if raw[j].node == target { fail pulse.rdb.Bad {} }
+                        j += 1u64
+                    }
+                    raw[i].node = target
+                    raw[i].w = pulse.vector.sim_links(vs, s.to_u32(), target)
+                    i += 1u64
+                }
+                vs.nodes[s].links[l] = move raw
+                l += 1u64
+            }
+        }
+        s += 1u64
+    }
+    // Every stored link has its opposite, and no node points past a neighbour's level.
+    s = 0u64
+    while s < slots {
+        if vs.nodes[s].alive {
+            let layers = vs.nodes[s].links.len()
+            let l: u64 = 0u64
+            while l < layers {
+                let raw = vs.nodes[s].links[l]
+                let i: u64 = 0u64
+                while i < raw.len() {
+                    let t = raw[i].node.to_u64()
+                    if t >= slots || !vs.nodes[t].alive || l >= vs.nodes[t].links.len() { fail pulse.rdb.Bad {} }
+                    let back = vs.nodes[t].links[l]
+                    let found = false
+                    let j: u64 = 0u64
+                    while j < back.len() {
+                        if back[j].node == s.to_u32() { found = true; break }
+                        j += 1u64
+                    }
+                    if !found { fail pulse.rdb.Bad {} }
+                    i += 1u64
+                }
+                l += 1u64
+            }
+        }
+        s += 1u64
+    }
+    vs.entry = pulse.vector.NO_SLOT
+    vs.max_level = 0
+    s = 0u64
+    while s < slots {
+        if vs.nodes[s].alive {
+            if vs.entry == pulse.vector.NO_SLOT || vs.nodes[s].level > vs.max_level {
+                vs.entry = s.to_u32()
+                vs.max_level = vs.nodes[s].level
+            }
+        }
+        s += 1u64
+    }
+    vs
 }

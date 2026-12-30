@@ -265,6 +265,7 @@ fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             return .Continue
         }
         .Copied => {},
+        .Unsupported => return pulse.cmd.fail_with(mut out, "ERR not supported for this module key"),
     }
     ctx.changed_in(dest_db, dst)
     ctx.event_in(dest_db, pulse.ctx.EV_GENERIC, "copy_to", dst)

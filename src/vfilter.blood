@@ -1,0 +1,841 @@
+/// The FILTER expression language of VSIM: a small arithmetic, comparison, logic and membership
+/// language over the top-level fields of an element's JSON attributes.
+///
+/// Expressions are compiled once into a flat node arena, then evaluated against each candidate's
+/// attributes. Parsing and evaluation are bounded in length, node count, nesting depth and JSON
+/// nesting depth. A field that is missing, or attributes that are not valid JSON, make the whole
+/// expression fail for that element, even below `not` or inside a short-circuited operand, as Redis
+/// does.
+namespace pulse.vfilter
+
+pub const MAX_EXPR: u64 = 1_048_576
+pub const MAX_NODES: u64 = 1_048_576
+pub const MAX_DEPTH: u64 = 2048
+const MAX_JSON_DEPTH: u64 = 1024
+
+// Node kinds.
+const K_NUM: u8 = 0
+const K_STR: u8 = 1
+const K_NULL: u8 = 2
+const K_FIELD: u8 = 3
+const K_ARRAY: u8 = 4
+const K_UNARY: u8 = 5
+const K_BINARY: u8 = 6
+
+// Value kinds.
+const V_NUM: u8 = 0
+const V_STR: u8 = 1
+const V_NULL: u8 = 2
+const V_ARR: u8 = 3
+
+// Operators.
+const OP_ADD: u8 = 1
+const OP_SUB: u8 = 2
+const OP_MUL: u8 = 3
+const OP_DIV: u8 = 4
+const OP_MOD: u8 = 5
+const OP_POW: u8 = 6
+const OP_EQ: u8 = 7
+const OP_NE: u8 = 8
+const OP_LT: u8 = 9
+const OP_LE: u8 = 10
+const OP_GT: u8 = 11
+const OP_GE: u8 = 12
+const OP_AND: u8 = 13
+const OP_OR: u8 = 14
+const OP_IN: u8 = 15
+const OP_NOT: u8 = 16
+
+@derive(std.Default)
+struct Node {
+    kind: u8 = 0
+    op: u8 = 0
+    num: f64 = 0.0
+    text: Vec<u8> = []
+    a: u32 = 0
+    b: u32 = 0
+    kids: Vec<u32> = []
+}
+
+/// A compiled FILTER expression. When `ok` is false, `at` is the offset in the source at which the
+/// error is reported, for "syntax error in FILTER expression near: <rest>".
+pub struct Program {
+    pub ok: bool = false
+    pub at: u64 = 0
+    nodes: Vec<Node> = []
+    root: u32 = 0
+}
+
+/// Compiles `s`. A syntax error does not fail the call; the result carries `ok = false`.
+pub fn compile(s: [u8]) -> Program {
+    let p = Program { ok: true, at: 0 }
+    if s.len() > MAX_EXPR {
+        p.ok = false
+        p.at = 0
+        return p
+    }
+    let q = Parser { s: s, prog: p, i: 0, failed: false, err: 0, depth: 0, array_depth: 0, after_op: false }
+    if parse_or(mut q) is .Some(root) { q.prog.root = root }
+    if !q.failed {
+        ws(mut q)
+        if q.i < q.s.len() {
+            let c = q.s[q.i]
+            if c == '=' || c == '&' || c == '|' { q.i += 1u64; fail_at(mut q, q.i) }
+            else { fail_at(mut q, 0u64) }
+        }
+    }
+    if !q.failed && q.prog.nodes.len() == 0 { fail_at(mut q, 0) }
+    q.prog.ok = !q.failed
+    if q.failed {
+        if q.err >= s.len() { q.prog.at = 0 } else { q.prog.at = q.err }
+    }
+    q.prog
+}
+
+struct Parser {
+    s: [u8]
+    i: u64 = 0
+    failed: bool = false
+    err: u64 = 0
+    depth: u64 = 0
+    array_depth: u64 = 0
+    after_op: bool = false
+    prog: Program
+}
+
+fn fail_at(mut p: Parser, at: u64) {
+    if p.failed { return }
+    p.failed = true
+    p.err = at
+}
+
+fn add_node(mut p: Parser, move n: Node) -> Option<u32> {
+    if p.prog.nodes.len() >= MAX_NODES { fail_at(mut p, p.i); return .None }
+    let id = p.prog.nodes.len().to_u32()
+    p.prog.nodes.push(move n)
+    .Some(id)
+}
+
+fn ws(mut p: Parser) {
+    while p.i < p.s.len() {
+        let c = p.s[p.i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { p.i += 1 } else { break }
+    }
+}
+
+fn at_end(mut p: Parser) -> bool { ws(mut p); p.i >= p.s.len() }
+
+fn peek(mut p: Parser) -> u8 {
+    ws(mut p)
+    if p.i < p.s.len() { p.s[p.i] } else { 0 }
+}
+
+fn starts(mut p: Parser, lit: str) -> bool {
+    ws(mut p)
+    if p.i + lit.len > p.s.len() { return false }
+    let j = p.i
+    for k in 0..lit.len {
+        if p.s[j + k] != lit.byte(k) { return false }
+    }
+    true
+}
+
+fn word(mut p: Parser, lit: str) -> bool {
+    if !starts(mut p, lit) { return false }
+    let after = p.i + lit.len
+    if after < p.s.len() {
+        let c = p.s[after]
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' { return false }
+    }
+    p.i = after
+    true
+}
+
+fn binary(mut p: Parser, op: u8, a: u32, b: u32) -> Option<u32> {
+    add_node(mut p, Node { kind: K_BINARY, op, a, b })
+}
+
+fn parse_or(mut p: Parser) -> Option<u32> {
+    let left = parse_and(mut p) ?? return .None
+    let acc = left
+    loop {
+        if word(mut p, "or") || take_op(mut p, "||") {
+            p.after_op = true
+            let right = parse_and(mut p) ?? return .None
+            acc = binary(mut p, OP_OR, acc, right) ?? return .None
+        } else {
+            break
+        }
+    }
+    .Some(acc)
+}
+
+fn parse_and(mut p: Parser) -> Option<u32> {
+    let left = parse_cmp(mut p) ?? return .None
+    let acc = left
+    loop {
+        if word(mut p, "and") || take_op(mut p, "&&") {
+            p.after_op = true
+            let right = parse_cmp(mut p) ?? return .None
+            acc = binary(mut p, OP_AND, acc, right) ?? return .None
+        } else {
+            break
+        }
+    }
+    .Some(acc)
+}
+
+fn take_op(mut p: Parser, lit: str) -> bool {
+    ws(mut p)
+    if p.i + lit.len > p.s.len() { return false }
+    for k in 0..lit.len { if p.s[p.i + k] != lit.byte(k) { return false } }
+    p.i += lit.len
+    true
+}
+
+fn parse_cmp(mut p: Parser) -> Option<u32> {
+    let left = parse_add(mut p) ?? return .None
+    let acc = left
+    loop {
+        ws(mut p)
+        let pos = p.i
+        let op: u8 = if take_op(mut p, "==") { OP_EQ }
+            else if take_op(mut p, "!=") { OP_NE }
+            else if take_op(mut p, "<=") { OP_LE }
+            else if take_op(mut p, ">=") { OP_GE }
+            else if take_op(mut p, "<") { OP_LT }
+            else if take_op(mut p, ">") { OP_GT }
+            else if word(mut p, "in") { OP_IN }
+            else {
+                p.i = pos
+                break
+            }
+        p.after_op = true
+        let right = parse_add(mut p) ?? return .None
+        acc = binary(mut p, op, acc, right) ?? return .None
+    }
+    .Some(acc)
+}
+
+fn parse_add(mut p: Parser) -> Option<u32> {
+    let left = parse_mul(mut p) ?? return .None
+    let acc = left
+    loop {
+        ws(mut p)
+        let c = if p.i < p.s.len() { p.s[p.i] } else { 0 }
+        if c == '+' || c == '-' {
+            // A '-' starts subtraction only when an operand has already been read.
+            p.i += 1
+            p.after_op = true
+            let right = parse_mul(mut p) ?? return .None
+            acc = binary(mut p, if c == '+' { OP_ADD } else { OP_SUB }, acc, right) ?? return .None
+        } else { break }
+    }
+    .Some(acc)
+}
+
+fn parse_mul(mut p: Parser) -> Option<u32> {
+    let left = parse_pow(mut p) ?? return .None
+    let acc = left
+    loop {
+        ws(mut p)
+        let c = if p.i < p.s.len() { p.s[p.i] } else { 0 }
+        if c == '*' || c == '/' || c == '%' {
+            if c == '*' && p.i + 1 < p.s.len() && p.s[p.i + 1] == '*' { break }
+            p.i += 1
+            p.after_op = true
+            let right = parse_pow(mut p) ?? return .None
+            let op: u8 = if c == '*' { OP_MUL } else if c == '/' { OP_DIV } else { OP_MOD }
+            acc = binary(mut p, op, acc, right) ?? return .None
+        } else { break }
+    }
+    .Some(acc)
+}
+
+fn parse_pow(mut p: Parser) -> Option<u32> {
+    if p.depth >= MAX_DEPTH { fail_at(mut p, p.i); return .None }
+    let left = parse_unary(mut p) ?? return .None
+    if take_op(mut p, "**") {
+        p.depth += 1
+        p.after_op = true
+        let right = parse_pow(mut p) ?? return .None
+        p.depth -= 1
+        return binary(mut p, OP_POW, left, right)
+    }
+    .Some(left)
+}
+
+fn parse_unary(mut p: Parser) -> Option<u32> {
+    ws(mut p)
+    let pos = p.i
+    if word(mut p, "not") || take_op(mut p, "!") {
+        if p.depth >= MAX_DEPTH { fail_at(mut p, pos); return .None }
+        let count: u64 = 1
+        ws(mut p)
+        while word(mut p, "not") || take_op(mut p, "!") {
+            if !p.after_op || count >= MAX_DEPTH { fail_at(mut p, pos); return .None }
+            count += 1u64
+            ws(mut p)
+        }
+        let x = parse_unary(mut p) ?? return .None
+        let acc = x
+        let k: u64 = 0
+        while k < count {
+            acc = add_node(mut p, Node { kind: K_UNARY, op: OP_NOT, a: acc }) ?? return .None
+            k += 1u64
+        }
+        return .Some(acc)
+    }
+    parse_primary(mut p)
+}
+
+fn ident_char(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+/// Array literals hold only JSON number or string literals in the reference grammar.
+fn parse_array_literal(mut p: Parser) -> Option<u32> {
+    ws(mut p)
+    if p.i >= p.s.len() { fail_at(mut p, p.i); return .None }
+    let c = p.s[p.i]
+    if c == '"' || c == '\'' { return parse_string(mut p) }
+    if c >= '0' && c <= '9' { return parse_number(mut p) }
+    if c == '-' && p.i + 1u64 < p.s.len() && p.s[p.i + 1u64] >= '0' && p.s[p.i + 1u64] <= '9' {
+        return parse_number(mut p)
+    }
+    fail_at(mut p, p.i)
+    .None
+}
+
+fn parse_primary(mut p: Parser) -> Option<u32> {
+    ws(mut p)
+    if p.i >= p.s.len() { fail_at(mut p, p.i); return .None }
+    let start = p.i
+    let c = p.s[p.i]
+    if c == '(' {
+        if p.depth >= MAX_DEPTH { fail_at(mut p, start); return .None }
+        p.i += 1
+        p.depth += 1
+        let x = parse_or(mut p) ?? return .None
+        p.depth -= 1
+        if peek(mut p) != ')' { fail_at(mut p, start); return .None }
+        ws(mut p)
+        p.i += 1
+        return .Some(x)
+    }
+    if c == '[' {
+        if p.depth >= MAX_DEPTH { fail_at(mut p, start); return .None }
+        if p.array_depth > 0u64 { fail_at(mut p, start); return .None }
+        p.i += 1
+        p.array_depth += 1
+        let kids: Vec<u32> = []
+        if peek(mut p) != ']' {
+            p.depth += 1
+            loop {
+                let x = parse_array_literal(mut p) ?? return .None
+                kids.push(x)
+                let d = peek(mut p)
+                if d == ',' {
+                    ws(mut p)
+                    p.i += 1
+                    if peek(mut p) == ']' { break }
+                } else { break }
+            }
+            p.depth -= 1
+        }
+        if peek(mut p) != ']' {
+            if p.i >= p.s.len() { fail_at(mut p, start) } else { fail_at(mut p, p.i) }
+            return .None
+        }
+        ws(mut p)
+        p.i += 1
+        p.array_depth -= 1
+        return add_node(mut p, Node { kind: K_ARRAY, kids: move kids })
+    }
+    if c == '"' || c == '\'' { return parse_string(mut p) }
+    if c == '.' { return parse_field(mut p) }
+    if c == '-' && p.i + 1 < p.s.len() && (p.s[p.i + 1] >= '0' && p.s[p.i + 1] <= '9') {
+        return parse_number(mut p)
+    }
+    if c >= '0' && c <= '9' { return parse_number(mut p) }
+    if word(mut p, "null") {
+        // Redis only reads the null keyword when a space or the end follows it.
+        if p.i < p.s.len() {
+            let after = p.s[p.i]
+            if after != ' ' && after != '\t' && after != '\n' && after != '\r' { fail_at(mut p, 0); return .None }
+        }
+        return add_node(mut p, Node { kind: K_NULL })
+    }
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' {
+        // An unknown word is consumed before the error, as Redis's lexer does.
+        while p.i < p.s.len() && ident_char(p.s[p.i]) { p.i += 1 }
+        if p.array_depth == 0u64 { fail_at(mut p, 0) } else { fail_at(mut p, p.i) }
+        return .None
+    }
+    if c == '=' || c == '&' || c == '|' {
+        p.i += 1
+        if p.array_depth == 0u64 { fail_at(mut p, 0) } else { fail_at(mut p, p.i) }
+        return .None
+    }
+    if p.array_depth == 0u64 { fail_at(mut p, 0) } else { fail_at(mut p, p.i) }
+    .None
+}
+
+fn parse_string(mut p: Parser) -> Option<u32> {
+    let q = p.s[p.i]
+    let start = p.i
+    p.i += 1
+    let text: Vec<u8> = []
+    while p.i < p.s.len() {
+        let c = p.s[p.i]
+        if c == q {
+            p.i += 1
+            return add_node(mut p, Node { kind: K_STR, text: move text })
+        }
+        if c == '\\' && p.i + 1 < p.s.len() {
+            // Redis keeps the backslash in the literal's bytes: only the quote is protected.
+            text.push_byte(c)
+            text.push_byte(p.s[p.i + 1])
+            p.i += 2
+        } else {
+            text.push_byte(c)
+            p.i += 1
+        }
+    }
+    fail_at(mut p, start)
+    .None
+}
+
+fn parse_field(mut p: Parser) -> Option<u32> {
+    let start = p.i
+    p.i += 1
+    let text: Vec<u8> = []
+    while p.i < p.s.len() && ident_char(p.s[p.i]) {
+        text.push_byte(p.s[p.i])
+        p.i += 1
+    }
+    if p.i == start + 1 {
+        // A lone dot is a field with no name, which no attribute has.
+    }
+    add_node(mut p, Node { kind: K_FIELD, text: move text })
+}
+
+fn parse_number(mut p: Parser) -> Option<u32> {
+    let start = p.i
+    if p.s[p.i] == '-' { p.i += 1 }
+    while p.i < p.s.len() && p.s[p.i] >= '0' && p.s[p.i] <= '9' { p.i += 1 }
+    if p.i < p.s.len() && p.s[p.i] == '.' {
+        p.i += 1
+        while p.i < p.s.len() && p.s[p.i] >= '0' && p.s[p.i] <= '9' { p.i += 1 }
+    }
+    if p.i < p.s.len() && (p.s[p.i] == 'e' || p.s[p.i] == 'E') {
+        p.i += 1
+        let digits = p.i
+        while p.i < p.s.len() && p.s[p.i] >= '0' && p.s[p.i] <= '9' { p.i += 1 }
+        if p.i == digits {
+            if p.i >= p.s.len() { fail_at(mut p, 0) } else { fail_at(mut p, p.i) }
+            return .None
+        }
+    }
+    let x = if pulse.num.parse_double(p.s[start..p.i]) is .Some(v) { v } else {
+        let neg = p.s[start] == '-'
+        let tiny = false
+        let k: u64 = start
+        while k < p.i {
+            if p.s[k] == 'e' || p.s[k] == 'E' {
+                if k + 1 < p.i && p.s[k + 1] == '-' { tiny = true }
+                break
+            }
+            k += 1
+        }
+        let bits: u64 = if tiny { 0x8000_0000_0000_0000u64 } else { 0x7ff0_0000_0000_0000u64 }
+        std.f64.from_bits(if neg { bits | 0x8000_0000_0000_0000u64 } else { bits })
+    }
+    add_node(mut p, Node { kind: K_NUM, num: x })
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+
+@derive(std.Default)
+struct Val {
+    ok: bool = false
+    kind: u8 = 0
+    num: f64 = 0.0
+    text: Vec<u8> = []
+    arr: Vec<Val> = []
+}
+
+fn val_num(x: f64) -> Val { Val { ok: true, kind: V_NUM, num: x } }
+fn val_null() -> Val { Val { ok: true, kind: V_NULL } }
+fn val_str(s: [u8]) -> Val { Val { ok: true, kind: V_STR, text: s.to_vec() } }
+
+fn truthy(v: Val) -> bool {
+    match v.kind {
+        V_NUM => v.num != 0.0,
+        V_STR => v.text.len() > 0,
+        V_NULL => false,
+        _ => true,
+    }
+}
+
+fn num_of(v: Val) -> f64 {
+    match v.kind {
+        V_NUM => v.num,
+        V_STR => pulse.num.parse_double(v.text.view_of()) ?? 0.0,
+        _ => 0.0,
+    }
+}
+
+fn eq_vals(a: Val, b: Val) -> bool {
+    if a.kind == V_NULL || b.kind == V_NULL { return a.kind == V_NULL && b.kind == V_NULL }
+    if a.kind == V_STR && b.kind == V_STR { return a.text.view_of().eq(b.text.view_of()) }
+    let x = num_of(a)
+    let y = num_of(b)
+    x == y
+}
+
+fn cmp_num(a: Val, b: Val, op: u8) -> bool {
+    let x = num_of(a)
+    let y = num_of(b)
+    if op == OP_LT { x < y }
+    else if op == OP_LE { x <= y }
+    else if op == OP_GT { x > y }
+    else if op == OP_GE { x >= y }
+    else if op == OP_EQ { x == y }
+    else if op == OP_NE { x != y }
+    else { false }
+}
+
+fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    let n = needle.len()
+    if n == 0 { return true }
+    if n > hay.len() { return false }
+    let i: u64 = 0
+    while i + n <= hay.len() {
+        if hay[i..i + n].eq(needle) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Evaluates a compiled expression on attributes `attrs`. False for mismatches, missing fields,
+/// invalid attributes and evaluation errors alike.
+pub fn matches(prog: Program, attrs: [u8]) -> bool {
+    if !prog.ok { return false }
+    let v = eval(prog, prog.root, attrs, 0)
+    v.ok && truthy(v)
+}
+
+fn eval(prog: Program, at: u32, attrs: [u8], depth: u64) -> Val {
+    if depth > MAX_DEPTH || at.to_u64() >= prog.nodes.len() { return Val {} }
+    let n = prog.nodes[at.to_u64()]
+    match n.kind {
+        K_NUM => val_num(n.num),
+        K_STR => val_str(n.text.view_of()),
+        K_NULL => val_null(),
+        K_FIELD => lookup_field(attrs, n.text.view_of()),
+        K_ARRAY => Val { ok: true, kind: V_ARR },
+        K_UNARY => {
+            let x = eval(prog, n.a, attrs, depth + 1)
+            if !x.ok { return Val {} }
+            val_num(if truthy(x) { 0.0 } else { 1.0 })
+        },
+        K_BINARY => eval_binary(prog, n, attrs, depth + 1),
+        _ => Val {},
+    }
+}
+
+fn eval_binary(prog: Program, n: Node, attrs: [u8], depth: u64) -> Val {
+    let op = n.op
+    if op == OP_IN {
+        let left = eval(prog, n.a, attrs, depth + 1)
+        if !left.ok { return Val {} }
+        let rnode = prog.nodes[n.b.to_u64()]
+        if rnode.kind == K_ARRAY {
+            for kid in rnode.kids {
+                let rv = eval(prog, kid, attrs, depth + 1)
+                if !rv.ok { return Val {} }
+                if eq_vals(left, rv) { return val_num(1.0) }
+            }
+            return val_num(0.0)
+        }
+        let right = eval(prog, n.b, attrs, depth + 1)
+        if !right.ok { return Val {} }
+        if left.kind == V_STR && right.kind == V_STR {
+            return val_num(if contains_bytes(right.text.view_of(), left.text.view_of()) { 1.0 } else { 0.0 })
+        }
+        if right.kind == V_ARR {
+            let i: u64 = 0
+            while i < right.arr.len() {
+                if eq_vals(left, right.arr[i]) { return val_num(1.0) }
+                i += 1
+            }
+        }
+        return val_num(0.0)
+    }
+    // Both sides are always evaluated: a missing field invalidates the element even in a branch
+    // that logic might not need.
+    let a = eval(prog, n.a, attrs, depth + 1)
+    let b = eval(prog, n.b, attrs, depth + 1)
+    if !a.ok || !b.ok { return Val {} }
+    if op == OP_AND { return val_num(if truthy(a) && truthy(b) { 1.0 } else { 0.0 }) }
+    if op == OP_OR { return val_num(if truthy(a) || truthy(b) { 1.0 } else { 0.0 }) }
+    if op == OP_EQ { return val_num(if eq_vals(a, b) { 1.0 } else { 0.0 }) }
+    if op == OP_NE { return val_num(if eq_vals(a, b) { 0.0 } else { 1.0 }) }
+    if op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE { return val_num(if cmp_num(a, b, op) { 1.0 } else { 0.0 }) }
+    if op == OP_ADD { return val_num(num_of(a) + num_of(b)) }
+    let x = num_of(a)
+    let y = num_of(b)
+    if op == OP_SUB { return val_num(x - y) }
+    if op == OP_MUL { return val_num(x * y) }
+    if op == OP_DIV { return val_num(x / y) }
+    if op == OP_MOD {
+        let q = std.f64.trunc(x / y)
+        return val_num(x - q * y)
+    }
+    if op == OP_POW { return val_num(std.f64.pow(x, y)) }
+    Val {}
+}
+
+// ---------------------------------------------------------------------------
+// JSON attributes
+
+struct Json {
+    s: [u8]
+    i: u64 = 0
+    bad: bool = false
+}
+
+fn jws(mut j: Json) { while j.i < j.s.len() && (j.s[j.i] == ' ' || j.s[j.i] == '\t' || j.s[j.i] == '\n' || j.s[j.i] == '\r') { j.i += 1 } }
+
+fn jfail(mut j: Json) -> Val { j.bad = true; Val {} }
+
+fn jhex(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { (c - '0').to_i64() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
+    else { -1 }
+}
+
+fn jutf8(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7f { out.push_byte(cp.to_u8()) }
+    else if cp <= 0x7ff {
+        out.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3f)).to_u8())
+    }
+}
+
+fn jstring(mut j: Json) -> Option<Vec<u8>> {
+    jws(mut j)
+    if j.i >= j.s.len() || j.s[j.i] != '"' { j.bad = true; return .None }
+    j.i += 1
+    let out: Vec<u8> = []
+    while j.i < j.s.len() {
+        let c = j.s[j.i]
+        j.i += 1
+        if c == '"' { return .Some(move out) }
+        if c == '\\' {
+            if j.i >= j.s.len() { j.bad = true; return .None }
+            let e = j.s[j.i]
+            j.i += 1
+            if e == '"' { out.push_byte('"') }
+            else if e == '\\' { out.push_byte('\\') }
+            else if e == '/' { out.push_byte('/') }
+            else if e == 'b' { out.push_byte(8) }
+            else if e == 'f' { out.push_byte(12) }
+            else if e == 'n' { out.push_byte(10) }
+            else if e == 'r' { out.push_byte(13) }
+            else if e == 't' { out.push_byte(9) }
+            else if e == 'u' {
+                if j.i + 4 > j.s.len() { j.bad = true; return .None }
+                let cp: u32 = 0
+                for k in 0..4 {
+                    let d = jhex(j.s[j.i + k])
+                    if d < 0 { j.bad = true; return .None }
+                    cp = (cp << 4) | d.to_u32()
+                }
+                j.i += 4
+                jutf8(mut out, cp)
+            } else { j.bad = true; return .None }
+        } else { out.push_byte(c) }
+    }
+    j.bad = true
+    .None
+}
+
+fn jnumber(mut j: Json) -> Val {
+    let start = j.i
+    if j.i < j.s.len() && j.s[j.i] == '-' { j.i += 1 }
+    let d0 = j.i
+    while j.i < j.s.len() && j.s[j.i] >= '0' && j.s[j.i] <= '9' { j.i += 1 }
+    if j.i == d0 { j.bad = true; return Val {} }
+    if j.i < j.s.len() && j.s[j.i] == '.' {
+        j.i += 1
+        let d1 = j.i
+        while j.i < j.s.len() && j.s[j.i] >= '0' && j.s[j.i] <= '9' { j.i += 1 }
+        if j.i == d1 { j.bad = true; return Val {} }
+    }
+    if j.i < j.s.len() && (j.s[j.i] == 'e' || j.s[j.i] == 'E') {
+        j.i += 1
+        if j.i < j.s.len() && (j.s[j.i] == '+' || j.s[j.i] == '-') { j.i += 1 }
+        let d2 = j.i
+        while j.i < j.s.len() && j.s[j.i] >= '0' && j.s[j.i] <= '9' { j.i += 1 }
+        if j.i == d2 { j.bad = true; return Val {} }
+    }
+    if pulse.num.parse_double(j.s[start..j.i]) is .Some(x) { return val_num(x) }
+    // Valid JSON number that is outside f64: Redis keeps it as an infinity or signed zero.
+    let neg = j.s[start] == '-'
+    let tiny = false
+    let k: u64 = start
+    while k < j.i {
+        if j.s[k] == 'e' || j.s[k] == 'E' {
+            if k + 1 < j.i && j.s[k + 1] == '-' { tiny = true }
+            break
+        }
+        k += 1
+    }
+    let bits: u64 = if tiny { 0x8000_0000_0000_0000u64 } else { 0x7ff0_0000_0000_0000u64 }
+    let x = std.f64.from_bits(if neg { bits | 0x8000_0000_0000_0000u64 } else { bits })
+    val_num(x)
+}
+
+fn jvalue(mut j: Json, depth: u64) -> Val {
+    jws(mut j)
+    if j.i >= j.s.len() { j.bad = true; return Val {} }
+    if depth > MAX_JSON_DEPTH { j.bad = true; return Val {} }
+    let c = j.s[j.i]
+    if c == '"' {
+        let .Some(s) = jstring(mut j) else { return Val {} }
+        return Val { ok: true, kind: V_STR, text: move s }
+    }
+    if c == '{' {
+        // An object value is syntactically accepted but not a usable scalar.
+        jskip(mut j, depth + 1)
+        return Val { ok: true, kind: 64 }
+    }
+    if c == '[' {
+        j.i += 1
+        let arr: Vec<Val> = []
+        jws(mut j)
+        if j.i < j.s.len() && j.s[j.i] == ']' { j.i += 1; return Val { ok: true, kind: V_ARR, arr: move arr } }
+        loop {
+            let v = jvalue(mut j, depth + 1)
+            if j.bad { return Val {} }
+            arr.push(move v)
+            jws(mut j)
+            if j.i >= j.s.len() { j.bad = true; return Val {} }
+            if j.s[j.i] == ',' { j.i += 1; continue }
+            if j.s[j.i] == ']' { j.i += 1; break }
+            j.bad = true
+            return Val {}
+        }
+        return Val { ok: true, kind: V_ARR, arr: move arr }
+    }
+    if c == 't' {
+        if j.i + 4 <= j.s.len() && j.s[j.i..j.i + 4].eq(b"true") { j.i += 4; return val_num(1.0) }
+        j.bad = true; return Val {}
+    }
+    if c == 'f' {
+        if j.i + 5 <= j.s.len() && j.s[j.i..j.i + 5].eq(b"false") { j.i += 5; return val_num(0.0) }
+        j.bad = true; return Val {}
+    }
+    if c == 'n' {
+        if j.i + 4 <= j.s.len() && j.s[j.i..j.i + 4].eq(b"null") { j.i += 4; return val_null() }
+        j.bad = true; return Val {}
+    }
+    jnumber(mut j)
+}
+
+/// Skips a JSON value without building it, for unused nested objects.
+fn jskip(mut j: Json, depth: u64) {
+    if depth > MAX_JSON_DEPTH { j.bad = true; return }
+    jws(mut j)
+    if j.i >= j.s.len() { j.bad = true; return }
+    let c = j.s[j.i]
+    if c == '"' { let _ = jstring(mut j); return }
+    if c == '{' {
+        j.i += 1
+        jws(mut j)
+        if j.i < j.s.len() && j.s[j.i] == '}' { j.i += 1; return }
+        loop {
+            let _ = jstring(mut j)
+            if j.bad { return }
+            jws(mut j)
+            if j.i >= j.s.len() || j.s[j.i] != ':' { j.bad = true; return }
+            j.i += 1
+            jskip(mut j, depth + 1)
+            if j.bad { return }
+            jws(mut j)
+            if j.i >= j.s.len() { j.bad = true; return }
+            if j.s[j.i] == ',' { j.i += 1; continue }
+            if j.s[j.i] == '}' { j.i += 1; return }
+            j.bad = true; return
+        }
+    }
+    if c == '[' {
+        j.i += 1
+        jws(mut j)
+        if j.i < j.s.len() && j.s[j.i] == ']' { j.i += 1; return }
+        loop {
+            jskip(mut j, depth + 1)
+            if j.bad { return }
+            jws(mut j)
+            if j.i >= j.s.len() { j.bad = true; return }
+            if j.s[j.i] == ',' { j.i += 1; continue }
+            if j.s[j.i] == ']' { j.i += 1; return }
+            j.bad = true; return
+        }
+    }
+    if c == 't' || c == 'f' || c == 'n' {
+        let _ = jvalue(mut j, depth + 1)
+        return
+    }
+    let _ = jnumber(mut j)
+}
+
+/// Value of a top-level field in `attrs`, or an error when `attrs` is not a JSON object, is
+/// malformed, the field is missing, or its value is an object.
+fn lookup_field(attrs: [u8], name: [u8]) -> Val {
+    if attrs.len() == 0 { return Val {} }
+    let j = Json { s: attrs, i: 0 }
+    jws(mut j)
+    if j.i >= j.s.len() || j.s[j.i] != '{' { return Val {} }
+    j.i += 1
+    jws(mut j)
+    if j.i >= j.s.len() { return Val {} }
+    let found: Val = Val {}
+    let has = false
+    if j.s[j.i] == '}' {
+        j.i += 1
+        jws(mut j)
+        if j.i != j.s.len() { return Val {} }
+        return Val {}
+    }
+    loop {
+        let .Some(key) = jstring(mut j) else { return Val {} }
+        jws(mut j)
+        if j.i >= j.s.len() || j.s[j.i] != ':' { return Val {} }
+        j.i += 1
+        let v = jvalue(mut j, 0)
+        if j.bad { return Val {} }
+        if !has && key.view_of().eq(name) {
+            if v.kind != V_ARR && v.kind != V_NUM && v.kind != V_STR && v.kind != V_NULL { return Val {} }
+            found = v
+            has = true
+        }
+        jws(mut j)
+        if j.i >= j.s.len() { return Val {} }
+        if j.s[j.i] == ',' { j.i += 1; continue }
+        if j.s[j.i] == '}' { j.i += 1; break }
+        return Val {}
+    }
+    jws(mut j)
+    if j.i != j.s.len() { return Val {} }
+    if !has { return Val {} }
+    found
+}

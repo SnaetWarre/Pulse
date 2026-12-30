@@ -1,0 +1,89 @@
+namespace pulse.cmd_vector
+
+priv fn reply(mut db: pulse.db.Db, lines: str) -> str needs { std.test.Asserts } {
+    let last: str = ""
+    for line in lines.split("; ") {
+        let words = line.split(" ")
+        let b = std.bytes.Bytes.new()
+        pulse.resp.array(mut b, words.len())
+        for w in words { pulse.resp.bulk(mut b, std.bytes.of_str(if w == "''" { "" } else { w })) }
+        let req = b.into_vec()
+        let p = pulse.resp.Parser.new()
+        assert p.next(req) is .Ready
+        let out = std.bytes.Bytes.new()
+        let _ = pulse.cmd.exec(mut db, p, req, 1000, mut out)
+        p.finish()
+        last = pulse.ctx.bytes_to_str(out.view_of()).replace("\r\n", " ")
+    }
+    last
+}
+
+test "vector commands reply as Redis does" {
+    for (lines, want) in [
+        ("VADD v VALUES 2 1 0 a; VCARD v", ":1 "),
+        ("VADD v VALUES 2 1 0 a; VDIM v", ":2 "),
+        ("VADD v VALUES 2 1 0 a; VISMEMBER v a", ":1 "),
+        ("VADD v VALUES 2 1 0 a; VISMEMBER v z", ":0 "),
+        ("VADD v VALUES 2 1 0 a; VEMB v a", "*2 $1 1 $1 0 "),
+        ("VADD v VALUES 2 1 0 a; VGETATTR v a", "$-1 "),
+        ("VADD v VALUES 2 1 0 a SETATTR {\"x\":1}; VGETATTR v a", "$7 {\"x\":1} "),
+        ("VADD v VALUES 2 1 0 a; VADD v VALUES 2 0 1 b; VRANGE v - +", "*2 $1 a $1 b "),
+        ("VADD v VALUES 2 1 0 a; VADD v VALUES 2 0 1 b; VRANGE v (a +", "*1 $1 b "),
+        ("VADD v VALUES 2 1 0 a; VREM v a; EXISTS v", ":0 "),
+        ("VADD v VALUES 2 1 0 a; VREM v a; VRANGE v - +", "*0 "),
+        ("VADD v VALUES 2 1 0 a; VSETATTR v a {\"x\":1}; VGETATTR v a", "$7 {\"x\":1} "),
+        ("VADD v VALUES 2 1 0 a; VSETATTR v a ''; VGETATTR v a", "$-1 "),
+        ("VADD v VALUES 2 1 0 a; TYPE v", "+vectorset "),
+        ("VADD v VALUES 2 1 0 a; OBJECT ENCODING v", "$3 raw "),
+        ("VADD v VALUES 2 1 0 a; COPY v v2", "-ERR not supported for this module key "),
+        ("VADD v VALUES 2 1 0 a; RENAME v w; TYPE w", "+vectorset "),
+        ("VADD v VALUES 2 1 0 a; VLINKS v missing", "$-1 "),
+        ("VDIM missing", "-ERR key does not exist "),
+        ("VCARD missing", ":0 "),
+        ("VINFO missing", "*-1 "),
+        ("SET s x; VADD s VALUES 2 1 0 a", "-WRONGTYPE Operation against a key holding the wrong kind of value "),
+        ("SET s x; VCARD s", "-WRONGTYPE Operation against a key holding the wrong kind of value "),
+        ("VADD v VALUES 2 1 0 a; VADD v VALUES 2 1 2 c REDUCE 2", "-ERR invalid option after element "),
+        ("VADD v VALUES 2 1 0 a; VADD v VALUES 2 1 2 b M 4", "-ERR asked M value mismatch with existing vector set "),
+        ("VADD v VALUES 2 1 0 a; VSIM v ELE missing", "-ERR element not found in set "),
+        ("VADD v VALUES 2 1 0 a; VSIM v ELE a TRUTH WITHSCORES", "*2 $1 a $1 1 "),
+        ("VADD v VALUES 2 1 0 a; VSIM v VALUES 2 1 0 TRUTH", "*1 $1 a "),
+        ("VADD v VALUES 2 1 0 a; VSIM v VALUES 3 1 2 3", "-ERR Vector dimension mismatch - got 3 but set has 2 "),
+        ("VSIM missing ELE a", "*0 "),
+        ("VADD v VALUES 2 1 0 a; DUMP v; RESTORE u 0 nope", "-ERR DUMP payload version or checksum are wrong "),
+    ] {
+        let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+        assert reply(mut db, lines) == want
+    }
+}
+
+priv fn run_raw(mut db: pulse.db.Db, words: Vec<Vec<u8>>) -> Vec<u8> needs { std.test.Asserts } {
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, words.len())
+    for w in words { pulse.resp.bulk(mut b, w.view_of()) }
+    let req = b.into_vec()
+    let p = pulse.resp.Parser.new()
+    assert p.next(req) is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec(mut db, p, req, 1000, mut out)
+    p.finish()
+    out.view_of().to_vec()
+}
+
+test "vector dump and restore keep members, vectors and attributes" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+    assert reply(mut db, "VADD v VALUES 3 1 2 3 a SETATTR {\"x\":1}") == ":1 "
+    assert reply(mut db, "VADD v VALUES 3 4 5 6 b") == ":1 "
+    let dump = run_raw(mut db, [b"DUMP".to_vec(), b"v".to_vec()])
+    assert dump.len() > 20u64 && dump[0] == '$'
+    let cr = std.bytes.find_byte(dump.view_of(), 0u64, dump.len(), 13u8)
+    let text = pulse.ctx.bytes_to_str(dump[1u64..cr])
+    let n = pulse.num.parse_i64(std.bytes.of_str(text)) ?? 0i64
+    assert n > 0i64
+    let payload = dump[cr + 2u64..cr + 2u64 + n.to_u64()].to_vec()
+    assert run_raw(mut db, [b"DEL".to_vec(), b"v".to_vec()]) == b":1\r\n"
+    assert run_raw(mut db, [b"RESTORE".to_vec(), b"w".to_vec(), b"0".to_vec(), payload]) == b"+OK\r\n"
+    assert reply(mut db, "VCARD w") == ":2 "
+    assert reply(mut db, "VGETATTR w a") == "$7 {\"x\":1} "
+    assert reply(mut db, "VEMB w a") == "*3 $17 0.992125928401947 $17 2.007874011993408 $1 3 "
+}

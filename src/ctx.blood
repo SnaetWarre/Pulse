@@ -469,6 +469,8 @@ pub struct Ctx {
     pub capture_journal: bool = false
     /// A log write failed while replies had to wait for the log. The loop stops before sending them.
     pub io_failed: bool = false
+    /// Next vset-uid handed to a newly created vector set.
+    pub next_vset_uid: u64 = 0
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
