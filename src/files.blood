@@ -4,45 +4,45 @@ namespace pulse.files
 
 /// What a command wants done.
 @derive(Copy, Eq)
-pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Tls }
+pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Disk(pulse.save.Ask) }
 
-/// `back` is how far before the end of the output the reply `+OK` starts, in case it goes wrong, and 0 if
-/// the client gets none. `text` is what to save, and `changed` the settings with their old and new values, to
+/// `back` is how far before the end of the output the reply starts, in case it goes wrong, and 0 if the
+/// client gets none. `text` is what to save, and `changed` the settings with their old and new values, to
 /// go back if it goes wrong.
-pub struct Wish { pub task: Task, pub back: u64, pub text: Vec<u8> = [], pub changed: Vec<(str, str, str)> = [], pub blame: str = "" }
+pub struct Wish {
+    pub task: Task
+    pub command: u64 = 0
+    pub back: u64
+    pub text: Vec<u8> = []
+    pub changed: Vec<(str, str, str)> = []
+}
 
 pub const OK_LEN: u64 = 5
 
-/// Leaves a wish, and replies as if it went well.
-pub fn wish(mut ctx: pulse.ctx.Ctx, task: Task, mut out: std.bytes.Bytes) {
+/// Leaves a wish of `command`, and replies as if it went well.
+pub fn wish(mut ctx: pulse.ctx.Ctx, command: u64, task: Task, mut out: std.bytes.Bytes, reply: str = "OK") {
     let b = std.bytes.Bytes.new()
     if task == .SaveUsers { for line in pulse.cmd_acl.lines(ctx, true) { b.push_bytes(line); b.push_byte('\n') } }
-    ctx.wishes.push(Wish { task, back: OK_LEN, text: b.into_vec() })
-    pulse.resp.simple(mut out, "OK")
+    let before = out.len()
+    pulse.resp.simple_str(mut out, reply)
+    ctx.wishes.push(Wish { task, command, back: out.len() - before, text: b.into_vec() })
     ctx.db.news = true
 }
 
-/// Leaves the wish to listen where the settings that have `changed` say.
-pub fn wish_listen(mut ctx: pulse.ctx.Ctx, move changed: Vec<(str, str, str)>, mut out: std.bytes.Bytes) {
-    ctx.wishes.push(Wish { task: .Listen, back: OK_LEN, changed: move changed })
-    pulse.resp.simple(mut out, "OK")
-    ctx.db.news = true
-}
-
-/// Leaves the wish to apply changed TLS settings, and any listener changes with them.
-pub fn wish_tls(mut ctx: pulse.ctx.Ctx, move changed: Vec<(str, str, str)>, blame: str, mut out: std.bytes.Bytes) {
-    ctx.wishes.push(Wish { task: .Tls, back: OK_LEN, changed: move changed, blame: blame.clone() })
+/// Leaves the wish to listen where the settings that `changed` say, or to check a new directory.
+pub fn wish_listen(mut ctx: pulse.ctx.Ctx, command: u64, move changed: Vec<(str, str, str)>, mut out: std.bytes.Bytes) {
+    ctx.wishes.push(Wish { task: .Listen, command, back: OK_LEN, changed: move changed })
     pulse.resp.simple(mut out, "OK")
     ctx.db.news = true
 }
 
 /// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
-pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.ears.Sockets, pulse.tls.Ops } {
+pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops } {
     let gone = false
     let wishes = std.mem.take(mut ctx.wishes)
     for i in 0..wishes.len() {
-        let w = wishes[i].clone()
-        let why: Option<str> = match w.task {
+        let task = wishes[i].task
+        let why: Option<str> = match task {
             .LoadUsers => match load_users(ctx) {
                 .Ok(users) => {
                     if pulse.cmd_acl.adopt(mut ctx, users, sid) { gone = true }
@@ -50,59 +50,52 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
                 },
                 .Err(text) => .Some("ERR $text"),
             },
-            .SaveUsers => if replace(in_dir(ctx, ctx.config_get(b"aclfile") ?? ""), w.text, ctx.process.id) is .None { .None } else { .Some("ERR There was an error trying to save the ACLs. Please check the server logs for more information") },
+            .SaveUsers => if replace(in_dir(ctx, ctx.config_get(b"aclfile") ?? ""), wishes[i].text.clone(), ctx.process.id) is .None { .None } else { .Some("ERR There was an error trying to save the ACLs. Please check the server logs for more information") },
             .RewriteConfig => rewrite_config(ctx),
-            .Listen => match listen(mut ctx, w.changed.clone()) {
+            .Listen => match listen(mut ctx, wishes[i].changed.clone()) {
                 .None => .None,
-                .Some(text) => { undo(mut ctx, mut wishes, i); .Some(text) },
+                .Some(text) => { undo(mut ctx, mut wishes, i); reconcile(mut ctx); .Some(text) },
             },
-            .Tls => {
-                match pulse.tls.Ops.configure(mut ctx) {
-                    .Err(_) => {
-                        undo(mut ctx, mut wishes, i)
-                        let blamed = if w.blame.len > 0 { w.blame.clone() } else { blame_tls(w.changed) }
-                        .Some("ERR CONFIG SET failed (possibly related to argument '$blamed') - Unable to update TLS configuration. Check server logs.")
-                    },
-                    .Ok(_) => {
-                        if touches_listeners(w.changed) {
-                            match listen(mut ctx, w.changed.clone()) {
-                                .None => .None,
-                                .Some(text) => { undo(mut ctx, mut wishes, i); .Some(text) },
-                            }
-                        } else { .None }
-                    },
-                }
-            },
+            .Disk(ask) => pulse.save.Disk.perform(mut ctx, ask),
         }
-        let back = wishes[i].back
-        let .Some(text) = why else { continue }
-        let reply = std.bytes.Bytes.new()
-        pulse.resp.error(mut reply, std.bytes.of_str(text))
-        pulse.stats.note_error(mut ctx, reply.view_of())
+        // Who stops the server hears nothing.
+        let text = why ?? if ctx.shutdown { "" } else { continue }
+        if text.len > 0 && wishes[i].command != 0 { ctx.stats.counts[wishes[i].command].failed += 1 }
         // Without a reply, as after CLIENT REPLY OFF, there is nothing to correct.
+        let back = wishes[i].back
         if back == 0 { continue }
         let at = out.len() - back
-        let rest = out.view_of()[at + OK_LEN..out.len()].to_vec()
+        let rest = out.view_of()[std.bytes.find_byte(out.view_of(), at, out.len(), '\n') + 1..out.len()].to_vec()
         out.truncate(at)
-        out.push_bytes(reply.view_of())
+        if text.len > 0 {
+            pulse.resp.error(mut out, std.bytes.of_str(text))
+            pulse.stats.note_error(mut ctx, out.view_of()[at..out.len()])
+        }
         out.push_bytes(rest)
     }
     gone
 }
 
-fn blame_tls(changed: Vec<(str, str, str)>) -> str {
-    for (name, _, _) in changed { if name.starts_with("tls-") { return name.clone() } }
-    ""
-}
-
-fn touches_listeners(changed: Vec<(str, str, str)>) -> bool {
-    for (name, _, _) in changed {
-        if name == "bind" || name == "port" || name == "tls-port" || name == "tcp-keepalive" { return true }
-    }
-    false
-}
-
 fn in_dir(ctx: pulse.ctx.Ctx, path: str) -> str { pulse.config.absolute(path, ctx.config_get(b"dir") ?? "/") }
+
+fn why_not_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let about = try { std.sys.Fs.stat(path)? } catch { e => return .Some(match e.kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .NotDir => "Not a directory",
+        .Other { code } => if code == 20 { "Not a directory" } else if code == 13 { "Permission denied" } else { "Invalid argument" },
+        _ => "Invalid argument",
+    }) }
+    if about.kind is .Dir { .None } else { .Some("Not a directory") }
+}
+
+fn config_set_failed(name: [u8], why: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR CONFIG SET failed (possibly related to argument '")
+    pulse.cmd.push_cstr(mut b, name)
+    b.push_str("') - $why")
+    b.to_str() ?? "ERR CONFIG SET failed"
+}
 
 /// The users that the file of the setting `aclfile` names.
 pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs { std.sys.Fs } {
@@ -111,22 +104,64 @@ pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs 
     pulse.cmd_acl.parse(text, name, pulse.cmd_acl.open_channels(ctx))
 }
 
-fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets } {
+fn tls_blame(changed: Vec<(str, str, str)>) -> str {
+    let first = ""
+    for (name, _, _) in changed {
+        if name.starts_with("tls-") {
+            if first == "" { first = name.clone() }
+            if name != "tls-port" { return name.clone() }
+        }
+    }
+    first
+}
+
+fn listen(mut ctx: pulse.ctx.Ctx, changed: Vec<(str, str, str)>) -> Option<str> needs { pulse.ears.Sockets, std.sys.Fs, pulse.save.Disk, pulse.tls.Ops } {
     // What this command didn't name stays as it is, even if a later one in the same MULTI does.
     let hosts = ctx.hosts.clone()
     let port = ctx.port
     let tls_port = ctx.tls_port
+    let places = false
+    let tls_changed = false
+    let aof: Option<bool> = .None
     // Redis blames the first of the listener settings.
     let blamed = ""
+    let dir: Option<str> = .None
     for (name, _, new) in changed {
-        if name == "bind" { hosts = pulse.ears.words(new) }
-        else if name == "port" { port = (pulse.cmd.parse_int(std.bytes.of_str(new)) ?? 0).to_u16() }
-        else if name == "tls-port" { tls_port = (pulse.cmd.parse_int(std.bytes.of_str(new)) ?? 0).to_u16() }
+        if name == "bind" { hosts = pulse.ears.words(new); places = true }
+        else if name == "port" { port = (pulse.cmd.parse_int(std.bytes.of_str(new)) ?? 0).to_u16(); places = true }
+        else if name == "tls-port" { tls_port = (pulse.cmd.parse_int(std.bytes.of_str(new)) ?? 0).to_u16(); places = true }
+        else if name == "tcp-keepalive" { places = true; continue }
+        else if name == "dir" { dir = .Some(new.clone()); continue }
+        else if name == "appendonly" { aof = .Some(new == "yes"); continue }
+        else if name.starts_with("tls-") { tls_changed = true; continue }
         else { continue }
         if blamed == "" { blamed = name.clone() }
     }
-    if pulse.ears.listen(mut ctx, move hosts, port, tls_port, false) is .Ok(_) { return .None }
-    .Some("ERR CONFIG SET failed (possibly related to argument '$blamed') - ${if blamed == "bind" { "Failed to bind to specified addresses." } else { "Unable to listen on this port. Check server logs." }}")
+    if dir is .Some(path) {
+        let why: Option<str> = if path.len == 0 { .Some("No such file or directory") } else { why_not_dir(path) }
+        if why is .Some(text) { return .Some(config_set_failed(std.bytes.of_str("dir"), text)) }
+    }
+    if tls_changed {
+        match pulse.tls.Ops.configure(mut ctx) {
+            .Ok(_) => {},
+            .Err(_) => {
+                let at = tls_blame(changed)
+                return .Some(config_set_failed(std.bytes.of_str(at), "Unable to update TLS configuration. Check server logs."))
+            },
+        }
+    }
+    if places {
+        if pulse.ears.listen(mut ctx, move hosts, port, tls_port, false) is .Err(_) {
+            return .Some("ERR CONFIG SET failed (possibly related to argument '$blamed') - ${if blamed == "bind" { "Failed to bind to specified addresses." } else { "Unable to listen on this port. Check server logs." }}")
+        }
+    }
+    if aof is .Some(on) {
+        match pulse.save.Disk.perform(mut ctx, .Aof { on }) {
+            .None => {},
+            .Some(why) => return .Some(config_set_failed(std.bytes.of_str("appendonly"), why)),
+        }
+    }
+    .None
 }
 
 /// Takes back what the command of wish `i` changed, unless a later one has changed it again. That one then
@@ -144,6 +179,21 @@ fn undo(mut ctx: pulse.ctx.Ctx, mut wishes: Vec<Wish>, i: u64) {
     }
 }
 
+/// Puts every effect outside `Ctx.config` back to what the restored settings ask. A failed
+/// multi-setting `CONFIG SET` calls this after `undo`: listeners, append-only mode, and in a branch
+/// with TLS the TLS listeners, all follow the settings again.
+pub fn reconcile(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops } {
+    let want_aof = ctx.config_get(b"appendonly") == .Some("yes")
+    if want_aof != ctx.aof_on || want_aof && ctx.aof.is_none() {
+        let _ = pulse.save.Disk.perform(mut ctx, .Aof { on: want_aof })
+    }
+    let hosts = pulse.ears.words(ctx.config_get(b"bind") ?? "127.0.0.1")
+    let port = (pulse.cmd.parse_int(std.bytes.of_str(ctx.config_get(b"port") ?? "0")) ?? 0).to_u16()
+    let tls_port = (pulse.cmd.parse_int(std.bytes.of_str(ctx.config_get(b"tls-port") ?? "0")) ?? 0).to_u16()
+    let _ = pulse.ears.listen(mut ctx, move hosts, port, tls_port, false)
+    if ctx.tls.ossl is .Some(_) { let _ = pulse.tls.Ops.configure(mut ctx) }
+}
+
 /// Writes the settings to the configuration file. Gives the error, if any.
 fn rewrite_config(ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs } {
     let old = try { std.sys.Fs.read(ctx.config_file)? } catch { err => if err.kind == .NotFound { [] } else { return .Some("ERR Rewriting config file: ${err.kind}") } }
@@ -158,6 +208,7 @@ fn replace(path: str, text: [u8], id: i32) -> Option<str> needs { std.sys.Fs } {
     try {
         write(draft, text)?
         std.sys.Fs.rename(draft, path)?
+        pulse.snapshot.sync_dir(path)?
         .None
     } catch {
         err => {
@@ -176,5 +227,5 @@ fn write(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, text)?
-    std.sys.Fs.sync(fd, .Ordered)?
+    std.sys.Fs.sync(fd, .Stable)?
 }

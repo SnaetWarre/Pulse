@@ -86,6 +86,8 @@ struct Run {
     limit: u64 = 0
     /// `Db.journaling`, which is off meanwhile.
     journaling: bool = false
+    /// Where the writes of this script begin in the log, or `std.u64.MAX` for none.
+    journal: u64 = std.u64.MAX
 }
 
 /// A function of a library.
@@ -319,6 +321,7 @@ pub fn run(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move e: Engine, j
         end(mut ctx, ses, move eng)
         return .Continue
     }
+    if !ses.in_exec { eng.run.journal = pulse.cmd.journal_begin(ctx) ?? std.u64.MAX }
     let until = if ctx.busy_ns == 0 { std.u64.MAX } else { eng.run.began_ns.saturating_add(ctx.busy_ns) }
     if go(mut ctx, ses, move eng, until, mut out) { return .Continue }
     if job.function { for i in 0..p.argc() { ctx.scripts.command.push(p.arg(buf, i).to_vec()) } }
@@ -338,6 +341,8 @@ pub fn go_on(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.
     ctx.scripts.mark = ctx.db.journal.len()
     if ctx.scripts.mark == 0 { std.mem.swap(mut ctx.db.journal, mut ctx.scripts.held) } else { ctx.db.journal.push_bytes(ctx.scripts.held.view_of()) }
     ctx.scripts.held.clear()
+    // The bytes before the script may have gone to the log meanwhile; its writes start here now.
+    if eng.run.journal != std.u64.MAX { eng.run.journal = ctx.scripts.mark }
     if ctx.scripts.kill {
         eng.vm.failed = eng.vm.place()
         let b = std.bytes.Bytes.new()
@@ -414,7 +419,7 @@ fn suspend(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
 /// Cleans up after a script.
 fn end(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
     let eng = move e
-    if !ses.in_exec { ctx.db.journal_group(ctx.scripts.mark) }
+    pulse.cmd.journal_end(mut ctx, if eng.run.journal == std.u64.MAX { .None } else { .Some(eng.run.journal) })
     if !eng.run.function {
         // Setting a field that exists needs no memory.
         let _ = eng.vm.heap.replace(eng.globals, .Str(eng.words.keys), .Nil)
@@ -589,6 +594,16 @@ fn call_host(mut ctx: pulse.ctx.Ctx, mut e: Engine, id: u32, c: pulse.lua.Args) 
     }
     e.vm.stack[c.at] = r
     1
+}
+
+/// Host calls during a library load: only what its early table exposes, so loading stays
+/// apart from command execution.
+fn load_host(mut ctx: pulse.ctx.Ctx, mut e: Engine, id: u32, c: pulse.lua.Args) -> Option<pulse.lua.Exit> {
+    let r: Option<()> = try {
+        if id == LOG { log(mut ctx, mut e, c)? } else { register(mut e, c)? }
+        .Some(())
+    } catch { pulse.lua.Raise {} => .None }
+    if r is .Some(_) { e.vm.host_done(c, 0) } else { e.vm.host_failed() }
 }
 
 /// Raises an error of the `redis` table.

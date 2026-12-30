@@ -255,6 +255,10 @@ priv layer FakePoll: std.sys.Poll needs { Kernel } {
     fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
 }
 
+priv layer FakeDisk: pulse.save.Disk {
+    fn perform(mut _ctx: pulse.ctx.Ctx, _ask: pulse.save.Ask) -> Option<str> { .None }
+}
+
 layer NoEars: pulse.ears.Sockets {
     fn tcp(_ip: std.sys.IpAddr, _port: u16, _backlog: i32) -> (i32, u16) fails { std.sys.IoError } { fail unused() }
     fn stop(_fd: i32) {}
@@ -301,7 +305,7 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(boo
     let expect = replies(w, s.tail)
     let n = s
     provide { FakeKernel } {
-        provide { FakePoll, FakeNet, std.sys.MemFs, NoEars, NoTls } {
+        provide { FakePoll, FakeNet, FakeDisk, std.sys.MemFs, NoEars, NoTls } {
             let made0 = s.made.to_u64()
             let c = conn_new(3)
             c.inbox.push_bytes(input[s.in_from.to_u64()..s.taken.to_u64()])

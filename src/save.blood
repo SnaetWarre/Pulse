@@ -1,0 +1,584 @@
+/// When and how the data goes to disk: snapshots, the child processes that write them, and what INFO
+/// says of it. Commands only ask for it. The event loop does it, because commands don't touch files.
+namespace pulse.save
+
+/// What a child process is there for.
+@derive(Copy, Eq)
+pub enum Job { Save, Rewrite }
+
+/// What a command asks for (`pulse.files.Task.Disk`).
+@derive(Copy, Eq)
+pub enum Ask {
+    Save
+    Background
+    /// Save (or don't, or as the rules say), and stop. With `force`, stop even if that fails.
+    Stop { save: Option<bool>, force: bool }
+    /// DEBUG RELOAD.
+    Reload { save: bool, flush: bool, merge: bool }
+    /// All keys are gone, so what is on disk must go too.
+    Emptied
+    /// `CONFIG SET appendonly`.
+    Aof { on: bool }
+    /// `BACKUP` commands.
+    BackupStart
+    BackupSeal
+    BackupAbort
+    BackupCleanup
+}
+
+/// A child at work.
+struct Work {
+    child: pulse.process.Child
+    job: Job
+    since_ms: i64
+    /// The changes that it has.
+    dirty: u64
+    keys: u64
+    written: u64 = 0
+    /// Memory that it doesn't share, the most of that, and when it said so.
+    own: u64 = 0
+    peak: u64 = 0
+    told_ms: i64 = 0
+    temp: str
+}
+
+/// How the work of one kind has gone so far.
+@derive(Copy)
+pub struct Record {
+    pub ok: bool = true
+    pub started: u64 = 0
+    /// Failures since it last went well.
+    pub failures: u64 = 0
+    /// How many seconds the last one took, -1 when there was none.
+    pub seconds: i64 = -1
+    pub own: u64 = 0
+    /// When it was last tried.
+    tried_ms: i64 = 0
+}
+
+/// `Ctx.save`.
+pub struct State {
+    /// The `save` setting: after so many seconds with so many changes.
+    rules: Vec<(u64, u64)> = []
+    /// BGSAVE SCHEDULE and BGREWRITEAOF: start when no child runs.
+    pub want_save: bool = false
+    pub want_rewrite: bool = false
+    work: Option<Work> = .None
+    /// How long the log was when the rewrite started.
+    mark: u64 = 0
+    /// The child has written the new log, and the changes since are being added to it: from where in
+    /// the old one, and to where in the new one, 0 for its end.
+    tail: Option<(u64, u64)> = .None
+    pub last_ms: i64 = 0
+    pub saves: Record = Record {}
+    pub rewrites: Record = Record {}
+    /// Writes are refused, because the last save failed (`stop-writes-on-bgsave-error`).
+    pub refusing: bool = false
+    /// Writes are refused because the log failed; the full error reply is in `aof_error`.
+    pub aof_error: Vec<u8> = []
+    pub fork_us: u64 = 0
+    pub forks: u64 = 0
+    pub loaded: pulse.snapshot.Loaded = pulse.snapshot.Loaded {}
+    /// The size of the log, and what it was after the last rewrite or at the start.
+    pub log_size: u64 = 0
+    pub log_base: u64 = 0
+    /// The log is an ordinary file, which a rewrite can replace.
+    pub log_whole: bool = false
+    /// `auto-aof-rewrite-percentage` and `auto-aof-rewrite-min-size`.
+    grow_percent: u64 = 100
+    grow_min: u64 = 67_108_864
+    /// `appendfsync`: `always` syncs before replies, `no` leaves it to the system.
+    pub sync_always: bool = false
+    pub sync_never: bool = false
+}
+
+pub const REFUSED: [u8] = b"MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk. Commands that may modify the data set are disabled, because this instance is configured to report errors during writes if RDB snapshotting fails (stop-writes-on-bgsave-error option). Please check the Redis logs for details about the RDB error."
+
+/// How long to wait after a save that failed, in milliseconds.
+const RETRY_MS: i64 = 5000
+/// The same for a rewrite, for each time in a row that it failed.
+const REWRITE_RETRY_MS: i64 = 60_000
+
+/// Takes over the settings after one changed.
+pub fn configure(mut ctx: pulse.ctx.Ctx) {
+    let numbers: Vec<u64> = []
+    for w in (ctx.config_get(b"save") ?? "").split(" ") {
+        if pulse.cmd.parse_int(std.bytes.of_str(w)) is .Some(n) && n >= 0 { numbers.push(n.to_u64()) }
+    }
+    ctx.save.rules = []
+    for i in 0..numbers.len() / 2 { ctx.save.rules.push((numbers[i * 2], numbers[i * 2 + 1])) }
+    ctx.save.grow_percent = ctx.config_u64(b"auto-aof-rewrite-percentage")
+    ctx.save.grow_min = ctx.config_u64(b"auto-aof-rewrite-min-size")
+    let sync = ctx.config_get(b"appendfsync") ?? "everysec"
+    ctx.save.sync_always = sync == "always"
+    ctx.save.sync_never = sync == "no"
+    judge(mut ctx)
+}
+
+/// Decides whether to refuse writes.
+fn judge(mut ctx: pulse.ctx.Ctx) {
+    ctx.save.refusing = ctx.save.aof_error.len() > 0
+        || !ctx.save.saves.ok && ctx.save.rules.len() > 0 && ctx.config_get(b"stop-writes-on-bgsave-error") != .Some("no")
+}
+
+pub fn State.running(s: State, job: Job) -> bool { s.work is .Some(w) && w.job == job || job == .Rewrite && s.tail is .Some(_) }
+
+pub fn State.has_rules(s: State) -> bool { s.rules.len() > 0 }
+
+/// Whether the event loop has to look at it again soon, even if no client does anything.
+pub fn State.busy(s: State, dirty: u64) -> bool {
+    s.work is .Some(_) || s.want_save || s.want_rewrite || s.aof_error.len() > 0 || dirty > 0 && s.rules.len() > 0
+}
+
+/// Remembers that the log can't be written, and says why once.
+pub fn aof_failed(mut ctx: pulse.ctx.Ctx, err: std.sys.IoError) {
+    if ctx.save.aof_error.len() > 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_str("MISCONF Errors writing to the AOF file: ")
+    b.push_str(io_reason(err.kind))
+    ctx.save.aof_error = b.into_vec()
+    judge(mut ctx)
+    log(mut ctx, "can't write the append-only file: $err")
+}
+
+/// Forgets a failed write once the log takes bytes again.
+pub fn aof_ok(mut ctx: pulse.ctx.Ctx) {
+    if ctx.save.aof_error.len() == 0 { return }
+    ctx.save.aof_error = []
+    judge(mut ctx)
+    log(mut ctx, "the append-only file can be written again")
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .Exists => "File exists",
+        .NotDir => "Not a directory",
+        .IsDir => "Is a directory",
+        .Invalid => "Invalid argument",
+        .NotEmpty => "Directory not empty",
+        .TimedOut => "Timed out",
+        .BrokenPipe => "Broken pipe",
+        .UnexpectedEof => "Unexpected end of file",
+        .WouldBlock => "Resource temporarily unavailable",
+        .NotPermitted => "Operation not permitted",
+        .Other { code } => {
+            match code {
+                5 => "Input/output error",
+                13 => "Permission denied",
+                20 => "Not a directory",
+                27 => "File too large",
+                28 => "No space left on device",
+                30 => "Read-only file system",
+                122 => "Disk quota exceeded",
+                _ => "I/O error",
+            }
+        },
+    }
+}
+
+/// Whether a rewrite only has to add the last changes. The event loop doesn't wait then.
+pub fn State.adding(s: State) -> bool { s.tail is .Some(_) }
+
+/// Whether there is something to do before the next tick.
+pub fn State.eager(s: State) -> bool { s.tail is .Some(_) || s.want_rewrite && s.work is .None }
+
+/// How far a child is, for INFO: its job, since when it runs, the keys it wrote and those it has to,
+/// the memory it doesn't share, the most of that, and when it said so.
+@derive(Copy)
+pub struct Progress {
+    pub job: Job
+    pub since_ms: i64
+    pub written: u64
+    pub keys: u64
+    pub own: u64
+    pub peak: u64
+    pub told_ms: i64
+}
+
+pub fn State.progress(s: State) -> Option<Progress> {
+    let .Some(w) = s.work else { return .None }
+    .Some(Progress { job: w.job, since_ms: w.since_ms, written: w.written, keys: w.keys, own: w.own, peak: w.peak, told_ms: w.told_ms })
+}
+
+/// Where the snapshot is.
+pub fn path_of(ctx: pulse.ctx.Ctx) -> str { "${ctx.config_get(b"dir") ?? "."}/${ctx.config_get(b"dbfilename") ?? "dump.rdb"}" }
+
+fn temp_of(ctx: pulse.ctx.Ctx, pid: i32) -> str { "${ctx.config_get(b"dir") ?? "."}/temp-$pid.rdb" }
+
+fn log(mut ctx: pulse.ctx.Ctx, line: str) {
+    let b: Vec<u8> = []
+    b.push_bytes(std.bytes.of_str(line))
+    ctx.log.push(b)
+}
+
+/// What saves for the commands. The model of a connection has one that does nothing.
+pub service Disk {
+    /// Does what a command asked for. Returns the error if that fails.
+    fn perform(mut ctx: pulse.ctx.Ctx, ask: Ask) -> Option<str>
+}
+
+pub layer Files: Disk needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    fn perform(mut ctx: pulse.ctx.Ctx, ask: Ask) -> Option<str> { pulse.save.perform(mut ctx, ask) }
+}
+
+/// `Disk.perform`.
+pub fn perform(mut ctx: pulse.ctx.Ctx, ask: Ask) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    match ask {
+        .Save => if save_now(mut ctx) { .None } else { .Some("ERR") },
+        .Background => if start(mut ctx, .Save) { .None } else { .Some("ERR") },
+        .Stop { save, force } => if stop(mut ctx, save, force) { .None } else { .Some("ERR Errors trying to SHUTDOWN. Check logs.") },
+        .Reload { save, flush, merge } => reload(mut ctx, save, flush, merge),
+        .Emptied => {
+            if ctx.save.rules.len() == 0 { return .None }
+            // A child would put the old keys back on disk.
+            if ctx.save.running(.Save) { abandon(mut ctx) }
+            let _ = write_now(mut ctx)
+            .None
+        },
+        .Aof { on } => aof_switch(mut ctx, on),
+        .BackupStart => pulse.backup.start(mut ctx),
+        .BackupSeal => pulse.backup.seal(mut ctx),
+        .BackupAbort => pulse.backup.abort(mut ctx),
+        .BackupCleanup => pulse.backup.cleanup(mut ctx),
+    }
+}
+
+/// Turns the append-only file on or off while the server runs.
+fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if on == (ctx.aof.is_some() && ctx.aof_on) { return .None }
+    pulse.backup.tap(mut ctx)
+    if on {
+        let path = if ctx.aof_explicit && ctx.aof_path.len > 0 {
+            ctx.aof_path.clone()
+        } else {
+            let made = try { pulse.aof.ensure_dir(ctx)?; true } catch { e => return .Some("${e.kind}") }
+            let _ = made
+            pulse.aof.default_path(ctx)
+        }
+        let temp = pulse.aof.temp_of(path)
+        let style = pulse.snapshot.Style.of(ctx, true)
+        try { pulse.snapshot.save(mut ctx, path, temp, style)? } catch { e => return .Some("${e.kind}") }
+        let a: pulse.aof.Aof = try { pulse.aof.Aof.attach(path)? } catch { e => return .Some("${e.kind}") }
+        let end = a.end
+        let whole = a.whole
+        let shown = a.path.clone()
+        ctx.aof_path = shown
+        ctx.aof = .Some(a)
+        ctx.aof_on = true
+        ctx.save.log_size = end
+        ctx.save.log_base = end
+        ctx.save.log_whole = whole
+        ctx.db.journal.clear()
+        ctx.db.journaling = true
+        ctx.db.journal_db = std.u64.MAX
+        if ctx.save.aof_error.len() > 0 { aof_ok(mut ctx) }
+        return .None
+    }
+    // Turn it off, but only once the changes before this command are in the file.
+    cancel_rewrite(mut ctx)
+    let held = std.mem.take(mut ctx.aof)
+    let .Some(a) = held else {
+        ctx.aof_on = false
+        ctx.save.log_whole = false
+        ctx.save.log_size = 0
+        ctx.save.log_base = 0
+        return .None
+    }
+    let outcome: Option<std.sys.IoError> = try {
+        a.append(mut ctx.db)?
+        a.sync()?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match outcome {
+        .Some(e) => {
+            ctx.aof = .Some(a)
+            .Some("${e.kind}")
+        },
+        .None => {
+            pulse.aof.Aof.close(move a)
+            ctx.aof_on = false
+            ctx.db.journaling = pulse.backup.capturing(ctx)
+            if pulse.backup.capturing(ctx) { pulse.backup.adopt_journal(mut ctx) }
+            ctx.db.journal.clear()
+            ctx.save.log_whole = false
+            ctx.save.log_size = 0
+            ctx.save.log_base = 0
+            if !ctx.aof_explicit { ctx.aof_path = "" }
+            .None
+        },
+    }
+}
+
+/// Stops a rewrite in progress and drops what it wrote.
+fn cancel_rewrite(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
+    if ctx.save.work is .Some(w) && w.job == .Rewrite {
+        if std.mem.take(mut ctx.save.work) is .Some(w) {
+            w.child.stop()
+            std.sys.Fs.remove(w.temp) ?? ()
+        }
+    }
+    if ctx.save.tail is .Some(_) {
+        ctx.save.tail = .None
+        std.sys.Fs.remove(pulse.aof.temp_of(ctx.aof_path)) ?? ()
+    }
+    ctx.save.want_rewrite = false
+}
+
+/// SAVE: writes the snapshot while everyone waits.
+fn save_now(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    ctx.save.saves.started += 1
+    write_now(mut ctx)
+}
+
+fn write_now(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    let (path, temp) = (path_of(ctx), temp_of(ctx, ctx.process.id))
+    let style = pulse.snapshot.Style.of(ctx, false)
+    try { pulse.snapshot.save(mut ctx, path, temp, style)? } catch {
+        e => { log(mut ctx, "can't save: $e"); return false }
+    }
+    ctx.dirty = 0
+    ctx.save.last_ms = ctx.now_ms
+    ctx.save.saves.ok = true
+    judge(mut ctx)
+    true
+}
+
+/// Saves if it has to, and lets the server stop. Returns false if that fails, and then it goes on.
+pub fn stop(mut ctx: pulse.ctx.Ctx, save: Option<bool>, force: bool) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if ctx.save.running(.Save) { abandon(mut ctx) }
+    if save ?? (ctx.save.rules.len() > 0) {
+        let path = path_of(ctx)
+        // Someone may have put a file there for the next start. This server never had anything to replace it with.
+        let fresh = save is .None && ctx.dirty == 0 && ctx.save.saves.started == 0 && !ctx.db.any_keys() && (std.sys.Fs.exists(path) ?? false)
+        if fresh { log(mut ctx, "left '$path' as it is, because this server never had any keys") }
+        else if !save_now(mut ctx) && !force { return false }
+    }
+    if ctx.save.running(.Rewrite) { abandon(mut ctx) }
+    ctx.shutdown = true
+    true
+}
+
+/// SIGINT or SIGTERM. If saving fails the server goes on.
+pub fn stop_on(mut ctx: pulse.ctx.Ctx, interrupt: bool) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    let how = ctx.config_get(std.bytes.of_str(if interrupt { "shutdown-on-sigint" } else { "shutdown-on-sigterm" })) ?? ""
+    let words = how.split(" ")
+    let save: Option<bool> = if words.contains("nosave") { .Some(false) } else if words.contains("save") { .Some(true) } else { .None }
+    if !stop(mut ctx, save, words.contains("force")) { log(mut ctx, "not stopping, because the data can't be saved") }
+}
+
+/// Stops the child, if there is one, and removes what it wrote.
+fn abandon(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
+    if std.mem.take(mut ctx.save.work) is .Some(w) {
+        w.child.stop()
+        std.sys.Fs.remove(w.temp) ?? ()
+    }
+    if ctx.save.tail is .Some(_) {
+        ctx.save.tail = .None
+        std.sys.Fs.remove(pulse.aof.temp_of(ctx.aof_path)) ?? ()
+    }
+}
+
+fn reload(mut ctx: pulse.ctx.Ctx, save: bool, flush: bool, merge: bool) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    if save && !write_now(mut ctx) { return .Some("ERR") }
+    let failed = "ERR Error trying to load the RDB dump, check server logs."
+    let path = path_of(ctx)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        log(mut ctx, "there is no '$path' to load")
+        return .Some(failed)
+    }
+    let logging = std.mem.replace(mut ctx.db.journaling, false)
+    defer ctx.db.journaling = logging
+    if flush {
+        for d in 0..ctx.db.databases { ctx.replacing(d, d) }
+        ctx.db.flush_all()
+    }
+    // The log doesn't say how the keys came to be what they are now.
+    // DEBUG RELOAD leaves the append-only file as it is, as Redis does.
+    try {
+        if pulse.snapshot.load_file(mut ctx, path, ctx.now_ms, merge)? is .Some(l) { ctx.save.loaded = l }
+    } catch {
+        std.sys.IoError { path: at, kind } => { log(mut ctx, "${std.sys.IoError { path: at.clone(), kind }}"); return .Some(failed) },
+        pulse.snapshot.Broken { why } => { log(mut ctx, why); return .Some(failed) },
+    }
+    ctx.dirty = 0
+    ctx.save.last_ms = ctx.now_ms
+    .None
+}
+
+/// Starts a child process that writes all keys as they are now.
+fn start(mut ctx: pulse.ctx.Ctx, job: Job) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    let me = ctx.process.id
+    let top: i32 = 1024
+    for c in ctx.clients { if c.fd >= top { top = c.fd + 1 } }
+    for e in ctx.ears { if e.fd >= top { top = e.fd + 1 } }
+    let aof_off_rewrite = job == .Rewrite && ctx.aof.is_none()
+    let target: str = if job == .Rewrite {
+        if !aof_off_rewrite {
+            ctx.aof_path.clone()
+        } else if ctx.aof_explicit && ctx.aof_path.len > 0 {
+            ctx.aof_path.clone()
+        } else {
+            let _ = try { pulse.aof.ensure_dir(ctx)?; true } catch { std.sys.IoError { .. } => false }
+            pulse.aof.default_path(ctx)
+        }
+    } else { "" }
+    let rewrite_temp: str = if job == .Rewrite { pulse.aof.temp_of(target) } else { "" }
+    let from = std.perf.now_ns()
+    let side = pulse.process.split(top)
+    let took = (std.perf.now_ns() - from) / 1000
+    if side is .Child(pipe) {
+        let style = pulse.snapshot.Style.of(ctx, job == .Rewrite)
+        style.pipe = pipe
+        style.parent = me
+        let ok = try {
+            if job == .Save {
+                pulse.snapshot.save(mut ctx, path_of(ctx), temp_of(ctx, pulse.process.id()), style)?
+            } else if aof_off_rewrite {
+                pulse.snapshot.save(mut ctx, target, rewrite_temp, style)?
+            } else {
+                pulse.snapshot.write_file(mut ctx, rewrite_temp, style, pulse.aof.mode_of(target))?
+            }
+            true
+        } catch {
+            e => { complain("can't save in the background: $e"); false }
+        }
+        pulse.process.leave(ok)
+    }
+    ctx.save.forks += 1
+    ctx.save.fork_us = took
+    let record = if job == .Save { ctx.save.saves } else { ctx.save.rewrites }
+    record.started += 1
+    record.tried_ms = ctx.now_ms
+    let keys: u64 = 0
+    for d in 0..ctx.db.databases { keys += ctx.db.db_len(d) }
+    let ok = if side is .Parent(child) {
+        let temp = if job == .Save { temp_of(ctx, child.pid) } else { rewrite_temp.clone() }
+        ctx.save.work = .Some(Work { child, job, since_ms: ctx.now_ms, dirty: ctx.dirty, keys, temp })
+        true
+    } else {
+        log(mut ctx, "can't start a process to save in the background")
+        record.ok = false
+        record.failures += 1
+        false
+    }
+    if job == .Save { ctx.save.saves = record } else { ctx.save.rewrites = record }
+    judge(mut ctx)
+    ok
+}
+
+/// Writes to the server's log from a child.
+fn complain(line: str) needs { std.os.Libc } {
+    let _ = try { std.os.Libc.write(2, std.bytes.of_str("pulse: $line\n"))? } catch { std.os.Errno { .. } => 0i64 }
+}
+
+/// Looks after the child, and starts one when it is time. For the end of a turn of the event loop,
+/// when the log has every change so far.
+pub fn tend(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    watch(mut ctx)
+    if ctx.save.tail is .Some((from, to)) { add_tail(mut ctx, from, to) }
+    pulse.backup.tend(mut ctx)
+    if ctx.save.work is .Some(_) || ctx.save.tail is .Some(_) { return }
+    let rewrite = (ctx.save.want_rewrite || grown(ctx)) && ctx.save.aof_error.len() == 0
+    if rewrite {
+        ctx.save.want_rewrite = false
+        if start(mut ctx, .Rewrite) {
+            if ctx.aof.is_some() {
+                // What comes from here on goes to the new log too, and that begins in database 0.
+                ctx.db.journal_db = std.u64.MAX
+                ctx.save.mark = ctx.save.log_size
+            }
+        }
+    } else if ctx.save.want_save || due(ctx) {
+        ctx.save.want_save = false
+        let _ = start(mut ctx, .Save)
+    }
+}
+
+/// Whether the `save` rules ask for a snapshot now.
+fn due(ctx: pulse.ctx.Ctx) -> bool {
+    if !ctx.save.saves.ok && ctx.now_ms.saturating_sub(ctx.save.saves.tried_ms) < RETRY_MS { return false }
+    for (seconds, changes) in ctx.save.rules {
+        if ctx.dirty >= changes && ctx.dirty > 0 && ctx.now_ms.saturating_sub(ctx.save.last_ms) / 1000 > seconds.to_i64() { return true }
+    }
+    false
+}
+
+/// Whether the log has grown enough to rewrite it (`auto-aof-rewrite-percentage`).
+fn grown(ctx: pulse.ctx.Ctx) -> bool {
+    let s = ctx.save
+    if !s.log_whole || s.grow_percent == 0 || s.log_size <= s.grow_min { return false }
+    let waits = REWRITE_RETRY_MS.saturating_mul(pulse.cmd.least(s.rewrites.failures, 60).to_i64())
+    if ctx.now_ms.saturating_sub(s.rewrites.tried_ms) < waits { return false }
+    let base = if s.log_base == 0 { 1 } else { s.log_base }
+    (s.log_size.saturating_sub(base)).saturating_mul(100) / base >= s.grow_percent
+}
+
+/// Hears what the child says and sees whether it is done.
+fn watch(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
+    let (child, job) = if ctx.save.work is .Some(w) { (w.child, w.job) } else { return }
+    // In this order, so that it has nothing more to say once it ended.
+    let done = child.ended()
+    if child.news() is .Some((keys, own)) && std.mem.take(mut ctx.save.work) is .Some(w) {
+        w.written = keys
+        w.own = own
+        if own > w.peak { w.peak = own }
+        w.told_ms = ctx.now_ms
+        ctx.save.work = .Some(w)
+    }
+    let .Some(ok) = done else { return }
+    child.let_go()
+    let .Some(w) = std.mem.take(mut ctx.save.work) else { return }
+    let r = if job == .Save { ctx.save.saves } else { ctx.save.rewrites }
+    r.seconds = ctx.now_ms.saturating_sub(w.since_ms) / 1000
+    r.own = w.own
+    if !ok {
+        std.sys.Fs.remove(w.temp) ?? ()
+        failed(mut ctx, mut r)
+    } else if job == .Save {
+        r.ok = true
+        r.failures = 0
+        ctx.dirty = ctx.dirty.saturating_sub(w.dirty)
+        ctx.save.last_ms = ctx.now_ms
+    } else {
+        r.ok = true
+        r.failures = 0
+        if ctx.aof.is_some() { ctx.save.tail = .Some((ctx.save.mark, 0)) }
+    }
+    if job == .Save { ctx.save.saves = r } else { ctx.save.rewrites = r }
+    judge(mut ctx)
+}
+
+fn failed(mut ctx: pulse.ctx.Ctx, mut r: Record) {
+    log(mut ctx, "a save in the background failed")
+    r.ok = false
+    r.failures += 1
+}
+
+/// Adds a part of the last changes to the new log, and once it has them all, puts it in the place of the old one.
+fn add_tail(mut ctx: pulse.ctx.Ctx, from: u64, to: u64) needs { std.sys.Fs } {
+    let .Some(a) = std.mem.take(mut ctx.aof) else { return }
+    let r = ctx.save.rewrites
+    try {
+        ctx.save.tail = a.catch_up(from, to)?
+        if ctx.save.tail is .None {
+            r.ok = true
+            r.failures = 0
+            ctx.save.log_size = a.end
+            ctx.save.log_base = a.end
+        }
+    } catch {
+        e => {
+            ctx.save.tail = .None
+            std.sys.Fs.remove(pulse.aof.temp_of(ctx.aof_path)) ?? ()
+            log(mut ctx, "can't rewrite the append-only file: $e")
+            failed(mut ctx, mut r)
+        }
+    }
+    ctx.save.rewrites = r
+    let none = std.mem.replace(mut ctx.aof, .Some(a))
+    pulse.server.close_aof(move none)
+}

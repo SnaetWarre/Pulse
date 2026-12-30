@@ -84,6 +84,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll
                     std.sys.Stdio.eprintln("pulse: $text")
                     1
                 },
+                pulse.snapshot.Broken { why } => {
+                    std.sys.Stdio.eprintln("pulse: $why")
+                    1
+                },
                 pulse.aof.Corrupt { at } => {
                     std.sys.Stdio.eprintln("pulse: AOF is corrupt at byte $at")
                     1
