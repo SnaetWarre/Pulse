@@ -237,7 +237,12 @@ pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
     p.next_limit(buf, p.max_bulk)
 }
 
-/// `next_limit` for a client that may have to log in first: a `guest` can't make us buffer much.
+/// `next` for a client that may have to log in first: a `guest` can't make us buffer much.
+pub fn Parser.next_for(mut p: Parser, buf: [u8], guest: bool) -> Step {
+    p.next_for_limit(buf, guest, p.max_bulk)
+}
+
+/// `next_limit` for a client that may have to log in first.
 @inline(never)
 pub fn Parser.next_for_limit(mut p: Parser, buf: [u8], guest: bool, max_bulk: u64) -> Step {
     if guest { slow_next(mut p, buf, true, max_bulk) } else { p.next_limit(buf, max_bulk) }
