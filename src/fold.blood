@@ -1,4 +1,4 @@
-/// Small hashes, sets and sorted sets that no command used for a while. Opened, such a value is a
+/// Small lists, hashes, sets and sorted sets that no command used for a while. Opened, such a value is a
 /// struct in a pool with buffers of its own, which takes far more memory than what is in it. Folded,
 /// it is a few bytes behind its key, in the same block of memory, and `Entry.id` is `FOLDED`.
 ///
@@ -13,6 +13,7 @@
 /// - `PAIRS`: the number of entries, then each as in `pack.blood`: the length of the key, with the
 ///   top bit set when a value follows, the length of the value, the key and the value. The value of
 ///   a member of a sorted set is its score: an integer of 2 or 4 bytes, or the 8 bytes of a float.
+///   An item of a list is a key without a value.
 /// - 2, 4 or 8: integers of that many bytes.
 namespace pulse.db
 
@@ -31,6 +32,10 @@ priv const FOLD_MORE: u64 = 16
 priv const FOLD_PAIRS: u64 = 64
 priv const FOLD_BYTES: u64 = 1024
 priv const FOLD_INTS: u64 = 512
+
+/// Whether a value of this type can be folded.
+@inline(always)
+fn foldable(kind: Kind) -> bool { kind == .List || kind == .Hash || kind == .Set || kind == .ZSet }
 
 /// A value that was opened. Its key may be gone since, or hold something else.
 @derive(Copy)
@@ -79,6 +84,7 @@ fn Openings.swap(mut q: Openings, a: u32, b: u32) {
 }
 
 /// Remembers that the value at `id` of the active database is open.
+@inline(never)
 fn note_open(mut db: Db, kind: Kind, id: u32, hash: u64) {
     db.opened.fresh.at.push(Opened { hash, id, db: db.active.to_u32(), kind, since: db.clock })
 }
@@ -155,7 +161,11 @@ priv fn fold(mut db: Db, o: Opened) -> u64 {
     let out = std.mem.take(mut db.fold_buf)
     out.clear()
     out.push_bytes(db.entry_key(i))
-    let done = if o.kind == .ZSet { write_scores(db.zsets.at[o.id], mut out) } else { write_hash(db.hashes.at[o.id], mut out) }
+    let done = match o.kind {
+        .List => write_list(db.lists.at[o.id], mut out),
+        .ZSet => write_scores(db.zsets.at[o.id], mut out),
+        _ => write_hash(db.hashes.at[o.id], mut out),
+    }
     if done {
         let cap = db.entries[i].blob.cap()
         db.entries[i].blob = copy_bytes(out)
@@ -178,6 +188,16 @@ priv fn write_pair(mut out: Vec<u8>, k: [u8], v: [u8]) -> bool {
     }
     out.push_bytes(k)
     out.push_bytes(v)
+    true
+}
+
+priv fn write_list(l: List, mut out: Vec<u8>) -> bool {
+    let n = l.items.len()
+    if l.big || n == 0 || n > FOLD_PAIRS || l.bytes > FOLD_BYTES { return false }
+    out.push_byte(PAIRS)
+    out.push_byte(n.to_u8())
+    let c = l.items.seek(0)
+    while l.items.next(mut c) is .Some(item) { if !write_pair(mut out, item, b"") { return false } }
     true
 }
 
@@ -278,7 +298,10 @@ fn unfold(mut db: Db, i: u64) -> u32 {
     let b = blob.view_of()[klen..blob.len()]
     // `sizes` has it already.
     let step = step_of(count_of(b))
-    if kind == .ZSet {
+    if kind == .List {
+        db.lists.at[id].step = step
+        read_list(mut db.lists.at[id], b)
+    } else if kind == .ZSet {
         db.zsets.at[id].step = step
         read_zset(mut db.zsets.at[id], b)
     } else {
@@ -290,6 +313,16 @@ fn unfold(mut db: Db, i: u64) -> u32 {
     db.entries[i].id = id
     refit(mut db, i, cap)
     id
+}
+
+priv fn read_list(mut l: List, b: [u8]) {
+    let at: u64 = 2
+    while at < b.len() {
+        let (item, _, next) = pair(b, at)
+        l.items.push_back(item)
+        l.bytes += item.len()
+        at = next
+    }
 }
 
 priv fn read_hash(mut d: pulse.dict.Dict, b: [u8]) {
@@ -358,7 +391,7 @@ pub fn Db.folded_sorted(db: Db, i: u64) -> Vec<i64> {
 }
 
 /// The field and value at `at`, which starts at 0, of the hash that `glance` found, or the member of
-/// a set, but not of a folded set of integers. Moves `at` to the next one.
+/// a set, but not of a folded set of integers, or the item of a folded list. Moves `at` to the next one.
 pub fn Db.hash_next(db: Db, f: Found, mut at: u64) -> Option<([u8], [u8])> from { db } {
     if f.id != FOLDED {
         let n = db.hashes.at[f.id].map.len()

@@ -200,3 +200,47 @@ test "a value that is folded again waits until nobody uses it" {
     assert is_folded(db, b"h") && holds(db.hget(b"h", b"f", 0)?, b"4")
     audit(mut db)
 }
+
+test "a folded list opens as it was" {
+    let db = folding_db()
+    let long: Vec<u8> = Vec.filled(200, 'x')
+    for i in 0..64u64 {
+        let _ = db.push(b"l", long.view_of()[0..i % 16], i % 2 == 0, 0)?
+        let _ = db.push(b"many", b"", false, 0)?
+    }
+    let _ = db.push(b"many", b"", false, 0)?
+    let _ = db.push(b"long", long.view_of()[0..128], false, 0)?
+    for _ in 0..10u64 { let _ = db.push(b"wide", long.view_of()[0..127], false, 0)? }
+    let before = db.lists.at[opened(mut db, b"l", .List)?].clone()
+    fold_all(mut db)
+    assert is_folded(db, b"l") && db.encoding(b"l", 0) == .Some("listpack")
+    assert !is_folded(db, b"many") && !is_folded(db, b"long") && !is_folded(db, b"wide")
+    audit(mut db)
+    let f = glanced(mut db, b"l", .List)?
+    assert f.id == FOLDED && db.hash_len(f) == 64
+    let at: u64 = 0
+    for i in 0..64u64 {
+        let .Some((item, _)) = db.hash_next(f, mut at) else { assert false; return }
+        assert holds(before.items.get(i), item)
+    }
+    assert db.hash_next(f, mut at) is .None
+    // It goes to another name and another database as it is, and a copy of it is a value of its own.
+    assert db.rename_key(b"l", b"l2", 0) == .Renamed && db.copy_key(b"l2", b"l3", 0, false, 0) == .Copied
+    assert db.move_key(b"l3", 2, 0) == .Moved && is_folded(db, b"l2")
+    assert db.push(b"l2", b"new", false, 0)? == 65 && !is_folded(db, b"l2")
+    audit(mut db)
+    let id = opened(mut db, b"l2", .List)?
+    assert db.lists.at[id].bytes == before.bytes + 3 && !db.lists.at[id].big
+    for i in 0..64u64 { assert holds(db.lists.at[id].items.get(i), before.items.get(i) ?? b"?") }
+    assert db.use_db(2) && is_folded(db, b"l3")
+    // The key goes with its last item.
+    for _ in 0..64u64 { assert db.pop(b"l3", true, 0)? is .Some(_) }
+    assert db.len() == 0
+    audit(mut db)
+    // Open ones that were renamed, copied or moved fold as well.
+    assert db.use_db(0) && db.pop(b"l2", true, 0)? is .Some(_)
+    assert db.rename_key(b"l2", b"l4", 0) == .Renamed && db.copy_key(b"l4", b"l5", 0, false, 0) == .Copied && db.move_key(b"l4", 3, 0) == .Moved
+    fold_all(mut db)
+    assert is_folded(db, b"l5") && db.use_db(3) && is_folded(db, b"l4")
+    audit(mut db)
+}

@@ -4497,6 +4497,7 @@ def folded_small_collections(ctx):
             c.command("HSET", f"h{i}", "f0", "v0", "f1", "v1", "f2", "v2")
             c.command("SADD", f"s{i}", str(i), str(i + 1), str(i + 2))
             c.command("ZADD", f"z{i}", "1.5", "a", "2", "b", "-0", "c")
+            c.command("RPUSH", f"l{i}", "a", "", "7")
         # Older values are folded now; reads and writes must act on the same data.
         expect_raw(c, ("HGET", "h0", "f1"), b"$2\r\nv1\r\n")
         expect_raw(c, ("HLEN", "h0"), b":3\r\n")
@@ -4518,7 +4519,22 @@ def folded_small_collections(ctx):
         expect_raw(c, ("SMEMBERS", "s1new"), b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
         expect_raw(c, ("COPY", "s0", "s0copy"), b":1\r\n")
         expect_raw(c, ("SMEMBERS", "s0copy"), b"*3\r\n$1\r\n0\r\n$1\r\n1\r\n$1\r\n2\r\n")
-        expect_raw(c, ("DBSIZE",), b":601\r\n")
+        abc = b"*3\r\n$1\r\na\r\n$0\r\n\r\n$1\r\n7\r\n"
+        expect_raw(c, ("LRANGE", "l0", "0", "-1"), abc)
+        expect_raw(c, ("LRANGE", "l0", "1", "-2"), b"*1\r\n$0\r\n\r\n")
+        expect_raw(c, ("LLEN", "l0"), b":3\r\n")
+        expect_raw(c, ("LINDEX", "l0", "-1"), b"$1\r\n7\r\n")
+        expect_raw(c, ("LINDEX", "l0", "3"), b"$-1\r\n")
+        ld = c.command("DUMP", "l0")[1][1]
+        expect_raw(c, ("RESTORE", "l0", "0", ld, "REPLACE"), b"+OK\r\n")
+        expect_raw(c, ("COPY", "l0", "l0copy"), b":1\r\n")
+        expect_raw(c, ("RENAME", "l1", "l1new"), b"+OK\r\n")
+        expect_raw(c, ("LRANGE", "l1new", "0", "-1"), abc)
+        expect_raw(c, ("EVAL", "return redis.call('lindex', KEYS[1], 0)", "1", "l2"), b"$1\r\na\r\n")
+        expect_raw(c, ("LMOVE", "l3", "l4", "LEFT", "RIGHT"), b"$1\r\na\r\n")
+        expect_raw(c, ("BLPOP", "nothing", "l5", "0"), b"*2\r\n$2\r\nl5\r\n$1\r\na\r\n")
+        expect_raw(c, ("RPUSH", "l0copy", "9"), b":4\r\n")
+        expect_raw(c, ("DBSIZE",), b":802\r\n")
         # DUMP reads folded values, and RESTORE gives the same value back.
         hd = c.command("DUMP", "h0")[1][1]
         expect_raw(c, ("RESTORE", "h0copy", "0", hd), b"+OK\r\n")
@@ -4553,6 +4569,7 @@ def folded_small_collections(ctx):
             c.command("HGETALL", "h199")[0],
             c.command("SMEMBERS", "s199")[0],
             c.command("ZRANGE", "z199", "0", "-1", "WITHSCORES")[0],
+            *(c.command("LRANGE", k, "0", "-1")[0] for k in ("l0", "l0copy", "l1new", "l3", "l4", "l5", "l199")),
         )
     with ctx.conn(srv) as c:
         before = state(c)
@@ -4637,12 +4654,15 @@ def folded_snapshots(ctx):
             c.command("HSET", f"h{i}", "f0", "1", "f1", "2", "f2", "3")
             c.command("SADD", f"s{i}", str(i), str(i + 1), str(i + 2))
             c.command("ZADD", f"z{i}", "1.5", "a", "2", "b", "-0", "c")
+            c.command("RPUSH", f"l{i}", "a", "", "7")
         def state(conn):
             return (
                 conn.command("HGETALL", "h0")[0],
                 conn.command("SMEMBERS", "s0")[0],
                 conn.command("ZRANGE", "z0", "0", "-1", "WITHSCORES")[0],
                 conn.command("HGETALL", "h199")[0],
+                conn.command("LRANGE", "l0", "0", "-1")[0],
+                conn.command("LRANGE", "l199", "0", "-1")[0],
                 conn.command("DBSIZE")[0],
             )
         want = state(c)
@@ -4676,6 +4696,7 @@ def folded_snapshots(ctx):
         expect_raw(c, ("SADD", "s0", "9"), b":1\r\n")
         expect_raw(c, ("ZADD", "z0", "4", "d"), b":1\r\n")
         expect_raw(c, ("HSET", "h0", "f3", "4"), b":1\r\n")
+        expect_raw(c, ("RPUSH", "l0", "b"), b":4\r\n")
         expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
         raw, _ = c.command("BACKUP", "LIST")
         sealed = [x.decode() for x in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
