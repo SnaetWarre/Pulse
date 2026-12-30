@@ -65,6 +65,10 @@ pub struct Peer {
     /// 0 handshake, 1 waiting for snapshot, 2 syncing, 3 online, 255 failed.
     pub state: u8 = 0
     pub ack_offset: i64 = -1
+    /// A replica getting a streamed RDB starts its command stream only after the first ACK, like Redis.
+    pub stream_ready: bool = true
+    pub stream_at: i64 = 0
+    pub rdb_sent: bool = false
     pub ack_seq: u64 = 0
     pub last_ack_ms: i64 = 0
     pub connected_ms: i64 = 0
@@ -704,6 +708,8 @@ pub fn start_sync_job(mut ctx: pulse.ctx.Ctx, id: u64) needs { Spawn, std.sys.Fs
         ctx.repl.peers[pi.to_u64()].pending.clear()
         ctx.repl.peers[pi.to_u64()].pending_at = 0
         ctx.repl.peers[pi.to_u64()].ack_offset = -1
+        ctx.repl.peers[pi.to_u64()].stream_ready = true
+        ctx.repl.peers[pi.to_u64()].rdb_sent = false
     }
     ctx.db.journal_db = std.u64.MAX
 }
@@ -739,6 +745,7 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
         return 0
     }
     if p.state == 2 {
+        if p.rdb_sent { return 0 }
         let ji = job_index(ctx, p.job_id)
         if ji < 0 { return -1 }
         let jd = ctx.repl.jobs[ji.to_u64()]
@@ -793,12 +800,14 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
         }
         let j3 = ctx.repl.jobs[ji.to_u64()]
         if j3.read >= j3.size {
+            let framed_eof = j3.frame == 2
             if j3.frame == 2 {
                 if room < moved + 40 { return moved.to_i64() }
                 out.push_bytes(std.bytes.of_str(j3.marker))
                 moved += 40
             }
             let done = std.mem.replace(mut ctx.repl.jobs[ji.to_u64()], Job {})
+            let grouped = done.group != 0
             if done.fd >= 0 { close_file(done.fd) }
             if done.group != 0 {
                 let _ = ctx.repl.jobs.try_remove(ji.to_u64())
@@ -818,14 +827,25 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
                 ctx.repl.jobs[ji.to_u64()].read = 0
                 cleanup_owners(mut ctx)
             }
-            ctx.repl.peers[idx].state = 3
-            ctx.repl.peers[idx].is_online_since_ms = now
-            ctx.repl.peers[idx].ack_offset = source_offset
+            // Redis 8.12.2 finds the trailing EOF marker only if no command bytes follow it in
+            // the same read. Redis masters keep the replica in wait_bgsave and send no command
+            // stream until the replica's first ACK after loading the snapshot.
+            let wait_ack = grouped || framed_eof
+            ctx.repl.peers[idx].ack_offset = if wait_ack { -1 } else { source_offset }
             ctx.repl.peers[idx].last_ack_ms = now
             ctx.repl.peers[idx].job_id = 0
+            ctx.repl.peers[idx].stream_ready = true
+            ctx.repl.peers[idx].stream_at = source_offset
+            if wait_ack {
+                ctx.repl.peers[idx].rdb_sent = true
+            } else {
+                ctx.repl.peers[idx].state = 3
+                ctx.repl.peers[idx].is_online_since_ms = now
+            }
         }
         if ctx.repl.peers[idx].state == 2 { return moved.to_i64() }
     }
+    if !ctx.repl.peers[idx].stream_ready { return 0 }
     // Online: move pending stream bytes.
     let p2 = ctx.repl.peers[idx]
     let left = p2.pending.len() - p2.pending_at
@@ -848,6 +868,12 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
 // REPLCONF, PSYNC and SYNC on the master side
 
 fn note_ack(mut ctx: pulse.ctx.Ctx, at: u64, off0: i64, now: i64) {
+    if ctx.repl.peers[at].state == 2 && ctx.repl.peers[at].rdb_sent && off0 >= ctx.repl.peers[at].stream_at {
+        ctx.repl.peers[at].state = 3
+        ctx.repl.peers[at].is_online_since_ms = now
+        ctx.repl.peers[at].rdb_sent = false
+        ctx.repl.peers[at].stream_ready = true
+    }
     if off0 > ctx.repl.peers[at].ack_offset { ctx.repl.peers[at].ack_offset = off0 }
     ctx.repl.peers[at].ack_seq += 1
     ctx.repl.peers[at].last_ack_ms = now
@@ -936,6 +962,7 @@ pub fn psync(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
                 pulse.resp.simple(mut out, text)
                 if offset <= ctx.repl.offset { backlog_copy(ctx, offset, ctx.repl.offset + 1, mut out) }
                 ctx.repl.peers[at].state = 3
+                ctx.repl.peers[at].stream_ready = true
                 ctx.repl.peers[at].ack_offset = offset - 1
                 ctx.repl.peers[at].last_ack_ms = now
                 ctx.repl.peers[at].is_online_since_ms = now

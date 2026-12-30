@@ -235,7 +235,7 @@ fn release_journal(mut ctx: pulse.ctx.Ctx) {
     ctx.db.journal_backup_on = false
     if ctx.backup[0].own_journal && ctx.aof.is_none() { ctx.db.journaling = false }
     ctx.backup[0].own_journal = false
-    ctx.db.journal_trim()
+    pulse.repl.refresh_journaling(mut ctx)
 }
 
 fn forget(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
@@ -292,10 +292,9 @@ fn append_incr(mut ctx: pulse.ctx.Ctx, data: [u8]) needs { std.sys.Fs } {
             ctx.backup[0].phase = .Failed
             ctx.backup[0].error = "can't write the backup increment: ${pulse.save.io_reason(e.kind)}"
             ctx.backup[0].end_ms = 0
-            if ctx.aof.is_none() { ctx.db.journaling = false }
             ctx.db.journal_backup_on = false
             ctx.backup[0].own_journal = false
-            ctx.db.journal_trim()
+            pulse.repl.refresh_journaling(mut ctx)
         },
     }
 }

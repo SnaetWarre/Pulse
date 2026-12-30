@@ -3633,9 +3633,11 @@ def aof_wait_for_disk(ctx):
         c.send(resp("MULTI") + resp("SET", "k", "w") + resp("WAITAOF", "1", "1", "0") + resp("EXEC"))
         raw = [c.read_reply_raw()[0] for _ in range(4)][3]
         ctx.check("reply", raw == b"*2\r\n+OK\r\n" + done, repr(raw))
+        expect_raw(c, ("CONFIG", "SET", "appendfsync", "no"), b"+OK\r\n")
         start = time.time()
         raw = c.command("WAITAOF", "1", "1", "200")[0]
-        ctx.check("timeout", raw == done and time.time() - start >= 0.19, f"{raw!r} after {time.time() - start}")
+        ctx.check("timeout", raw == b"*2\r\n:0\r\n:0\r\n" and time.time() - start >= 0.19,
+                  f"{raw!r} after {time.time() - start}")
     # Syncing /dev/null fails, and Pulse stops then. So a reply here was sent before the sync.
     # A server locks its file, so runs of this test on the same machine take turns.
     with open(os.path.join(tempfile.gettempdir(), "pulse-dev-null.lock"), "a") as turn:
@@ -7445,6 +7447,101 @@ def migrate_pair(ctx):
         d.close()
 
 
+@test("vector_replication", checks=("p_sync", "p_stream", "redis_sync", "redis_stream", "redis_to_pulse", "migrate"),
+      pulse_only=True, timeout=90)
+def vector_replication(ctx):
+    """Vector sets replicate, full sync and MIGRATE between Pulse and Redis."""
+    def vcheck(c, key, want):
+        for name, attr in want.items():
+            if c.command("VISMEMBER", key, name)[0] != b":1\r\n":
+                return False
+            if attr is not None and c.command("VGETATTR", key, name)[0] != b"$" + str(len(attr)).encode() + b"\r\n" + attr.encode() + b"\r\n":
+                return False
+            if attr is None and c.command("VGETATTR", key, name)[0] not in (b"$-1\r\n", b"_\r\n"):
+                return False
+        return c.command("VCARD", key)[0] == b":" + str(len(want)).encode() + b"\r\n"
+    def waitv(c, key, want, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if vcheck(c, key, want):
+                    return True
+            except Exception:
+                pass
+            time.sleep(0.03)
+        return False
+    master = ctx.start_target()
+    replica = ctx.start_target()
+    redis_replica = ctx.start_redis(["--repl-diskless-sync", "no"])
+    m = ctx.conn(master)
+    r = ctx.conn(replica)
+    rr = ctx.conn(redis_replica)
+    try:
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "a", "NOQUANT", "SETATTR", '{"tag":"a"}'), b":1\r\n")
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "0", "1", "0", "1", "b", "NOQUANT"), b":1\r\n")
+        expect_raw(r, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        ctx.check("p_sync", waitv(r, "v", {"a": '{"tag":"a"}', "b": None}), "vector snapshot did not reach Pulse replica")
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "1", "0", "1", "0", "c", "NOQUANT", "SETATTR", '{"tag":"c"}'), b":1\r\n")
+        expect_raw(m, ("VREM", "v", "a"), b":1\r\n")
+        expect_raw(m, ("WAIT", "1", "3000"), b":1\r\n")
+        ctx.check("p_stream", vcheck(r, "v", {"b": None, "c": '{"tag":"c"}'}), "vector stream write missing on Pulse replica")
+        expect_raw(rr, ("REPLICAOF", "127.0.0.1", master.port), b"+OK\r\n")
+        ctx.check("redis_sync", waitv(rr, "v", {"b": None, "c": '{"tag":"c"}'}), "vector snapshot did not reach Redis replica")
+        expect_raw(m, ("VADD", "v", "REDUCE", "2", "VALUES", "4", "0", "0", "1", "1", "d", "NOQUANT"), b":1\r\n")
+        expect_raw(m, ("VSETATTR", "v", "b", '{"n":2}'), b":1\r\n")
+        expect_raw(m, ("VREM", "v", "b"), b":1\r\n")
+        expect_raw(m, ("WAIT", "2", "4000"), b":2\r\n")
+        ctx.check("redis_stream", vcheck(rr, "v", {"c": '{"tag":"c"}', "d": None}), "vector stream write missing on Redis replica")
+        # Redis as master, Pulse as replica.
+        rmaster = ctx.start_redis()
+        ps = ctx.start_target()
+        rm = ctx.conn(rmaster)
+        ps_c = ctx.conn(ps)
+        try:
+            expect_raw(rm, ("VADD", "rv", "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "x", "NOQUANT", "SETATTR", '{"r":1}'), b":1\r\n")
+            expect_raw(rm, ("VADD", "rv", "REDUCE", "2", "VALUES", "4", "0", "1", "0", "1", "y", "NOQUANT"), b":1\r\n")
+            expect_raw(ps_c, ("REPLICAOF", "127.0.0.1", rmaster.port), b"+OK\r\n")
+            ok = waitv(ps_c, "rv", {"x": '{"r":1}', "y": None})
+            expect_raw(rm, ("VADD", "rv", "REDUCE", "2", "VALUES", "4", "1", "0", "1", "0", "z", "NOQUANT"), b":1\r\n")
+            expect_raw(rm, ("WAIT", "1", "3000"), b":1\r\n")
+            ctx.check("redis_to_pulse", ok and vcheck(ps_c, "rv", {"x": '{"r":1}', "y": None, "z": None}),
+                      "Redis vector replication to Pulse failed")
+        finally:
+            rm.close()
+            ps_c.close()
+        # MIGRATE vectors Pulse -> Pulse, Pulse -> Redis and Redis -> Pulse.
+        src = ctx.start_target()
+        pdest = ctx.start_target()
+        rdest = ctx.start_redis()
+        sc = ctx.conn(src)
+        pc = ctx.conn(pdest)
+        rc = ctx.conn(rdest)
+        try:
+            for key, target, conn_t in (("mv1", pdest, pc), ("mv2", rdest, rc)):
+                expect_raw(sc, ("VADD", key, "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "a", "NOQUANT", "SETATTR", '{"m":1}'), b":1\r\n")
+                expect_raw(sc, ("VADD", key, "REDUCE", "2", "VALUES", "4", "0", "1", "0", "1", "b", "NOQUANT"), b":1\r\n")
+                expect_raw(sc, ("MIGRATE", "127.0.0.1", target.port, key, "0", "3000"), b"+OK\r\n")
+                ctx.check("migrate", sc.command("EXISTS", key)[0] == b":0\r\n" and
+                          vcheck(conn_t, key, {"a": '{"m":1}', "b": None}), f"vector MIGRATE to {target.port} failed")
+            rsrc = ctx.start_redis()
+            rsc = ctx.conn(rsrc)
+            try:
+                expect_raw(rsc, ("VADD", "mv3", "REDUCE", "2", "VALUES", "4", "1", "2", "3", "4", "a", "NOQUANT", "SETATTR", '{"m":3}'), b":1\r\n")
+                expect_raw(rsc, ("MIGRATE", "127.0.0.1", pdest.port, "mv3", "0", "3000"), b"+OK\r\n")
+                ctx.check("migrate", rsc.command("EXISTS", "mv3")[0] == b":0\r\n" and
+                          vcheck(pc, "mv3", {"a": '{"m":3}'}), "Redis to Pulse vector MIGRATE failed")
+            finally:
+                rsc.close()
+        finally:
+            sc.close()
+            pc.close()
+            rc.close()
+    finally:
+        m.close()
+        r.close()
+        rr.close()
+
+
 @test("tls_replication", checks=("sync", "stream", "announce", "override", "wrong_ca", "wrong_name"),
       pulse_only=True, timeout=90)
 def tls_replication(ctx):
@@ -7828,6 +7925,68 @@ def psync_storm(ctx):
                 s.close()
             except Exception:
                 pass
+        mc.close()
+
+
+@test("streamed_rdb_waits_ack", checks=("marker", "paused", "stream"), pulse_only=True, timeout=40, alone=True)
+def streamed_rdb_waits_ack(ctx):
+    """A streamed RDB is followed by no command bytes until the replica's first ACK, as Redis expects."""
+    master = ctx.start_pulse()
+    mc = ctx.conn(master)
+    s = socket.create_connection(("127.0.0.1", master.port), timeout=3)
+    s.settimeout(0.25)
+    try:
+        expect_raw(mc, ("SET", "pre", "v"), b"+OK\r\n")
+        s.sendall(enc("PING") + enc("REPLCONF", "listening-port", "43210") +
+                  enc("REPLCONF", "capa", "eof", "capa", "psync2") + enc("PSYNC", "?", "-1"))
+        buf = b""
+        deadline = time.monotonic() + 5.0
+        marker = None
+        offset = None
+        while time.monotonic() < deadline:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+            if marker is None and b"$EOF:" in buf:
+                h = buf.index(b"$EOF:")
+                e = buf.find(b"\r\n", h)
+                if e >= 0:
+                    marker = buf[h + 5:e]
+                    fr = buf.index(b"+FULLRESYNC ")
+                    offset = int(buf[fr:buf.index(b"\r\n", fr)].split()[-1])
+            if marker is not None:
+                h = buf.index(b"$EOF:")
+                e = buf.find(b"\r\n", h)
+                if e >= 0 and buf.find(marker, e + 2) >= 0:
+                    break
+        ctx.check("marker", marker is not None and len(marker) == 40 and offset is not None, repr(buf[:200]))
+        expect_raw(mc, ("SET", "streamed", "1"), b"+OK\r\n")
+        paused = True
+        try:
+            extra = s.recv(65536)
+            if extra:
+                paused = False
+        except socket.timeout:
+            pass
+        ctx.check("paused", paused, "command stream arrived before the replica ACK")
+        s.sendall(enc("REPLCONF", "ACK", str(offset)))
+        got = b""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and b"streamed" not in got:
+            try:
+                got += s.recv(65536)
+            except socket.timeout:
+                pass
+        ctx.check("stream", b"SET" in got and b"streamed" in got, repr(got[:200]))
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
         mc.close()
 
 
