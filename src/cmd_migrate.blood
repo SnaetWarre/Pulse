@@ -20,6 +20,7 @@ pub struct Job {
     pub username: Option<Vec<u8>> = .None
     pub password: Vec<u8> = []
     pub source_db: u64 = 0
+    pub asking: bool = false
     pub keys: Vec<MoveKey> = []
 }
 
@@ -121,7 +122,7 @@ pub fn cmd_migrate(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
         host: p.arg(buf, 1).to_vec(), port, db,
         timeout_ms: if timeout <= 0 { 1000 } else { timeout },
         copy, replace, has_auth, username, password,
-        source_db: ctx.db.active,
+        source_db: ctx.db.active, asking: ctx.cluster.on,
     }
     for k in names {
         let payload: Vec<u8> = Vec.with_capacity(64)
@@ -219,6 +220,7 @@ fn append_array(mut out: std.bytes.Bytes, n: u64) { pulse.resp.array(mut out, n)
 fn append_bulk(mut out: std.bytes.Bytes, s: [u8]) { pulse.resp.bulk(mut out, s) }
 
 fn build_request(job: Job, sock_db: i64, send_select: bool, mut out: std.bytes.Bytes) {
+    let RCMD: [u8] = if job.asking { b"RESTORE-ASKING" } else { b"RESTORE" }
     if job.has_auth {
         if job.username is .Some(u) {
             append_array(mut out, 3)
@@ -241,7 +243,7 @@ fn build_request(job: Job, sock_db: i64, send_select: bool, mut out: std.bytes.B
     for k in job.keys {
         if job.replace {
             append_array(mut out, 5)
-            append_bulk(mut out, b"RESTORE")
+            append_bulk(mut out, RCMD)
             append_bulk(mut out, k.key.view_of())
             let t = std.bytes.Bytes.new()
             t.push_i64(k.ttl)
@@ -250,7 +252,7 @@ fn build_request(job: Job, sock_db: i64, send_select: bool, mut out: std.bytes.B
             append_bulk(mut out, b"REPLACE")
         } else {
             append_array(mut out, 4)
-            append_bulk(mut out, b"RESTORE")
+            append_bulk(mut out, RCMD)
             append_bulk(mut out, k.key.view_of())
             let t = std.bytes.Bytes.new()
             t.push_i64(k.ttl)
@@ -471,4 +473,114 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.net.Channels } {
 /// Closes every cached socket at shutdown.
 pub fn close_all(mut ctx: pulse.ctx.Ctx) needs { pulse.net.Channels } {
     while ctx.migrate.sockets.len() > 0 { close_cached(mut ctx, ctx.migrate.sockets.len() - 1) }
+}
+
+// ---------------------------------------------------------------------------
+// Blocking transfer used by CLUSTER SYNCSLOTS
+
+fn read_ok_replies(fd: i32, want: u64, deadline: u64) -> bool needs { pulse.net.Channels } {
+    let inbox = std.bytes.Bytes.with_capacity(1024)
+    let got: u64 = 0
+    let parse_from: u64 = 0
+    while got < want {
+        let progressed = false
+        loop {
+            let base = parse_from
+            let data = inbox.view_of()[base..inbox.len()]
+            let .Some(r) = parse_reply(data, 0, 0) else { break }
+            let end = base + r.end
+            if r.kind != 1 { return false }
+            parse_from = end
+            got += 1
+            progressed = true
+            if got >= want { break }
+        }
+        if progressed {
+            if parse_from > 0 {
+                if parse_from == inbox.len() { inbox.clear() } else { inbox.consume(parse_from) }
+                parse_from = 0
+            }
+            continue
+        }
+        let n = pulse.net.Channels.recv(fd, mut inbox, 65536)
+        if n > 0 { continue }
+        if n == -1 {
+            let w = wait_ready(fd, false, deadline)
+            if w == 0 || w == 2 { return false }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Sends a prepared RESP request and waits for `want` successful replies.
+pub fn send_request_blocking(host: str, port: i64, req: std.bytes.Bytes, want: u64, timeout_ms: i64) -> bool needs { pulse.net.Channels } {
+    let deadline = deadline_from(timeout_ms)
+    let fd = match dial(host, port, deadline) {
+        .Ok(opened) => opened,
+        .Err(_) => return false,
+    }
+    if send_all(fd, req, deadline) != 0 {
+        pulse.net.Channels.close(fd)
+        return false
+    }
+    let ok = read_ok_replies(fd, want, deadline)
+    pulse.net.Channels.close(fd)
+    ok
+}
+
+/// Transfers serialized keys with RESTORE-ASKING and REPLACE.
+pub fn ship_keys_blocking(host: str, port: i64, move keys: Vec<MoveKey>, timeout_ms: i64) -> bool needs { pulse.net.Channels } {
+    if keys.len() == 0 { return true }
+    let want = keys.len()
+    let job = Job { asking: true, replace: true, keys: keys }
+    let req = std.bytes.Bytes.with_capacity(4096)
+    build_request(job, 0, false, mut req)
+    send_request_blocking(host, port, req, want, timeout_ms)
+}
+
+/// Sends a request, skips earlier replies, and returns the payload of the last bulk reply.
+pub fn request_last_bulk_blocking(host: str, port: i64, req: std.bytes.Bytes, want: u64, timeout_ms: i64) -> Option<Vec<u8>> needs { pulse.net.Channels } {
+    if want == 0 { return .None }
+    let deadline = deadline_from(timeout_ms)
+    let fd = match dial(host, port, deadline) {
+        .Ok(opened) => opened,
+        .Err(_) => return .None,
+    }
+    if send_all(fd, req, deadline) != 0 {
+        pulse.net.Channels.close(fd)
+        return .None
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let got: u64 = 0
+    let result: Option<Vec<u8>> = .None
+    while got < want {
+        let .Some(r) = parse_reply(inbox.view_of(), 0, 0) else {
+            let n = pulse.net.Channels.recv(fd, mut inbox, 65536)
+            if n > 0 { continue }
+            if n == -1 {
+                let w = wait_ready(fd, false, deadline)
+                if w == 0 || w == 2 { break }
+                continue
+            }
+            break
+        }
+        if r.kind == 2 { break }
+        if got == want - 1 {
+            let slice = inbox.view_of()[0..r.end]
+            if slice.len() == 0 || slice[0] != '$' { break }
+            let (line_end_pos, next) = line_end(slice, 1) ?? break
+            let n = pulse.cmd.parse_int(slice[1..line_end_pos]) ?? break
+            if n < 0 { result = .Some(Vec.with_capacity(0u64)); break }
+            let len = n.to_u64()
+            if next + len > slice.len() { break }
+            result = .Some(slice[next..next + len].to_vec())
+            break
+        }
+        inbox.consume(r.end)
+        got += 1
+    }
+    pulse.net.Channels.close(fd)
+    result
 }

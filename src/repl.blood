@@ -789,7 +789,11 @@ pub fn psync(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     if !ctx.repl.backlog.active { backlog_activate(mut ctx) }
     let eof_ok = !old_sync && (ctx.repl.peers[at].caps & 1u32) != 0 && ctx.config_get(b"repl-diskless-sync") != .Some("no")
     let frame: u8 = if old_sync { 3 } else if eof_ok { 2 } else { 1 }
-    let marker = if frame == 2 { ctx.repl.marker.clone() } else { "" }
+    let marker = if frame == 2 {
+        let m = ctx.new_run_id()
+        ctx.repl.marker = m.clone()
+        m
+    } else { "" }
     let job_id = new_job(mut ctx, ctx.repl.peers[at].id, frame, marker, true, true, now)
     ctx.repl.peers[at].state = 1
     ctx.repl.peers[at].job_id = job_id
@@ -1023,7 +1027,7 @@ fn link_tls_transform(mut ctx: pulse.ctx.Ctx, raw: [u8], mut plain: std.bytes.By
 }
 
 /// Feeds raw socket bytes already read by the event loop into the link's TLS client.
-pub fn link_tls_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u8], now: i64) -> bool needs { pulse.tls.Outgoing, std.sys.Fs, pulse.process.Sys } {
+pub fn link_tls_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u8], now: i64) -> bool needs { pulse.tls.Outgoing, std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     let plain = std.bytes.Bytes.new()
     if !link_tls_transform(mut ctx, raw, mut plain, now) { return false }
     if plain.len() > 0 { return link_feed(mut ctx, mut ses, plain.view_of(), now) }
@@ -1031,7 +1035,7 @@ pub fn link_tls_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u
 }
 
 /// Reads and decrypts whatever the link socket has ready (epoll path).
-pub fn link_tls_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, fd: i32, now: i64) -> bool needs { pulse.net.Channels, pulse.tls.Outgoing, std.sys.Fs, pulse.process.Sys } {
+pub fn link_tls_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, fd: i32, now: i64) -> bool needs { pulse.net.Channels, pulse.tls.Outgoing, std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     let raw = std.bytes.Bytes.with_capacity(16_384)
     let plain = std.bytes.Bytes.new()
     let rounds: u64 = 0
@@ -1500,7 +1504,7 @@ fn drop_subpeers(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs, pulse.pro
     }
 }
 
-fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
+fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd) }
     ctx.repl.link.rdb_fd = -1
     let temp = ctx.repl.link.rdb_temp.clone()
@@ -1531,6 +1535,21 @@ fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, puls
     drop_subpeers(mut ctx, now)
     ctx.repl.link.syncing = false
     ctx.repl.link.new_fd = false
+    if ctx.aof is .Some(_) {
+        let held = std.mem.take(mut ctx.aof)
+        let .Some(a) = held else { return true }
+        let ok = try {
+            a.rewrite(mut ctx)?
+            ctx.save.log_size = a.end
+            true
+        } catch { _ => false }
+        ctx.aof = .Some(a)
+        if !ok { return link_failed(mut ctx, now, 1000) }
+        ctx.db.journal.clear()
+        ctx.db.journal_epoch += 1
+        ctx.repl.journal_epoch = ctx.db.journal_epoch
+        ctx.repl.journal_at = 0
+    }
     link_online_mark(mut ctx, now)
     true
 }
@@ -1577,7 +1596,7 @@ fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox:
 
 struct Feed { keep: bool, inbox: std.bytes.Bytes }
 
-fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbox: std.bytes.Bytes, now: i64) -> Feed needs { std.sys.Fs, pulse.process.Sys } {
+fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbox: std.bytes.Bytes, now: i64) -> Feed needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     loop {
         let state = ctx.repl.link.state
         if state == 2 {
@@ -1653,7 +1672,7 @@ fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbo
     }
 }
 
-pub fn link_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, data: [u8], now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
+pub fn link_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, data: [u8], now: i64) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     if ctx.repl.link.state == 0 || ctx.repl.link.fd < 0 { return false }
     ctx.repl.net_in += data.len()
     let inbox = std.mem.replace(mut ctx.repl.link.inbox, std.bytes.Bytes.new())

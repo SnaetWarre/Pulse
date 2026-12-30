@@ -75,16 +75,34 @@ pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     if id == pulse.table.C_ASKING || id == pulse.table.C_READONLY || id == pulse.table.C_READWRITE { return true }
     let keys: Vec<u64> = []
     command_keys(p, buf, id, mut keys)
-    if keys.len() == 0 { return true }
-    let (slot, same) = slot_of_keys(p, buf, keys)
-    if !same { return reply_error(mut out, "CROSSSLOT Keys in request don't hash to the same slot") }
     let st = ctx.cluster
     let write = is_write(p, buf, id)
+    let serving_master = st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0
+    let majority = !serving_master || pulse.cluster_io.majority_healthy(ctx)
+    if keys.len() == 0 {
+        if !majority && write {
+            if st.allow_reads_when_down {
+                return reply_error(mut out, "CLUSTERDOWN The cluster is down and only accepts read commands")
+            }
+            return reply_error(mut out, "CLUSTERDOWN The cluster is down")
+        }
+        return true
+    }
+    let (slot, same) = slot_of_keys(p, buf, keys)
+    if !same { return reply_error(mut out, "CROSSSLOT Keys in request don't hash to the same slot") }
     let owner_raw = st.owners[slot.to_u64()]
     if owner_raw == pulse.cluster.NONE {
         return reply_error(mut out, "CLUSTERDOWN Hash slot not served")
     }
     let owner = owner_raw.to_u64()
+    // A minority master stops taking writes after the node timeout.
+    if !majority {
+        if st.allow_reads_when_down {
+            if write { return reply_error(mut out, "CLUSTERDOWN The cluster is down and only accepts read commands") }
+        } else {
+            return reply_error(mut out, "CLUSTERDOWN The cluster is down")
+        }
+    }
     // A failed cluster refuses work unless coverage is loose.
     if !st.state_ok && st.require_full {
         if st.allow_reads_when_down {
@@ -95,6 +113,10 @@ pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     }
     let self_is_master = st.nodes[0].is_master()
     if owner == 0 {
+        if write && ctx.cluster_io.write_fence.len() == pulse.cluster.SLOTS
+            && ctx.cluster_io.write_fence[slot.to_u64()] != 0 {
+            return reply_error(mut out, "TRYAGAIN Slot is being migrated")
+        }
         // Migrating slots: existing keys stay here, missing ones are asked for at the target.
         let target = st.migrating[slot.to_u64()]
         if target != pulse.cluster.NONE {
@@ -188,6 +210,16 @@ pub fn script_check(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], id:
         return .Some(b"ERR Script attempted to access a non local key in a cluster node".to_vec())
     }
     let write = is_write(p, buf, id)
+    if write && ctx.cluster_io.write_fence.len() == pulse.cluster.SLOTS
+        && ctx.cluster_io.write_fence[slot.to_u64()] != 0 {
+        return .Some(b"TRYAGAIN Slot is being migrated".to_vec())
+    }
+    let serving_master = st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0
+    if serving_master && !pulse.cluster_io.majority_healthy(ctx) {
+        if !(st.allow_reads_when_down && !write) {
+            return .Some(b"ERR Script attempted to execute a command while the cluster is down".to_vec())
+        }
+    }
     if !st.state_ok && st.require_full {
         if !(st.allow_reads_when_down && !write) {
             return .Some(b"ERR Script attempted to execute a command while the cluster is down".to_vec())

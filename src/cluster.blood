@@ -55,6 +55,7 @@ pub struct Node {
     pub repl_offset: i64 = 0
     pub last_frame_ms: i64 = 0
     pub created_ms: i64 = 0
+    pub fail_ms: i64 = 0
     pub reports: Vec<(str, i64)> = []
 }
 
@@ -71,6 +72,8 @@ pub struct State {
     pub last_vote_epoch: u64 = 0
     pub config_file: str = ""
     pub config_path: str = ""
+    /// Slots that were importing when this node last stopped; partial keys are dropped after load.
+    pub import_cleanup: Vec<u16> = []
     /// Slot statistics counters, filled when cluster mode is on.
     pub slot_keys: Vec<u64> = []
     pub slot_mem: Vec<u64> = []
@@ -681,7 +684,11 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     if (ctx.config_get(b"cluster-enabled") ?? "no") != "yes" { return }
     let st = pulse.cluster.new_state()
     st.on = true
-    ctx.mix_rand(ctx.process.id.to_u64() ^ now.to_u64())
+    let seed = ctx.process.id.to_u64()
+    let h1 = pulse.ctx.mix(mut seed)
+    let tick = now.to_u64()
+    let h2 = pulse.ctx.mix(mut tick)
+    ctx.rng = h1.wrapping_add(h2)
     st.secret = ctx.new_run_id()
     st.init_slots()
     let name = ctx.config_get(b"cluster-config-file") ?? "nodes.conf"
@@ -702,6 +709,11 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
         st.migrating = Vec.filled(SLOTS, NONE)
         st.add_self(id, shard)
     }
+    // Interrupted slot migrations do not survive a restart.
+    st.import_cleanup = []
+    for s in 0..SLOTS { if st.importing[s] != NONE { st.import_cleanup.push(s.to_u16()) } }
+    st.migrating = Vec.filled(SLOTS, NONE)
+    st.importing = Vec.filled(SLOTS, NONE)
     let port = ctx.port
     let cluster_port = ctx.config_u64(b"cluster-port")
     let busy_port: u16 = if cluster_port > 0 { cluster_port.to_u16() } else if port > 0 { port.saturating_add(10_000) } else { 0 }
@@ -719,11 +731,39 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     let stats = ctx.config_get(b"cluster-slot-stats-enabled") ?? "no"
     let nofo = ctx.config_get(b"cluster-replica-no-failover") ?? "no"
     st.apply_config(pref, req, allow, stats, nofo)
+    for i in 0..st.nodes.len() {
+        if (st.nodes[i].flags & FAIL) != 0 { st.nodes[i].fail_ms = now }
+    }
     st.refresh_state(now)
     ctx.cluster = move st
+    if ctx.cluster.nodes[0].is_slave() {
+        let mid = ctx.cluster.nodes[0].master_id.clone()
+        if ctx.cluster.node_by_id(mid) is .Some(mi) {
+            let m = ctx.cluster.nodes[mi].clone()
+            if m.port > 0 && m.ip.len > 0 { pulse.repl.set_replica(mut ctx, m.ip, m.port, now, true) }
+        }
+    }
     ctx.db.enable_slot_index()
     let saved = pulse.cluster.store(ctx.cluster.config_path, ctx.cluster.config_text(), ctx.process.id)
     if !saved { ctx.log.push(b"CLUSTER failed to save nodes.conf") }
+}
+
+/// Drops keys left in slots whose import was interrupted by a crash or restart.
+pub fn cleanup_stale_import(mut ctx: pulse.ctx.Ctx, now: i64) {
+    if !ctx.cluster.on || ctx.cluster.import_cleanup.len() == 0 { return }
+    let home = ctx.db.active
+    let _ = ctx.db.use_db(0)
+    for s in ctx.cluster.import_cleanup {
+        let entries: Vec<u64> = []
+        ctx.db.slot_entries(s, 1_000_000u64, mut entries)
+        for idx in entries {
+            if !ctx.db.entry_live(idx, now) { continue }
+            let key = ctx.db.entry_key(idx).to_vec()
+            let _ = ctx.db.remove(key.view_of(), now)
+        }
+    }
+    if ctx.db.active != home { let _ = ctx.db.use_db(home) }
+    ctx.cluster.import_cleanup = []
 }
 
 /// Saves nodes.conf if cluster mode is on.

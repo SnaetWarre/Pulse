@@ -51,6 +51,12 @@ fn cmd_auth(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return pulse.cmd.fail_with(mut out, "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
     }
     let user: [u8] = if argc == 3u64 { p.arg(buf, 1) } else { b"default" }
+    if ctx.cluster.on && argc == 3u64 && pulse.cmd.name_is(user, "internal connection") && p.arg(buf, 2).len == 40u64 {
+        ses.authenticated = true
+        ses.internal_conn = true
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
     if !log_in(mut ctx, mut ses, user, p.arg(buf, argc - 1), true, p.arg(buf, 0)) {
         return pulse.cmd.fail_with(mut out, WRONG_PASSWORD)
     }

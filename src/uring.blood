@@ -307,7 +307,7 @@ priv fn tls_fail_uring(mut ctx: pulse.ctx.Ctx, mut r: Conn) needs { pulse.tls.Op
     }
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops, pulse.tls.Outgoing, pulse.net.Channels, pulse.repl.Spawn, pulse.process.Sys } {
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, std.os.Libc, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops, pulse.tls.Outgoing, pulse.net.Channels, pulse.repl.Spawn, pulse.process.Sys } {
     if !more {
         r.receiving = false
         r.cancelling = false

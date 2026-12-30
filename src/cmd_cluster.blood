@@ -156,8 +156,8 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_CLUSTER_COUNT_FAILURE_REPORTS => count_reports(mut ctx, p, buf, mut out),
         pulse.table.C_CLUSTER_FAILOVER => failover(mut ctx, p, buf, mut out),
         pulse.table.C_CLUSTER_SLOT_STATS => slot_stats(mut ctx, p, buf, mut out, ses.resp),
-        pulse.table.C_CLUSTER_MIGRATION => migration(mut ctx, p, buf, mut out),
-        pulse.table.C_CLUSTER_SYNCSLOTS => reply_err(mut out, "ERR CLUSTER SYNCSLOTS subcommands are only allowed for internal clients"),
+        pulse.table.C_CLUSTER_MIGRATION => migration(mut ctx, p, buf, now, mut out),
+        pulse.table.C_CLUSTER_SYNCSLOTS => syncslots(mut ctx, ses, p, buf, now, mut out),
         _ => return .None,
     })
 }
@@ -368,12 +368,36 @@ fn set_slot(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: st
             return reply_err_bytes(mut out, b.view_of())
         }
         let prev = ctx.cluster.owners[slot.to_u64()]
-        ctx.cluster.owners[slot.to_u64()] = ni.to_u16()
-        ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
-        ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
-        saved(mut ctx)
-        pulse.cluster_io.broadcast_update(mut ctx, ni, ctx.now_ms)
-        if prev != pulse.cluster.NONE && prev != ni.to_u16() { pulse.cluster_io.broadcast_update(mut ctx, prev.to_u64(), ctx.now_ms) }
+        if prev == ni.to_u16() {
+            ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
+            ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
+            saved(mut ctx)
+            return reply_ok(mut out)
+        }
+        if prev == 0u16 {
+            // Releasing a slot I own only changes my local table.
+            ctx.cluster.owners[slot.to_u64()] = ni.to_u16()
+            ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
+            ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
+            saved(mut ctx)
+            return reply_ok(mut out)
+        }
+        if ni == 0 {
+            // Taking a slot bumps our epoch only when the previous owner has the same or a newer one.
+            let pe = if prev == pulse.cluster.NONE { 0 } else if prev.to_u64() < ctx.cluster.nodes.len() { ctx.cluster.nodes[prev.to_u64()].config_epoch } else { 0 }
+            if ctx.cluster.nodes[0].config_epoch <= pe {
+                let base = if ctx.cluster.current_epoch > pe { ctx.cluster.current_epoch } else { pe }
+                ctx.cluster.current_epoch = base + 1
+                ctx.cluster.nodes[0].config_epoch = base + 1
+            }
+            ctx.cluster.owners[slot.to_u64()] = 0u16
+            ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
+            ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
+            saved(mut ctx)
+            pulse.cluster_io.broadcast_update(mut ctx, 0, ctx.now_ms)
+            return reply_ok(mut out)
+        }
+        // Neither owner nor target: Redis accepts the command without changing anything.
         return reply_ok(mut out)
     }
     if pulse.cmd.name_is(action, "MIGRATING") {
@@ -388,6 +412,7 @@ fn set_slot(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: st
             b.push_bytes(id)
             return reply_err_bytes(mut out, b.view_of())
         }
+        if ni == 0 { return reply_err(mut out, "ERR I'm not the owner of hash slot $slot") }
         ctx.cluster.migrating[slot.to_u64()] = ni.to_u16()
         saved(mut ctx)
         return reply_ok(mut out)
@@ -620,16 +645,20 @@ fn failover(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: st
     if p.argc() > 3 {
         return reply_err(mut out, "ERR unknown subcommand or wrong number of arguments for 'FAILOVER'. Try CLUSTER HELP.")
     }
+    let mode: u8 = 1
     if p.argc() == 3 {
         let w = p.arg(buf, 2)
-        if !pulse.cmd.name_is(w, "FORCE") && !pulse.cmd.name_is(w, "TAKEOVER") {
-            return reply_err(mut out, "ERR syntax error")
-        }
+        if pulse.cmd.name_is(w, "FORCE") { mode = 2 }
+        else if pulse.cmd.name_is(w, "TAKEOVER") { mode = 3 }
+        else { return reply_err(mut out, "ERR syntax error") }
     }
     if ctx.cluster.nodes[0].is_master() {
         return reply_err(mut out, "ERR You should send CLUSTER FAILOVER to a replica")
     }
-    reply_err(mut out, "ERR CLUSTER FAILOVER is not supported yet")
+    if !pulse.cluster_io.command_failover(mut ctx, mode, ctx.now_ms) {
+        return reply_err(mut out, "ERR Failover already in progress.")
+    }
+    reply_ok(mut out)
 }
 
 fn cluster_slots(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
@@ -903,9 +932,73 @@ fn slot_range_query(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut
 }
 
 // ---------------------------------------------------------------------------
-// CLUSTER MIGRATION (stage 1/2: status and cancel are empty; import validates its arguments)
+// CLUSTER MIGRATION and the internal SYNCSLOTS protocol.
 
-fn migration(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+fn ranges_text(ranges: Vec<(u16, u16)>) -> str {
+    let b = std.bytes.Bytes.new()
+    let first = true
+    for r in ranges {
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_i64(r.0.to_i64())
+        if r.1 != r.0 { b.push_byte('-'); b.push_i64(r.1.to_i64()) }
+    }
+    pulse.ctx.bytes_to_str(b.view_of())
+}
+
+fn write_task_status(mut out: std.bytes.Bytes, t: pulse.cluster_io.MigrationTask) {
+    let done = t.state == "completed"
+    pulse.resp.array(mut out, 36)
+    pulse.resp.bulk(mut out, b"id")
+    pulse.resp.bulk(mut out, std.bytes.of_str(t.id))
+    pulse.resp.bulk(mut out, b"slots")
+    pulse.resp.bulk(mut out, std.bytes.of_str(ranges_text(t.ranges)))
+    pulse.resp.bulk(mut out, b"source")
+    pulse.resp.bulk(mut out, std.bytes.of_str(t.source))
+    pulse.resp.bulk(mut out, b"dest")
+    pulse.resp.bulk(mut out, std.bytes.of_str(t.dest))
+    pulse.resp.bulk(mut out, b"operation")
+    pulse.resp.bulk(mut out, std.bytes.of_str(t.operation))
+    pulse.resp.bulk(mut out, b"state")
+    pulse.resp.bulk(mut out, std.bytes.of_str(t.state))
+    pulse.resp.bulk(mut out, b"last_error")
+    pulse.resp.bulk(mut out, b"")
+    pulse.resp.bulk(mut out, b"retries")
+    pulse.resp.integer(mut out, 0)
+    pulse.resp.bulk(mut out, b"create_time")
+    pulse.resp.integer(mut out, t.create_ms)
+    pulse.resp.bulk(mut out, b"start_time")
+    pulse.resp.integer(mut out, t.start_ms)
+    pulse.resp.bulk(mut out, b"end_time")
+    pulse.resp.integer(mut out, if done { t.end_ms } else { -1 })
+    pulse.resp.bulk(mut out, b"write_pause_ms")
+    pulse.resp.integer(mut out, 0)
+    pulse.resp.bulk(mut out, b"phase")
+    pulse.resp.bulk(mut out, std.bytes.of_str(if done { "incremental" } else { "snapshot" }))
+    pulse.resp.bulk(mut out, b"snapshot_progress_perc")
+    pulse.resp.bulk(mut out, std.bytes.of_str(if done { "100" } else { "0" }))
+    pulse.resp.bulk(mut out, b"incremental_progress_perc")
+    pulse.resp.bulk(mut out, std.bytes.of_str(if done { "100" } else { "0" }))
+    pulse.resp.bulk(mut out, b"snapshot_total_keys")
+    pulse.resp.integer(mut out, 0)
+    pulse.resp.bulk(mut out, b"snapshot_processed_keys")
+    pulse.resp.integer(mut out, 0)
+    pulse.resp.bulk(mut out, b"incremental_lag_bytes")
+    pulse.resp.integer(mut out, 0)
+}
+
+fn write_task_list(mut out: std.bytes.Bytes, ctx: pulse.ctx.Ctx, only: str, want_id: bool) {
+    let n: u64 = 0
+    for t in ctx.cluster_io.migration_tasks {
+        if !want_id || t.id == only { n += 1 }
+    }
+    pulse.resp.array(mut out, n)
+    for t in ctx.cluster_io.migration_tasks {
+        if !want_id || t.id == only { write_task_status(mut out, t) }
+    }
+}
+
+fn migration(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if p.argc() < 4 {
         return pulse.cmd.reply_arity(mut out, "cluster|migration")
     }
@@ -915,9 +1008,11 @@ fn migration(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: s
         if argc < 5 || (argc - 3) % 2 != 0 {
             return pulse.cmd.reply_arity(mut out, "cluster|migration")
         }
+        let ranges: Vec<(u16, u16)> = []
         let i: u64 = 3
         let source: u64 = 0
         let have = false
+        let bad = false
         while i < argc {
             let .Some(a) = parse_slot(p.arg(buf, i)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
             let .Some(b) = parse_slot(p.arg(buf, i + 1)) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
@@ -925,24 +1020,52 @@ fn migration(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: s
             let s = a
             while s <= b {
                 let o = ctx.cluster.owners[s.to_u64()]
-                if o == pulse.cluster.NONE { return reply_err(mut out, "ERR slot has no owner: $s") }
+                if o == pulse.cluster.NONE {
+                    let msg = std.bytes.Bytes.new()
+                    msg.push_str("ERR slot has no owner: $s")
+                    return reply_err_bytes(mut out, msg.view_of())
+                }
                 if o == 0u16 { return reply_err(mut out, "ERR this node is already the owner of the slot range") }
                 if have && o.to_u64() != source { return reply_err(mut out, "ERR slots belong to different source nodes") }
                 source = o.to_u64()
                 have = true
                 s += 1
             }
+            ranges.push((a, b))
+            if b == 65535u16 { break }
             i += 2
         }
-        return reply_err(mut out, "ERR CLUSTER MIGRATION is not supported yet")
+        let src_id = ctx.cluster.nodes[source].id.clone()
+        for r in ranges {
+            let s = r.0
+            while s <= r.1 {
+                ctx.cluster.importing[s.to_u64()] = source.to_u16()
+                if r.1 == 65535u16 { break }
+                s += 1
+            }
+            if r.1 == 65535u16 { break }
+        }
+        let id = ctx.new_run_id()
+        let self_id = ctx.cluster.nodes[0].id.clone()
+        ctx.cluster_io.migration_tasks.push(pulse.cluster_io.MigrationTask {
+            id: id.clone(), ranges: ranges.clone(), source: src_id.clone(), dest: self_id, operation: "import",
+            state: "auth-reply", create_ms: now, start_ms: now, end_ms: -1,
+        })
+        saved(mut ctx)
+        let before = out.len()
+        pulse.resp.bulk_str(mut out, id.clone())
+        let back = out.len() - before
+        ctx.wishes.push(pulse.files.Wish { task: .SlotImport, command: pulse.table.C_CLUSTER_MIGRATION, back, sync_ranges: ranges, sync_task: id, sync_dest: src_id })
+        return .Continue
     }
     if pulse.cmd.name_is(sub, "STATUS") {
         if argc == 4 && pulse.cmd.name_is(p.arg(buf, 3), "ALL") {
-            pulse.resp.array(mut out, 0)
+            write_task_list(mut out, ctx, "", false)
             return .Continue
         }
         if argc == 5 && pulse.cmd.name_is(p.arg(buf, 3), "ID") {
-            pulse.resp.array(mut out, 0)
+            let id = pulse.ctx.bytes_to_str(p.arg(buf, 4))
+            write_task_list(mut out, ctx, id, true)
             return .Continue
         }
         return pulse.cmd.reply_arity(mut out, "cluster|migration")
@@ -959,4 +1082,502 @@ fn migration(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: s
         return pulse.cmd.reply_arity(mut out, "cluster|migration")
     }
     reply_err(mut out, "ERR unknown subcommand or wrong number of arguments for 'MIGRATION'. Try CLUSTER HELP.")
+}
+
+fn parse_ranges_at(p: pulse.resp.Parser, buf: [u8], start: u64, mut out: std.bytes.Bytes) -> Option<Vec<(u16, u16)>> {
+    let argc = p.argc()
+    if start >= argc || (argc - start) % 2 != 0 { return .None }
+    let ranges: Vec<(u16, u16)> = []
+    let i: u64 = start
+    while i < argc {
+        let .Some(a) = parse_slot(p.arg(buf, i)) else { return .None }
+        let .Some(b) = parse_slot(p.arg(buf, i + 1)) else { return .None }
+        if a > b { return .None }
+        ranges.push((a, b))
+        i += 2
+    }
+    if ranges.len() == 0 { return .None }
+    .Some(ranges)
+}
+
+fn append_int_bulk(mut req: std.bytes.Bytes, n: u64) {
+    let t = std.bytes.Bytes.new()
+    t.push_i64(n.to_i64())
+    pulse.resp.bulk(mut req, t.view_of())
+}
+
+fn syncslots(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if !ses.internal_conn {
+        return reply_err(mut out, "ERR CLUSTER SYNCSLOTS subcommands are only allowed for internal clients")
+    }
+    if p.argc() < 4 { return pulse.cmd.reply_arity(mut out, "cluster|syncslots") }
+    let sub = p.arg(buf, 2)
+    if pulse.cmd.name_is(sub, "CONF") {
+        if p.argc() != 5 || !pulse.cmd.name_is(p.arg(buf, 3), "NODE-ID") { return pulse.cmd.reply_arity(mut out, "cluster|syncslots") }
+        let id = pulse.ctx.bytes_to_str(p.arg(buf, 4))
+        if ctx.cluster.node_index(p.arg(buf, 4)) is .None { return reply_err(mut out, "ERR Unknown node") }
+        ctx.cluster_io.syncslots_dest_id = id
+        return reply_ok(mut out)
+    }
+    if pulse.cmd.name_is(sub, "SYNC") {
+        if p.argc() < 6 { return pulse.cmd.reply_arity(mut out, "cluster|syncslots") }
+        let .Some(ranges) = parse_ranges_at(p, buf, 4, mut out) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        let task_id = pulse.ctx.bytes_to_str(p.arg(buf, 3))
+        let dest_id = ctx.cluster_io.syncslots_dest_id.clone()
+        if ctx.cluster.node_index(std.bytes.of_str(dest_id)) is .None { return reply_err(mut out, "ERR No destination node for SYNCSLOTS") }
+        let before = out.len()
+        pulse.resp.simple(mut out, "RDBCHANNELSYNCSLOTS")
+        let back = out.len() - before
+        ctx.wishes.push(pulse.files.Wish { task: .SlotSync, command: pulse.table.C_CLUSTER_SYNCSLOTS, back, sync_ranges: ranges, sync_task: task_id, sync_dest: dest_id })
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "FETCH") {
+        if p.argc() < 5 { return pulse.cmd.reply_arity(mut out, "cluster|syncslots") }
+        let .Some(ranges) = parse_ranges_at(p, buf, 3, mut out) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        if ctx.cluster_io.write_fence.len() != pulse.cluster.SLOTS {
+            ctx.cluster_io.write_fence = Vec.filled(pulse.cluster.SLOTS, 0u8)
+        }
+        ctx.cluster_io.write_fence_until_ms = now + ctx.config_u64(b"cluster-node-timeout").to_i64() * 4
+        for r in ranges {
+            let s = r.0
+            while s <= r.1 {
+                ctx.cluster_io.write_fence[s.to_u64()] = 1
+                if r.1 == 65535u16 { break }
+                s += 1
+            }
+            if r.1 == 65535u16 { break }
+        }
+        let blob = std.bytes.Bytes.with_capacity(256)
+        for r in ranges {
+            let s = r.0
+            loop {
+                let entries: Vec<u64> = []
+                ctx.db.slot_entries(s, 1_000_000u64, mut entries)
+                for idx in entries {
+                    if !ctx.db.entry_live(idx, now) { continue }
+                    let key = ctx.db.entry_key(idx).to_vec()
+                    let payload: Vec<u8> = Vec.with_capacity(64)
+                    if !pulse.cmd_dump.write_key(mut ctx, key.view_of(), now, mut payload) { continue }
+                    pulse.rdb.seal(mut payload)
+                    let at = ctx.db.expiry(key.view_of(), now) ?? 0
+                    let ttl = if at > now { at - now } else { 0 }
+                    blob.push_u64_le(key.len())
+                    blob.push_bytes(key.view_of())
+                    blob.push_u64_le(ttl.to_u64())
+                    blob.push_u64_le(payload.len())
+                    blob.push_bytes(payload.view_of())
+                }
+                if s == r.1 || r.1 == 65535u16 { break }
+                s += 1
+            }
+        }
+        pulse.resp.bulk(mut out, blob.view_of())
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "DROP") {
+        if p.argc() < 8 { return pulse.cmd.reply_arity(mut out, "cluster|syncslots") }
+        let .Some(ranges) = parse_ranges_at(p, buf, 6, mut out) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        if ctx.cluster_io.write_fence.len() == pulse.cluster.SLOTS {
+            for r in ranges {
+                let s = r.0
+                while s <= r.1 {
+                    ctx.cluster_io.write_fence[s.to_u64()] = 0
+                    if r.1 == 65535u16 { break }
+                    s += 1
+                }
+                if r.1 == 65535u16 { break }
+            }
+        }
+        ctx.cluster_io.write_fence_until_ms = 0
+        let task_id = pulse.ctx.bytes_to_str(p.arg(buf, 3))
+        let dest_id = pulse.ctx.bytes_to_str(p.arg(buf, 4))
+        let dest_epoch = (pulse.cmd.parse_int(p.arg(buf, 5)) ?? 0).to_u64()
+        let .Some(dest_idx) = ctx.cluster.node_index(std.bytes.of_str(dest_id)) else { return reply_err(mut out, "ERR Unknown node") }
+        let deleted: Vec<Vec<u8>> = []
+        let home = ctx.db.active
+        let _ = ctx.db.use_db(0)
+        for r in ranges {
+            let s = r.0
+            loop {
+                let entries: Vec<u64> = []
+                ctx.db.slot_entries(s, 1_000_000u64, mut entries)
+                for idx in entries {
+                    if !ctx.db.entry_live(idx, now) { continue }
+                    let key = ctx.db.entry_key(idx).to_vec()
+                    if ctx.db.remove(key.view_of(), now) {
+                        ctx.changed(key.view_of())
+                        ctx.event(pulse.ctx.EV_GENERIC, "del", key.view_of())
+                        deleted.push(key)
+                    }
+                }
+                if s == r.1 || r.1 == 65535u16 { break }
+                s += 1
+            }
+        }
+        if ctx.db.active != home { let _ = ctx.db.use_db(home) }
+        if deleted.len() > 0 {
+            ctx.prop_start()
+            ctx.prop_array(1 + deleted.len())
+            ctx.prop_bulk(b"DEL")
+            for k in deleted { ctx.prop_bulk(k.view_of()) }
+            pulse.cmd.emit_override(mut ctx)
+        }
+        let cur_ep = ctx.cluster.current_epoch
+        if dest_epoch > ctx.cluster.current_epoch { ctx.cluster.current_epoch = dest_epoch }
+        if dest_epoch > ctx.cluster.nodes[dest_idx].config_epoch { ctx.cluster.nodes[dest_idx].config_epoch = dest_epoch }
+        for r in ranges {
+            let s = r.0
+            while s <= r.1 {
+                ctx.cluster.owners[s.to_u64()] = dest_idx.to_u16()
+                ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
+                ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
+                if r.1 == 65535u16 { break }
+                s += 1
+            }
+            if r.1 == 65535u16 { break }
+        }
+        let source_id = ctx.cluster.nodes[0].id.clone()
+        ctx.cluster_io.migration_tasks.push(pulse.cluster_io.MigrationTask {
+            id: task_id, ranges, source: source_id, dest: dest_id, operation: "migrate",
+            state: "completed", create_ms: now, start_ms: now, end_ms: now,
+        })
+        let _ = cur_ep
+        saved(mut ctx)
+        pulse.cluster_io.broadcast_update(mut ctx, dest_idx, now)
+        return reply_ok(mut out)
+    }
+    if pulse.cmd.name_is(sub, "TAKE") {
+        if p.argc() < 6 { return pulse.cmd.reply_arity(mut out, "cluster|syncslots") }
+        let .Some(ranges) = parse_ranges_at(p, buf, 4, mut out) else { return reply_err(mut out, "ERR Invalid or out of range slot") }
+        let task_id = pulse.ctx.bytes_to_str(p.arg(buf, 3))
+        let max_prev: u64 = 0
+        for r in ranges {
+            let s = r.0
+            while s <= r.1 {
+                let prev = ctx.cluster.owners[s.to_u64()]
+                let pe = if prev == pulse.cluster.NONE { 0 } else if prev.to_u64() < ctx.cluster.nodes.len() { ctx.cluster.nodes[prev.to_u64()].config_epoch } else { 0 }
+                if pe > max_prev { max_prev = pe }
+                if r.1 == 65535u16 { break }
+                s += 1
+            }
+            if r.1 == 65535u16 { break }
+        }
+        if ctx.cluster.nodes[0].config_epoch <= max_prev {
+            let base = if ctx.cluster.current_epoch > max_prev { ctx.cluster.current_epoch } else { max_prev }
+            if ctx.cluster.nodes[0].config_epoch > base { } else {
+                ctx.cluster.current_epoch = base + 1
+                ctx.cluster.nodes[0].config_epoch = base + 1
+            }
+        }
+        for r in ranges {
+            let s = r.0
+            while s <= r.1 {
+                ctx.cluster.owners[s.to_u64()] = 0u16
+                ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
+                ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
+                if r.1 == 65535u16 { break }
+                s += 1
+            }
+            if r.1 == 65535u16 { break }
+        }
+        for i in 0..ctx.cluster_io.migration_tasks.len() {
+            if ctx.cluster_io.migration_tasks[i].id == task_id {
+                ctx.cluster_io.migration_tasks[i].state = "completed"
+                ctx.cluster_io.migration_tasks[i].end_ms = now
+            }
+        }
+        saved(mut ctx)
+        pulse.cluster_io.broadcast_update(mut ctx, 0, now)
+        return reply_ok(mut out)
+    }
+    if pulse.cmd.name_is(sub, "RDBCHANNEL") {
+        pulse.resp.simple(mut out, "SLOTSSNAPSHOT")
+        pulse.resp.array(mut out, 5)
+        pulse.resp.bulk(mut out, b"CLUSTER")
+        pulse.resp.bulk(mut out, b"SYNCSLOTS")
+        pulse.resp.bulk(mut out, b"CONF")
+        pulse.resp.bulk(mut out, b"SNAPSHOT-INFO")
+        pulse.resp.bulk(mut out, b"0")
+        let empty: [u8] = [17, 0, 0xca, 33, 75, 0xd4, 0xe3, 116, 0xe0, 102]
+        pulse.resp.array(mut out, 4)
+        pulse.resp.bulk(mut out, b"FUNCTION")
+        pulse.resp.bulk(mut out, b"RESTORE")
+        pulse.resp.bulk(mut out, empty)
+        pulse.resp.bulk(mut out, b"REPLACE")
+        pulse.resp.array(mut out, 3)
+        pulse.resp.bulk(mut out, b"CLUSTER")
+        pulse.resp.bulk(mut out, b"SYNCSLOTS")
+        pulse.resp.bulk(mut out, b"SNAPSHOT-EOF")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "ACK") {
+        pulse.resp.array(mut out, 3)
+        pulse.resp.bulk(mut out, b"CLUSTER")
+        pulse.resp.bulk(mut out, b"SYNCSLOTS")
+        pulse.resp.bulk(mut out, b"STREAM-EOF")
+        return .Continue
+    }
+    reply_err(mut out, "ERR unknown subcommand or wrong number of arguments for 'SYNCSLOTS'. Try CLUSTER HELP.")
+}
+
+/// Runs the blocking part of CLUSTER SYNCSLOTS SYNC from the server wish loop.
+pub fn fulfil_slot_sync(mut ctx: pulse.ctx.Ctx, ranges: Vec<(u16, u16)>, task_id: str, dest_id: str, now: i64) -> Option<str> needs { pulse.net.Channels, std.sys.Fs } {
+    let .Some(dest_idx) = ctx.cluster.node_index(std.bytes.of_str(dest_id)) else { return .Some("ERR No destination node for SYNCSLOTS") }
+    let dest = ctx.cluster.nodes[dest_idx].clone()
+    if dest.port == 0 { return .Some("ERR No destination node for SYNCSLOTS") }
+    let keys: Vec<pulse.cmd_migrate.MoveKey> = []
+    for r in ranges {
+        let s = r.0
+        loop {
+            let entries: Vec<u64> = []
+            ctx.db.slot_entries(s, 1_000_000u64, mut entries)
+            for idx in entries {
+                if !ctx.db.entry_live(idx, now) { continue }
+                let key = ctx.db.entry_key(idx).to_vec()
+                let payload: Vec<u8> = Vec.with_capacity(64)
+                if !pulse.cmd_dump.write_key(mut ctx, key.view_of(), now, mut payload) { continue }
+                pulse.rdb.seal(mut payload)
+                let at = ctx.db.expiry(key.view_of(), now) ?? 0
+                let ttl = if at > now { at - now } else { 0 }
+                keys.push(pulse.cmd_migrate.MoveKey { key, payload, ttl })
+            }
+            if s == r.1 || r.1 == 65535u16 { break }
+            s += 1
+        }
+    }
+    let timeout = ctx.config_u64(b"cluster-node-timeout").to_i64() * 4
+    let use_timeout = if timeout > 30000 { timeout } else { 30000 }
+    if !pulse.cmd_migrate.ship_keys_blocking(dest.ip.clone(), dest.port.to_i64(), keys.clone(), use_timeout) {
+        return .Some("ERR Failed to migrate keys to destination")
+    }
+    let home = ctx.db.active
+    let _ = ctx.db.use_db(0)
+    let deleted: Vec<Vec<u8>> = []
+    for k in keys {
+        if ctx.db.remove(k.key.view_of(), now) {
+            ctx.changed(k.key.view_of())
+            ctx.event(pulse.ctx.EV_GENERIC, "del", k.key.view_of())
+            deleted.push(k.key.clone())
+        }
+    }
+    if deleted.len() > 0 {
+        ctx.prop_start()
+        ctx.prop_array(1 + deleted.len())
+        ctx.prop_bulk(b"DEL")
+        for k in deleted { ctx.prop_bulk(k.view_of()) }
+        pulse.cmd.emit_override(mut ctx)
+    }
+    if ctx.db.active != home { let _ = ctx.db.use_db(home) }
+    let req = std.bytes.Bytes.with_capacity(256)
+    pulse.resp.array(mut req, 3)
+    pulse.resp.bulk(mut req, b"AUTH")
+    pulse.resp.bulk(mut req, b"internal connection")
+    pulse.resp.bulk(mut req, std.bytes.of_str(dest.id))
+    let nargs = 4 + ranges.len() * 2
+    pulse.resp.array(mut req, nargs)
+    pulse.resp.bulk(mut req, b"CLUSTER")
+    pulse.resp.bulk(mut req, b"SYNCSLOTS")
+    pulse.resp.bulk(mut req, b"TAKE")
+    pulse.resp.bulk(mut req, std.bytes.of_str(task_id))
+    for r in ranges {
+        append_int_bulk(mut req, r.0.to_u64())
+        append_int_bulk(mut req, r.1.to_u64())
+    }
+    if !pulse.cmd_migrate.send_request_blocking(dest.ip.clone(), dest.port.to_i64(), req, 2, use_timeout) {
+        return .Some("ERR Failed to deliver slot ownership to destination")
+    }
+    for r in ranges {
+        let s = r.0
+        while s <= r.1 {
+            ctx.cluster.owners[s.to_u64()] = dest_idx.to_u16()
+            ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
+            ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
+            if r.1 == 65535u16 { break }
+            s += 1
+        }
+        if r.1 == 65535u16 { break }
+    }
+    let source_id = ctx.cluster.nodes[0].id.clone()
+    ctx.cluster_io.migration_tasks.push(pulse.cluster_io.MigrationTask {
+        id: task_id.clone(), ranges: ranges.clone(), source: source_id, dest: dest.id.clone(), operation: "migrate",
+        state: "completed", create_ms: now, start_ms: now, end_ms: now,
+    })
+    ctx.cluster.dirty = true
+    ctx.cluster.refresh_state(now)
+    let _ = pulse.cluster.save(mut ctx)
+    .None
+}
+
+fn flush_aof_now(mut ctx: pulse.ctx.Ctx) -> bool needs { std.sys.Fs } {
+    let held = std.mem.take(mut ctx.aof)
+    let .Some(a) = held else { return true }
+    // Send the journal to replicas before the AOF write consumes it.
+    if ctx.repl.role == pulse.repl.ROLE_MASTER { pulse.repl.pump_journal(mut ctx) }
+    let ok = try {
+        a.append(mut ctx.db)?
+        ctx.save.log_size = a.end
+        a.sync()?
+        true
+    } catch { _ => false }
+    ctx.aof = .Some(a)
+    ok
+}
+
+fn get_u64_le(data: [u8], pos: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = v | (data[pos + i].to_u64() << (8u64 * i)) }
+    v
+}
+
+/// Runs the destination side of atomic slot migration from the server wish loop.
+pub fn fulfil_slot_import(mut ctx: pulse.ctx.Ctx, ranges: Vec<(u16, u16)>, task_id: str, source_id: str, now: i64) -> Option<str> needs { pulse.net.Channels, std.sys.Fs } {
+    let .Some(src_idx) = ctx.cluster.node_index(std.bytes.of_str(source_id)) else { return .Some("ERR Unknown source node") }
+    let src = ctx.cluster.nodes[src_idx].clone()
+    if src.port == 0 { return .Some("ERR Source node has no client port") }
+    let timeout = ctx.config_u64(b"cluster-node-timeout").to_i64() * 4
+    let use_timeout = if timeout > 30000 { timeout } else { 30000 }
+    // Remove any keys left in these slots by an interrupted earlier import.
+    let home = ctx.db.active
+    let _ = ctx.db.use_db(0)
+    let stale: Vec<Vec<u8>> = []
+    for r in ranges {
+        let s = r.0
+        loop {
+            let entries: Vec<u64> = []
+            ctx.db.slot_entries(s, 1_000_000u64, mut entries)
+            for idx in entries {
+                if !ctx.db.entry_live(idx, now) { continue }
+                let key = ctx.db.entry_key(idx).to_vec()
+                if ctx.db.remove(key.view_of(), now) {
+                    ctx.changed(key.view_of())
+                    ctx.event(pulse.ctx.EV_GENERIC, "del", key.view_of())
+                    stale.push(key)
+                }
+            }
+            if s == r.1 || r.1 == 65535u16 { break }
+            s += 1
+        }
+    }
+    if stale.len() > 0 {
+        ctx.prop_start()
+        ctx.prop_array(1 + stale.len())
+        ctx.prop_bulk(b"DEL")
+        for k in stale { ctx.prop_bulk(k.view_of()) }
+        pulse.cmd.emit_override(mut ctx)
+    }
+    if ctx.db.active != home { let _ = ctx.db.use_db(home) }
+    // Ask the source for a snapshot of the keys in these slots.
+    let req = std.bytes.Bytes.with_capacity(256)
+    pulse.resp.array(mut req, 3)
+    pulse.resp.bulk(mut req, b"AUTH")
+    pulse.resp.bulk(mut req, b"internal connection")
+    pulse.resp.bulk(mut req, std.bytes.of_str(ctx.cluster.nodes[0].id))
+    let nargs = 3 + ranges.len() * 2
+    pulse.resp.array(mut req, nargs)
+    pulse.resp.bulk(mut req, b"CLUSTER")
+    pulse.resp.bulk(mut req, b"SYNCSLOTS")
+    pulse.resp.bulk(mut req, b"FETCH")
+    for r in ranges {
+        append_int_bulk(mut req, r.0.to_u64())
+        append_int_bulk(mut req, r.1.to_u64())
+    }
+    let .Some(blob) = pulse.cmd_migrate.request_last_bulk_blocking(src.ip.clone(), src.port.to_i64(), req, 2, use_timeout) else {
+        return .Some("ERR Failed to fetch keys from source")
+    }
+    let pos: u64 = 0
+    while pos < blob.len() {
+        if pos + 8 > blob.len() { return .Some("ERR Truncated migration snapshot") }
+        let klen = get_u64_le(blob, pos)
+        pos += 8
+        if pos + klen > blob.len() { return .Some("ERR Truncated migration snapshot") }
+        let key = blob[pos..pos + klen].to_vec()
+        pos += klen
+        if pos + 16 > blob.len() { return .Some("ERR Truncated migration snapshot") }
+        let ttl = get_u64_le(blob, pos).to_i64()
+        pos += 8
+        let plen = get_u64_le(blob, pos)
+        pos += 8
+        if pos + plen > blob.len() { return .Some("ERR Truncated migration snapshot") }
+        let payload = blob[pos..pos + plen].to_vec()
+        pos += plen
+        let rq = std.bytes.Bytes.with_capacity(64 + plen)
+        pulse.resp.array(mut rq, 5)
+        pulse.resp.bulk(mut rq, b"RESTORE")
+        pulse.resp.bulk(mut rq, key.view_of())
+        let tb = std.bytes.Bytes.new()
+        tb.push_i64(ttl)
+        pulse.resp.bulk(mut rq, tb.view_of())
+        pulse.resp.bulk(mut rq, payload.view_of())
+        pulse.resp.bulk(mut rq, b"REPLACE")
+        let rp = pulse.resp.Parser.new()
+        if rp.next(rq.view_of()) is .Ready {
+            let sink = std.bytes.Bytes.with_capacity(8)
+            let _ = pulse.cmd_dump.cmd_restore(mut ctx, rp, rq.view_of(), now, mut sink)
+            pulse.cmd.emit_override(mut ctx)
+            if sink.len() > 0 && sink.view_of()[0] == '-' { return .Some("ERR Failed to restore migrated key") }
+        }
+    }
+    // Persist the restored keys before making this node their owner.
+    if !flush_aof_now(mut ctx) { return .Some("ERR Failed to persist migrated keys") }
+    // Take ownership locally, bumping the epoch when needed.
+    let max_prev: u64 = 0
+    for r in ranges {
+        let s = r.0
+        while s <= r.1 {
+            let prev = ctx.cluster.owners[s.to_u64()]
+            let pe = if prev == pulse.cluster.NONE { 0 } else if prev.to_u64() < ctx.cluster.nodes.len() { ctx.cluster.nodes[prev.to_u64()].config_epoch } else { 0 }
+            if pe > max_prev { max_prev = pe }
+            if r.1 == 65535u16 { break }
+            s += 1
+        }
+        if r.1 == 65535u16 { break }
+    }
+    let mut_base = if ctx.cluster.current_epoch > max_prev { ctx.cluster.current_epoch } else { max_prev }
+    if ctx.cluster.nodes[0].config_epoch > mut_base { mut_base = ctx.cluster.nodes[0].config_epoch }
+    ctx.cluster.current_epoch = mut_base + 1
+    ctx.cluster.nodes[0].config_epoch = mut_base + 1
+    for r in ranges {
+        let s = r.0
+        while s <= r.1 {
+            ctx.cluster.owners[s.to_u64()] = 0u16
+            ctx.cluster.migrating[s.to_u64()] = pulse.cluster.NONE
+            ctx.cluster.importing[s.to_u64()] = pulse.cluster.NONE
+            if r.1 == 65535u16 { break }
+            s += 1
+        }
+        if r.1 == 65535u16 { break }
+    }
+    ctx.cluster.dirty = true
+    ctx.cluster.refresh_state(now)
+    let _ = pulse.cluster.save(mut ctx)
+    pulse.cluster_io.broadcast_update(mut ctx, 0, now)
+    let dest_epoch = ctx.cluster.nodes[0].config_epoch
+    // Tell the source to drop the keys and release the slots.
+    let req2 = std.bytes.Bytes.with_capacity(256)
+    pulse.resp.array(mut req2, 3)
+    pulse.resp.bulk(mut req2, b"AUTH")
+    pulse.resp.bulk(mut req2, b"internal connection")
+    pulse.resp.bulk(mut req2, std.bytes.of_str(ctx.cluster.nodes[0].id))
+    let nargs2 = 6 + ranges.len() * 2
+    pulse.resp.array(mut req2, nargs2)
+    pulse.resp.bulk(mut req2, b"CLUSTER")
+    pulse.resp.bulk(mut req2, b"SYNCSLOTS")
+    pulse.resp.bulk(mut req2, b"DROP")
+    pulse.resp.bulk(mut req2, std.bytes.of_str(task_id))
+    pulse.resp.bulk(mut req2, std.bytes.of_str(ctx.cluster.nodes[0].id))
+    append_int_bulk(mut req2, dest_epoch)
+    for r in ranges {
+        append_int_bulk(mut req2, r.0.to_u64())
+        append_int_bulk(mut req2, r.1.to_u64())
+    }
+    if !pulse.cmd_migrate.send_request_blocking(src.ip.clone(), src.port.to_i64(), req2, 2, use_timeout) {
+        return .Some("ERR Failed to complete migration at source")
+    }
+    for i in 0..ctx.cluster_io.migration_tasks.len() {
+        if ctx.cluster_io.migration_tasks[i].id == task_id {
+            ctx.cluster_io.migration_tasks[i].state = "completed"
+            ctx.cluster_io.migration_tasks[i].end_ms = now
+        }
+    }
+    .None
 }

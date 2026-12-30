@@ -9273,6 +9273,37 @@ def _cluster2_bus_args(cport, bport, timeout_ms=1000):
     return _cluster2_node_args(cport, bport, timeout_ms, ["--cluster-bus-port-protected-mode", "no"])
 
 
+def _cluster_start_group(ctx, n, name, timeout_ms=1000):
+    ports = _cluster_ports(2 * n)
+    cports, bports = ports[:n], ports[n:]
+    srvs, conns, ids = [], [], []
+    for i in range(n):
+        d = os.path.join(ctx.tmpdir, f"{name}-{i}")
+        os.makedirs(d, exist_ok=True)
+        a = _cluster2_bus_args(cports[i], bports[i], timeout_ms)
+        s = ServerProc("pulse", cports[i], d, extra_args=a)
+        ctx.servers.append(s)
+        s.start()
+        srvs.append(s)
+        c = ctx.conn(s, timeout=3.0)
+        conns.append(c)
+        ids.append(_cluster2_myid(c))
+    return cports, bports, srvs, conns, ids
+
+
+def _cluster_slot_in(view_node, slot):
+    for part in view_node["slots"].split():
+        if part.startswith("["):
+            continue
+        if "-" in part:
+            a, b = map(int, part.split("-"))
+            if a <= slot <= b:
+                return True
+        elif part.isdigit() and int(part) == slot:
+            return True
+    return False
+
+
 @test("cluster_bus_membership", checks=(
     "protected", "meet", "gossip", "links", "topology", "replicate", "readonly", "publish",
     "shard", "failure", "reports", "coverage", "recover", "address", "forget", "hostile", "memory",
@@ -9352,6 +9383,8 @@ def cluster_bus_membership(ctx):
             return True
         _cluster2_wait(roles_ok, 8, "replication links up")
         _cluster2_wait_state(conns, "ok")
+        for i in (3, 4):
+            assert conns[i].command("CONFIG", "SET", "cluster-replica-no-failover", "yes")[0] == b"+OK\r\n"
         _, slots_val = conns[0].command("CLUSTER", "SLOTS")
         slots_ok = slots_val[0] == b"*" and slots_val[1] is not None and len(slots_val[1]) == 3
         if slots_ok:
@@ -9550,6 +9583,187 @@ def cluster_bus_membership(ctx):
             if c is not None:
                 try: c.close()
                 except OSError: pass
+
+
+@test("cluster_failover_actions", checks=(
+    "auto", "old_replica", "manual_default", "takeover", "force",
+), pulse_only=True, timeout=55, alone=True)
+def cluster_failover_actions(ctx):
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 6, "cf")
+    try:
+        for j in (1, 2):
+            assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[j]), str(bports[j]))[0] == b"+OK\r\n"
+        _cluster2_wait_known(conns[:3], ids[:3])
+        for i, (lo, hi) in enumerate(((0, 5460), (5461, 10922), (10923, 16383))):
+            assert conns[i].command("CLUSTER", "ADDSLOTSRANGE", str(lo), str(hi))[0] == b"+OK\r\n"
+        _cluster2_wait_state(conns[:3], "ok")
+        for i in range(3, 6):
+            assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[i]), str(bports[i]))[0] == b"+OK\r\n"
+        _cluster2_wait_known(conns, ids)
+        for i, m in ((3, 0), (4, 1), (5, 2)):
+            assert conns[i].command("CLUSTER", "REPLICATE", ids[m])[0] == b"+OK\r\n"
+        def links_up():
+            for i in (3, 4, 5):
+                raw, _ = conns[i].command("INFO", "replication")
+                if b"master_link_status:up" not in raw:
+                    return False
+            return True
+        _cluster2_wait(links_up, 8, "replication links")
+        _cluster2_wait_state(conns, "ok")
+
+        # Automatic election after the master is frozen.
+        os.kill(srvs[1].proc.pid, signal.SIGSTOP)
+        _cluster2_wait(lambda: "fail" in _cluster2_view(conns[0])[ids[1]]["flags"], 6, "FAIL of frozen master")
+        _cluster2_wait(lambda: ("master" in _cluster2_view(conns[2])[ids[4]]["flags"]
+                               and "slave" not in _cluster2_view(conns[2])[ids[4]]["flags"]
+                               and _cluster_slot_in(_cluster2_view(conns[2])[ids[4]], 6500)),
+                       8, "replica promotion")
+        master_now = _cluster2_view(conns[2])[ids[4]]["master"]
+        ctx.check("auto", master_now == "-" and _cluster_slot_in(_cluster2_view(conns[2])[ids[4]], 6500),
+                  _cluster2_view(conns[2])[ids[4]])
+
+        os.kill(srvs[1].proc.pid, signal.SIGCONT)
+        def old_demoted():
+            v = _cluster2_view(conns[2])[ids[1]]
+            return "slave" in v["flags"] and v["master"] == ids[4]
+        _cluster2_wait(old_demoted, 8, "old master demotion")
+        _cluster2_wait_state(conns, "ok")
+        old_set, _ = conns[1].command("SET", "c", "old")
+        new_set, _ = conns[4].command("SET", "c", "new")
+        ctx.check("old_replica", old_set.startswith(b"-MOVED") and new_set == b"+OK\r\n",
+                  (old_set, new_set))
+
+        # Manual default failover on the replica of master 0.
+        assert conns[3].command("CLUSTER", "FAILOVER")[0] == b"+OK\r\n"
+        _cluster2_wait(lambda: ("master" in _cluster2_view(conns[2])[ids[3]]["flags"]
+                               and _cluster_slot_in(_cluster2_view(conns[2])[ids[3]], 10)),
+                       8, "manual default failover")
+        ctx.check("manual_default", _cluster2_view(conns[2])[ids[3]]["master"] == "-", _cluster2_view(conns[2])[ids[3]])
+
+        # TAKEOVER on the replica of master 2, then FORCE on the demoted master.
+        assert conns[5].command("CLUSTER", "FAILOVER", "TAKEOVER")[0] == b"+OK\r\n"
+        _cluster2_wait(lambda: ("master" in _cluster2_view(conns[2])[ids[5]]["flags"]
+                               and _cluster_slot_in(_cluster2_view(conns[2])[ids[5]], 12000)),
+                       6, "TAKEOVER promotion")
+        ctx.check("takeover", _cluster2_view(conns[2])[ids[2]]["master"] == ids[5], _cluster2_view(conns[2])[ids[2]])
+        _cluster2_wait(lambda: "slave" in _cluster2_view(conns[0])[ids[2]]["flags"], 6, "demoted master 2")
+        assert conns[2].command("CLUSTER", "FAILOVER", "FORCE")[0] == b"+OK\r\n"
+        _cluster2_wait(lambda: ("master" in _cluster2_view(conns[2])[ids[2]]["flags"]
+                               and _cluster_slot_in(_cluster2_view(conns[2])[ids[2]], 12000)),
+                       8, "FORCE promotion")
+        def old_master_demoted():
+            v = _cluster2_view(conns[2])[ids[5]]
+            return "slave" in v["flags"] and v["master"] == ids[2]
+        _cluster2_wait(old_master_demoted, 8, "old master becomes replica after FORCE")
+        ctx.check("force", _cluster2_view(conns[2])[ids[5]]["master"] == ids[2], _cluster2_view(conns[2])[ids[5]])
+    finally:
+        for c in conns:
+            try: c.close()
+            except OSError: pass
+
+
+@test("cluster_slot_migration", checks=("old", "atomic"), pulse_only=True, timeout=35, alone=True)
+def cluster_slot_migration(ctx):
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 3, "cm")
+    try:
+        for j in (1, 2):
+            assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[j]), str(bports[j]))[0] == b"+OK\r\n"
+        _cluster2_wait_known(conns, ids)
+        for i, (lo, hi) in enumerate(((0, 5460), (5461, 10922), (10923, 16383))):
+            assert conns[i].command("CLUSTER", "ADDSLOTSRANGE", str(lo), str(hi))[0] == b"+OK\r\n"
+        _cluster2_wait_state(conns, "ok")
+        import binascii
+        def key_for(slot, prefix):
+            for j in range(20000):
+                k = f"{prefix}{j}"
+                if (binascii.crc_hqx(k.encode(), 0) & 16383) == slot:
+                    return k
+            raise AssertionError("no key")
+        k1, k2, k3 = key_for(100, "a"), key_for(100, "b"), key_for(200, "c")
+        assert conns[0].command("SET", k1, "v1")[0] == b"+OK\r\n"
+        assert conns[0].command("SET", k2, "v2")[0] == b"+OK\r\n"
+        assert conns[0].command("CLUSTER", "SETSLOT", "100", "MIGRATING", ids[1])[0] == b"+OK\r\n"
+        assert conns[1].command("CLUSTER", "SETSLOT", "100", "IMPORTING", ids[0])[0] == b"+OK\r\n"
+        assert conns[0].command("GET", k1)[0] == reply_bulk(b"v1")
+        ask_reply, _ = conns[0].command("GET", k3 if False else key_for(100, "z"))
+        early = ask_reply == f"-ASK 100 127.0.0.1:{cports[1]}\r\n".encode()
+        mig, _ = conns[0].command("MIGRATE", "127.0.0.1", str(cports[1]), "", "0", "5000", "KEYS", k1, k2)
+        asked_after = conns[0].command("GET", k1)[0] == f"-ASK 100 127.0.0.1:{cports[1]}\r\n".encode()
+        assert conns[1].command("ASKING")[0] == b"+OK\r\n"
+        got_imported = conns[1].command("GET", k1)[0] == reply_bulk(b"v1")
+        for c in conns:
+            assert c.command("CLUSTER", "SETSLOT", "100", "NODE", ids[1])[0] == b"+OK\r\n"
+        def slot_on_dest():
+            for c in conns:
+                v = _cluster2_view(c)[ids[1]]
+                if not _cluster_slot_in(v, 100):
+                    return False
+            return True
+        _cluster2_wait(slot_on_dest, 5, "SETSLOT NODE convergence")
+        moved = conns[0].command("GET", k1)[0] == f"-MOVED 100 127.0.0.1:{cports[1]}\r\n".encode()
+        dest_val = conns[1].command("GET", k1)[0] == reply_bulk(b"v1")
+        ctx.check("old", early and mig == b"+OK\r\n" and asked_after and got_imported and moved and dest_val,
+                  (early, mig, asked_after, got_imported, moved, dest_val))
+
+        assert conns[0].command("SET", k3, "v3")[0] == b"+OK\r\n"
+        task_raw, _ = conns[1].command("CLUSTER", "MIGRATION", "IMPORT", "200", "200")
+        task = _cluster2_text(task_raw).decode("ascii", "replace")
+        status_raw, _ = conns[1].command("CLUSTER", "MIGRATION", "STATUS", "ID", task)
+        moved2 = conns[0].command("GET", k3)[0] == f"-MOVED 200 127.0.0.1:{cports[1]}\r\n".encode()
+        val2 = conns[1].command("GET", k3)[0] == reply_bulk(b"v3")
+        ctx.check("atomic", len(task) == 40 and b"completed" in status_raw and moved2 and val2,
+                  (task, status_raw[:200], moved2, val2))
+    finally:
+        for c in conns:
+            try: c.close()
+            except OSError: pass
+
+
+@test("cluster_replica_migration", checks=("disabled", "barrier", "migrated"), pulse_only=True, timeout=40, alone=True)
+def cluster_replica_migration(ctx):
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 6, "crm")
+    try:
+        for j in (1, 2):
+            assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[j]), str(bports[j]))[0] == b"+OK\r\n"
+        _cluster2_wait_known(conns[:3], ids[:3])
+        for i, (lo, hi) in enumerate(((0, 5460), (5461, 10922), (10923, 16383))):
+            assert conns[i].command("CLUSTER", "ADDSLOTSRANGE", str(lo), str(hi))[0] == b"+OK\r\n"
+        _cluster2_wait_state(conns[:3], "ok")
+        for i in range(3, 6):
+            assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[i]), str(bports[i]))[0] == b"+OK\r\n"
+        _cluster2_wait_known(conns, ids)
+        for i, m in ((3, 0), (4, 0), (5, 2)):
+            assert conns[i].command("CLUSTER", "REPLICATE", ids[m])[0] == b"+OK\r\n"
+        def links_up():
+            for i in (3, 4, 5):
+                raw, _ = conns[i].command("INFO", "replication")
+                if b"master_link_status:up" not in raw: return False
+            return True
+        _cluster2_wait(links_up, 8, "replication links")
+        _cluster2_wait_state(conns, "ok")
+        for i in (3, 4, 5):
+            assert conns[i].command("CONFIG", "SET", "cluster-allow-replica-migration", "no")[0] == b"+OK\r\n"
+        time.sleep(1.5)
+        def moved_ids():
+            v = _cluster2_view(conns[2])
+            return [i for i in (3, 4) if v[ids[i]]["master"] == ids[1]]
+        ctx.check("disabled", moved_ids() == [], moved_ids())
+        for i in (3, 4, 5):
+            assert conns[i].command("CONFIG", "SET", "cluster-allow-replica-migration", "yes")[0] == b"+OK\r\n"
+            assert conns[i].command("CONFIG", "SET", "cluster-migration-barrier", "2")[0] == b"+OK\r\n"
+        time.sleep(1.5)
+        ctx.check("barrier", moved_ids() == [], moved_ids())
+        for i in (3, 4, 5):
+            assert conns[i].command("CONFIG", "SET", "cluster-migration-barrier", "1")[0] == b"+OK\r\n"
+        _cluster2_wait(lambda: len(moved_ids()) == 1, 8, "replica migration")
+        chosen = min(ids[3], ids[4])
+        v = _cluster2_view(conns[2])
+        ctx.check("migrated", v[chosen]["master"] == ids[1]
+                  and v[ids[5]]["master"] == ids[2], (chosen[:8], v[ids[3]]["master"][:8], v[ids[4]]["master"][:8]))
+    finally:
+        for c in conns:
+            try: c.close()
+            except OSError: pass
 
 
 @test("cluster_bus_tls", checks=(

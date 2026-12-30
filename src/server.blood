@@ -320,7 +320,11 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     }
     ctx.process = pulse.process.Facts.read()
     ctx.process.memory = system_memory()
-    ctx.mix_rand(ctx.process.id.to_u64())
+    let seed = ctx.process.id.to_u64()
+    let h1 = pulse.ctx.mix(mut seed)
+    let tick = ctx.rng
+    let h2 = pulse.ctx.mix(mut tick)
+    ctx.rng = h1.wrapping_add(h2)
     ctx.run_id = ctx.new_run_id()
     ctx.replid = ctx.new_run_id()
     let random = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
@@ -372,6 +376,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     }
     ctx.aof = load(cfg, mut ctx)?
     defer close_ctx_aof(mut ctx)
+    if ctx.cluster.on { pulse.cluster.cleanup_stale_import(mut ctx, ctx.now_ms) }
     defer pulse.backup.close(mut ctx)
     defer pulse.cmd_migrate.close_all(mut ctx)
     ctx.startup_bytes = unloaded

@@ -4,7 +4,7 @@ namespace pulse.files
 
 /// What a command wants done.
 @derive(Copy, Eq)
-pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Disk(pulse.save.Ask), Migrate, ReplSync }
+pub enum Task { LoadUsers, SaveUsers, RewriteConfig, Listen, Disk(pulse.save.Ask), Migrate, ReplSync, SlotSync, SlotImport }
 
 /// `back` is how far before the end of the output the reply starts, in case it goes wrong, and 0 if the
 /// client gets none. `text` is what to save, and `changed` the settings with their old and new values, to
@@ -17,6 +17,9 @@ pub struct Wish {
     pub changed: Vec<(str, str, str)> = []
     /// Which MIGRATE job in `Ctx.migrate.jobs` this is.
     pub job: u64 = 0
+    pub sync_ranges: Vec<(u16, u16)> = []
+    pub sync_task: str = ""
+    pub sync_dest: str = ""
 }
 
 pub const OK_LEN: u64 = 5
@@ -44,6 +47,18 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
     let wishes = std.mem.take(mut ctx.wishes)
     for i in 0..wishes.len() {
         let task = wishes[i].task
+        if task is .SlotImport {
+            let why = pulse.cmd_cluster.fulfil_slot_import(mut ctx, wishes[i].sync_ranges.clone(), wishes[i].sync_task.clone(), wishes[i].sync_dest.clone(), ctx.now_ms)
+            if why is .Some(text) {
+                let back = wishes[i].back
+                if back > 0 {
+                    let at = out.len() - back
+                    out.truncate(at)
+                    pulse.resp.error(mut out, std.bytes.of_str(text))
+                }
+            }
+            continue
+        }
         if task is .Migrate {
             let reply = std.bytes.Bytes.new()
             pulse.cmd_migrate.fulfil_job(mut ctx, wishes[i].job, mut reply)
@@ -74,6 +89,8 @@ pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> boo
             .Disk(ask) => pulse.save.Disk.perform(mut ctx, ask),
             .Migrate => .None,
             .ReplSync => { pulse.repl.start_sync_job(mut ctx, wishes[i].job); .None },
+            .SlotSync => pulse.cmd_cluster.fulfil_slot_sync(mut ctx, wishes[i].sync_ranges.clone(), wishes[i].sync_task.clone(), wishes[i].sync_dest.clone(), ctx.now_ms),
+            .SlotImport => .None,
         }
         // Who stops the server hears nothing.
         let text = why ?? if ctx.shutdown { "" } else { continue }

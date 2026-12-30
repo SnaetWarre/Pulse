@@ -259,6 +259,8 @@ pub struct Session {
     /// What a command under CLIENT REPLY OFF or SKIP sends all the same.
     pub loud: std.bytes.Bytes = std.bytes.Bytes.new()
     pub authenticated: bool = true
+    /// Authenticated as a cluster internal connection (SYNCSLOTS).
+    pub internal_conn: bool = false
     /// Its place in `Ctx.users`.
     pub user: u64 = 0
     pub restricted_pubsub: bool = false
