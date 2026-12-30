@@ -5965,7 +5965,8 @@ def snapshot_refused(ctx):
     refused("damaged", good[:-12], b"cut short")
     refused("damaged", good[:-1] + bytes([good[-1] ^ 1]), b"checksum")
     refused("unsupported", from_redis(("SELECT", 18), ("SET", "a", 1)), b"--databases")
-    refused("unsupported", from_redis(("VADD", "vec", "VALUES", 2, 1, 2, "e")), b'"vec"')
+    body = b"REDIS0017\xfe\x00\x06\x01a\xff"
+    refused("unsupported", body + crc64_jones(body).to_bytes(8, "little"), b"a value of a module")
 
 
 @test("snapshot_kill", checks=("old_or_new", "log"), pulse_only=True, timeout=120)
@@ -7385,7 +7386,7 @@ def vector_persistence(ctx):
         raw, _ = c.command("BACKUP", "LIST")
         rsealed = [p.decode() for p in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
         rdata2 = data(c)
-    rsrv.signal_and_wait(signal.SIGKILL, 3.0)
+    rsrv.stop(timeout=3)
     rbase = next(p for p in rsealed if p.endswith(".base.rdb"))
     rinc = next(p for p in rsealed if p.endswith(".incr.aof"))
     combined2 = os.path.join(ctx.tmpdir, "vec-redis-restored.aof")

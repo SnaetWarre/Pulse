@@ -271,6 +271,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
         ctx.save.log_base = end
         ctx.save.log_whole = whole
         ctx.db.journal.clear()
+        pulse.backup.reset_tap(mut ctx)
         ctx.db.journaling = true
         ctx.db.journal_db = std.u64.MAX
         if ctx.save.aof_error.len() > 0 { aof_ok(mut ctx) }
@@ -304,6 +305,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
             ctx.db.journaling = pulse.backup.capturing(ctx)
             if pulse.backup.capturing(ctx) { pulse.backup.adopt_journal(mut ctx) }
             ctx.db.journal.clear()
+            pulse.backup.reset_tap(mut ctx)
             ctx.save.log_whole = false
             ctx.save.log_size = 0
             ctx.save.log_base = 0
