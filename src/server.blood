@@ -1062,7 +1062,10 @@ priv fn append_aof(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } fails { std.sys.
     let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut ctx.aof, .Some(a))
     close_aof(move evicted)
     match outcome {
-        .None => if had { pulse.save.aof_ok(mut ctx) },
+        .None => {
+            if had { pulse.save.aof_ok(mut ctx) }
+            pulse.backup.reset_tap(mut ctx)
+        },
         .Some(err) => {
             // When the reply waits for the log (appendfsync always, WAITAOF), a failed write must
             // not be confirmed: stop before any reply of this turn goes out, as Redis does.

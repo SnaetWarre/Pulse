@@ -312,7 +312,15 @@ pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     // The journal is cleared right after this, either here or by Aof.append.
     ctx.backup[0].journal_from = 0
     append_incr(mut ctx, bytes.view_of())
-    if ctx.aof.is_none() { ctx.db.journal.clear() }
+    if ctx.aof.is_none() {
+        ctx.db.journal.clear()
+        ctx.backup[0].journal_from = 0u64
+    }
+}
+
+/// The journal was cleared after it went to the log, so the next bytes start at its beginning.
+pub fn reset_tap(mut ctx: pulse.ctx.Ctx) {
+    if ctx.backup.len() > 0 { ctx.backup[0].journal_from = 0u64 }
 }
 
 // ---------------------------------------------------------------------------

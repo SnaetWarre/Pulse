@@ -3,7 +3,7 @@
 namespace pulse.db
 
 @derive(Copy, Eq, Show, std.Variants)
-pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Array, Json }
+pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Array, Json, Vector }
 
 /// A list. `big` reports whether the raw item bytes no longer fit one compact listpack.
 pub struct List {
@@ -196,12 +196,12 @@ struct Saved {
 /// How many steps of size `Db.sizes` has for one type.
 pub const SIZES: u64 = 48
 
-fn no_sizes() -> Vec<u64> { Vec.filled(SIZES * 8, 0) }
+fn no_sizes() -> Vec<u64> { Vec.filled(SIZES * 9, 0) }
 
 /// Where the steps of a type begin in `Db.sizes`.
 @inline(always)
 fn first_step(kind: Kind) -> u64 {
-    match kind { .Str => 0, .List => 1, .Hash => 2, .Set => 3, .ZSet => 4, .Stream => 5, .Array => 6, .Json => 7 } * SIZES
+    match kind { .Str => 0, .List => 1, .Hash => 2, .Set => 3, .ZSet => 4, .Stream => 5, .Array => 6, .Json => 7, .Vector => 8 } * SIZES
 }
 
 /// The step of a size: 0 for nothing, else one more than the power of two below it.
@@ -326,6 +326,7 @@ pub struct Db {
     /// What expired since `take_pending_expired`, kept only while `hooked`.
     pending_expired: Vec<PendingExpire> = []
     pub arrays: Pool<pulse.array.Array> = Pool { at: [] }
+    pub vectors: Pool<pulse.vector.VectorSet> = Pool { at: [] }
     /// Arrays waiting to be freed in steps, after `waste` itself.
     waste_arrays: Vec<pulse.array.Array> = []
 }
@@ -363,6 +364,11 @@ fn release(mut db: Db, kind: Kind, id: u32) {
     db.held -= counted(db, kind, id)
     match kind {
         .Str | .Json => {},
+        .Vector => {
+            let gone = std.mem.replace(mut db.vectors.at[id], pulse.vector.VectorSet.blank(db.key))
+            db.vectors.free.push(id)
+            db.discard_vector(move gone)
+        },
         .List => { db.lists.at[id] = List {}; db.lists.free.push(id) },
         .Hash | .Set => {
             let gone = std.mem.replace(mut db.hashes.at[id], Hash { map: pulse.dict.Dict.new(db.key) })
@@ -388,6 +394,11 @@ pub fn Db.discard_array(mut db: Db, move a: pulse.array.Array) {
     if db.waste.takes(a.count()) { db.waste_arrays.push(move a) }
 }
 
+/// Frees a vector set that no key holds any more.
+pub fn Db.discard_vector(mut db: Db, move v: pulse.vector.VectorSet) {
+    if db.waste.takes(v.count()) { db.waste.vectors.push(move v) } else { pulse.vector.clear(mut v) }
+}
+
 fn empty_zset(key: std.crypto.SipKey) -> ZSet {
     ZSet { scores: pulse.dict.Dict.new(key), order: pulse.zset.ZSet.new() }
 }
@@ -397,6 +408,7 @@ fn new_value(mut db: Db, kind: Kind, owner: u64) -> u32 {
     let key = db.key
     match kind {
         .Str | .Json => 0,
+        .Vector => db.vectors.put(pulse.vector.VectorSet.blank(db.key)),
         .List => db.lists.put(List {}),
         .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner }),
         .Set => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner, set: true, ints: true }),
@@ -1557,7 +1569,7 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
 
 /// Result of COPY.
 @derive(Copy, Eq)
-pub enum CopyResult { Copied, Missing, Exists, OutOfRange, SameKey }
+pub enum CopyResult { Copied, Missing, Exists, OutOfRange, SameKey, Unsupported }
 
 /// Copies `src` from the active database to `dst` in `dest_db`, optionally replacing an existing
 /// destination. The copy is independent: every container, field and member is duplicated.
@@ -1579,7 +1591,14 @@ pub fn Db.copy_key(mut db: Db, src: [u8], dst: [u8], dest_db: u64, replace: bool
             if dest_db != orig { let _ = Db.use_db(mut db, orig) }
             return .Exists
         }
+        if kind == .Vector {
+            if dest_db != orig { let _ = Db.use_db(mut db, orig) }
+            return .Unsupported
+        }
         remove_at(mut db, di)
+    } else if kind == .Vector {
+        if dest_db != orig { let _ = Db.use_db(mut db, orig) }
+        return .Unsupported
     }
     if whole {
         add(mut db, Entry {
@@ -1605,6 +1624,7 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
     db.held += counted(db, kind, id)
     match kind {
         .Str | .Json => 0,
+        .Vector => db.vectors.put(db.vectors.at[id].clone()),
         .List => db.lists.put(db.lists.at[id].clone()),
         .Hash | .Set => {
             let h = db.hashes.at[id].clone()
@@ -1949,6 +1969,7 @@ pub fn kind_name(k: Kind) -> str {
         .Stream => "stream",
         .Array => "array",
         .Json => "json",
+        .Vector => "vectorset",
     }
 }
 
@@ -1982,6 +2003,7 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64) -> Option<str> {
     }
     if kind == .Stream { return .Some("stream") }
     if kind == .Array { return .Some("sliced-array") }
+    if kind == .Vector { return .Some("raw") }
     .Some("json")
 }
 
