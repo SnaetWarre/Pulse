@@ -20,7 +20,6 @@ pub struct State {
     incr_fd: i32 = -1
     incr_end: u64 = 0
     incr_cmds: u64 = 0
-    journal_from: u64 = 0
     own_journal: bool = false
     ttl_secs: u64 = 0
     base_path: str = ""
@@ -233,12 +232,10 @@ fn stop_child(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys } {
 }
 
 fn release_journal(mut ctx: pulse.ctx.Ctx) {
-    if ctx.backup[0].own_journal && ctx.aof.is_none() {
-        ctx.db.journaling = false
-        ctx.db.journal.clear(); ctx.db.journal_epoch += 1
-    }
+    ctx.db.journal_backup_on = false
+    if ctx.backup[0].own_journal && ctx.aof.is_none() { ctx.db.journaling = false }
     ctx.backup[0].own_journal = false
-    ctx.backup[0].journal_from = 0
+    ctx.db.journal_trim()
 }
 
 fn forget(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
@@ -296,23 +293,26 @@ fn append_incr(mut ctx: pulse.ctx.Ctx, data: [u8]) needs { std.sys.Fs } {
             ctx.backup[0].error = "can't write the backup increment: ${pulse.save.io_reason(e.kind)}"
             ctx.backup[0].end_ms = 0
             if ctx.aof.is_none() { ctx.db.journaling = false }
+            ctx.db.journal_backup_on = false
             ctx.backup[0].own_journal = false
+            ctx.db.journal_trim()
         },
     }
 }
 
-/// Copies the unflushed journal to the backup increment. Called before the journal is appended or
-/// cleared, and before a backup is sealed.
+/// Copies the journal bytes this backup has not seen to its increment. Called before the journal
+/// is appended, and before a backup is sealed. The bytes stay for the other consumers.
 pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    if ctx.db.journal_backup_on == false { return }
     if ctx.backup.len() == 0 || !ctx.backup[0].capturing() { return }
-    let len = ctx.db.journal.len()
-    if len < ctx.backup[0].journal_from { ctx.backup[0].journal_from = 0 }
-    if len <= ctx.backup[0].journal_from { return }
-    let bytes = ctx.db.journal.view_of()[ctx.backup[0].journal_from..len].to_vec()
-    // The journal is cleared right after this, either here or by Aof.append.
-    ctx.backup[0].journal_from = 0
+    let end = ctx.db.journal_end()
+    if end <= ctx.db.journal_backup_at { ctx.db.journal_trim(); return }
+    if ctx.db.journal_backup_at < ctx.db.journal_base { ctx.db.journal_backup_at = ctx.db.journal_base }
+    let bytes = ctx.db.journal_since(ctx.db.journal_backup_at).to_vec()
+    if bytes.len() == 0 { ctx.db.journal_trim(); return }
     append_incr(mut ctx, bytes.view_of())
-    if ctx.aof.is_none() { ctx.db.journal.clear(); ctx.db.journal_epoch += 1 }
+    if ctx.db.journal_backup_on { ctx.db.journal_backup_at = end }
+    ctx.db.journal_trim()
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +378,9 @@ fn begin_snapshot(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std
         ctx.backup[0].own_journal = true
     }
     ctx.db.journal_db = std.u64.MAX
-    ctx.backup[0].journal_from = ctx.db.journal.len()
+    ctx.db.journaling = true
+    ctx.db.journal_backup_on = true
+    ctx.db.journal_backup_at = ctx.db.journal_end()
     .None
 }
 
@@ -396,7 +398,6 @@ fn clear_run(mut ctx: pulse.ctx.Ctx) {
     ctx.backup[0].manifest_temp = ""
     ctx.backup[0].incr_end = 0
     ctx.backup[0].incr_cmds = 0
-    ctx.backup[0].journal_from = 0
 }
 
 pub fn start(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
@@ -505,7 +506,6 @@ pub fn seal(mut ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs, pulse.pro
     ctx.backup[0].base_temp = ""
     ctx.backup[0].manifest_temp = ""
     release_journal(mut ctx)
-    ctx.backup[0].journal_from = 0
     .None
 }
 

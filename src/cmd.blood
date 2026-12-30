@@ -211,16 +211,17 @@ pub fn emit_override(mut ctx: pulse.ctx.Ctx) {
 /// stays exactly as it was, and two or more get `MULTI` and `EXEC` around them.
 pub fn journal_begin(ctx: pulse.ctx.Ctx) -> Option<u64> {
     if !ctx.db.journaling || ctx.replay { return .None }
-    .Some(ctx.db.journal.len())
+    .Some(ctx.db.journal_end())
 }
 
 /// Wraps the writes from `mark` on as one transaction when there are at least two, so a crash that
 /// leaves its end off loses none of them and an empty or one-command group costs nothing extra.
 pub fn journal_end(mut ctx: pulse.ctx.Ctx, mark: Option<u64>) {
     let .Some(at) = mark else { return }
-    if !ctx.db.journaling || ctx.replay || at >= ctx.db.journal.len() { return }
+    let end = ctx.db.journal_end()
+    if !ctx.db.journaling || ctx.replay || at < ctx.db.journal_base || at >= end { return }
     let all = ctx.db.journal.view_of()
-    let tail = all[at..all.len()]
+    let tail = all[(at - ctx.db.journal_base)..all.len()]
     let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
     let wrap_at: u64 = 0
     let count: u64 = 0
@@ -239,8 +240,8 @@ pub fn journal_end(mut ctx: pulse.ctx.Ctx, mark: Option<u64>) {
     }
     if count < 2 { return }
     let cut = at + wrap_at
-    let rest = ctx.db.journal.view_of()[cut..ctx.db.journal.len()].to_vec()
-    ctx.db.journal.truncate(cut)
+    let rest = ctx.db.journal.view_of()[(cut - ctx.db.journal_base)..ctx.db.journal.len()].to_vec()
+    if !ctx.db.journal_retract(cut) { return }
     ctx.db.journal.push_str("*1\r\n$5\r\nMULTI\r\n")
     ctx.db.journal.push_bytes(rest.view_of())
     ctx.db.journal.push_str("*1\r\n$4\r\nEXEC\r\n")
@@ -336,15 +337,27 @@ fn route(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
 fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
     if ctx.db.active != ses.db { let _ = ctx.db.use_db(ses.db) }
     let before = out.len()
+    let journal_before = ctx.db.journal_end()
+    let old_hide = ctx.db.hide_now
+    if ctx.db.replica && !ses.from_master {
+        ctx.db.hide_now = if now != 0 { now } else { ctx.now_ms }
+    } else {
+        ctx.db.hide_now = 0
+    }
     let done: Option<Action> = try { route(mut ctx, mut ses, p, buf, now, mut out, id)? } catch {
         pulse.db.WrongType { .. } => {
             out.truncate(before)
             .Some(reply_wrongtype(mut out))
         }
     }
+    ctx.db.hide_now = old_hide
     if done is .None { unsupported(mut out, id) }
     if ses.blocked && ses.block_args.len() == 0 { ses.block_args = copy_args(p, buf) }
     finish(mut ctx, p, buf)
+    if !ses.from_master && !ses.script && !ses.in_exec {
+        let journal_after = ctx.db.journal_end()
+        if journal_after != journal_before { pulse.repl.note_client_write(mut ctx, ses.slot, ses.id, journal_after) }
+    }
     done ?? .Continue
 }
 
@@ -696,15 +709,88 @@ fn resolve(p: pulse.resp.Parser, buf: [u8]) -> Option<u64> {
     .Some(id)
 }
 
+/// Commands a replica may take from its master stream. Data writes and the transaction wrappers
+/// a master uses; never administration, replication control, scripts or blocking commands.
+fn master_allowed(id: u64) -> bool {
+    if pulse.table.FLAGS[id] & pulse.table.FLAG_BLOCKING != 0 { return false }
+    match id {
+        pulse.table.C_REPLICAOF | pulse.table.C_SLAVEOF | pulse.table.C_FAILOVER | pulse.table.C_SHUTDOWN
+            | pulse.table.C_CONFIG | pulse.table.C_DEBUG | pulse.table.C_CLIENT | pulse.table.C_ACL
+            | pulse.table.C_MIGRATE | pulse.table.C_MONITOR | pulse.table.C_WATCH | pulse.table.C_UNWATCH
+            | pulse.table.C_MODULE | pulse.table.C_CLUSTER | pulse.table.C_SYNC | pulse.table.C_PSYNC
+            | pulse.table.C_REPLCONF | pulse.table.C_SCRIPT | pulse.table.C_FUNCTION
+            | pulse.table.C_EVAL | pulse.table.C_EVALSHA | pulse.table.C_EVAL_RO | pulse.table.C_EVALSHA_RO
+            | pulse.table.C_FCALL | pulse.table.C_FCALL_RO => false,
+        pulse.table.C_SELECT | pulse.table.C_FLUSHALL | pulse.table.C_FLUSHDB | pulse.table.C_SWAPDB
+            | pulse.table.C_PUBLISH | pulse.table.C_SPUBLISH => true,
+        _ => pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE != 0,
+    }
+}
+
+fn master_run_one(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u8], now: i64) {
+    let p = pulse.resp.Parser.new()
+    if p.next(raw) is .Ready {
+        if resolve(p, raw) is .Some(id) {
+            if arity_ok(id, p.argc()) && master_allowed(id) {
+                let sink = std.bytes.Bytes.new()
+                let _ = run_apart(mut ctx, mut ses, p, raw, now, mut sink, id)
+            }
+        }
+        p.finish()
+    }
+}
+
 /// Runs one command applied from the master's stream, with no client gates and no re-logging.
 pub fn apply_master(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) {
     let .Some(id) = resolve(p, buf) else { return }
     if !arity_ok(id, p.argc()) { return }
-    let logging = std.mem.replace(mut ctx.db.journaling, false)
+    let raw = buf[p.start..p.pos].to_vec()
+    if id == pulse.table.C_MULTI {
+        if !ses.master_tx {
+            ses.master_tx = true
+            ses.master_tx_cmds.clear()
+            ses.master_tx_raw.clear()
+            if ctx.db.journaling && !ctx.replay { ses.master_tx_raw.push_bytes(raw.view_of()) }
+        }
+        return
+    }
+    if id == pulse.table.C_DISCARD {
+        ses.master_tx = false
+        ses.master_tx_cmds.clear()
+        ses.master_tx_raw.clear()
+        return
+    }
+    if ses.master_tx && id != pulse.table.C_EXEC {
+        if master_allowed(id) && ses.master_tx_cmds.len() < 4096 && ses.master_tx_raw.len() < 16_777_216 {
+            ses.master_tx_cmds.push(raw.clone())
+            if ctx.db.journaling && !ctx.replay { ses.master_tx_raw.push_bytes(raw.view_of()) }
+        }
+        return
+    }
+    if id == pulse.table.C_EXEC {
+        if !ses.master_tx { return }
+        let cmds = std.mem.take(mut ses.master_tx_cmds)
+        let txraw = std.mem.take(mut ses.master_tx_raw)
+        ses.master_tx = false
+        let logging = std.mem.replace(mut ctx.db.journaling, false)
+        ses.from_master = true
+        for c in cmds { master_run_one(mut ctx, mut ses, c.view_of(), now) }
+        ses.from_master = false
+        ctx.db.journaling = logging
+        if logging && !ctx.replay && txraw.len() > 0 {
+            txraw.push_bytes(raw.view_of())
+            ctx.db.journal.push_bytes(txraw.view_of())
+        }
+        return
+    }
+    if !master_allowed(id) { return }
+    let logging = ctx.db.journaling
+    let keep = std.mem.replace(mut ctx.db.journaling, false)
     ses.from_master = true
     let _ = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
     ses.from_master = false
-    ctx.db.journaling = logging
+    ctx.db.journaling = keep
+    if logging && !ctx.replay { ctx.db.journal.push_bytes(raw.view_of()) }
 }
 
 /// Runs one queued command inside EXEC.

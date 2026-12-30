@@ -252,10 +252,21 @@ pub struct Db {
     lfu_rng: u64 = 0x9e37_79b9_7f4a_7c15
     /// Whether changes are recorded in `journal`.
     pub journaling: bool = false
+    /// During a read on a replica, field expiries at or before this time are hidden, never removed.
+    pub hide_now: i64 = 0
     /// A replica hides expired keys without removing or logging them.
     pub replica: bool = false
-    /// Counts how often the journal was emptied, so a reader knows where it is.
-    pub journal_epoch: u64 = 0
+    /// The absolute position of `journal[0]` in the shared stream. Consumers keep absolute positions.
+    pub journal_base: u64 = 0
+    /// The consumers of the journal, with their own absolute read positions.
+    pub journal_aof_on: bool = false
+    pub journal_aof_at: u64 = 0
+    /// Absolute position through which the current append-only file was really fsynced.
+    pub journal_aof_synced: u64 = 0
+    pub journal_repl_on: bool = false
+    pub journal_repl_at: u64 = 0
+    pub journal_backup_on: bool = false
+    pub journal_backup_at: u64 = 0
     /// The database that the last request of the log runs in.
     pub journal_db: u64 = 0
     /// About how much memory the keys and values of all databases take. A value that is a collection
@@ -721,6 +732,49 @@ priv fn journal_select(mut db: Db) {
     pulse.resp.array(mut db.journal, 2)
     pulse.resp.bulk(mut db.journal, "SELECT")
     pulse.resp.bulk(mut db.journal, n.view_of())
+}
+
+/// The absolute end of the shared journal stream.
+@inline(always)
+pub fn Db.journal_end(db: Db) -> u64 { db.journal_base + db.journal.len() }
+
+/// The bytes of the journal from absolute position `from` to the end, or [] if `from` is past it.
+pub fn Db.journal_since(db: Db, from: u64) -> [u8] {
+    let end = db.journal_base + db.journal.len()
+    if from >= end { return [] }
+    let start = if from < db.journal_base { 0 } else { from - db.journal_base }
+    db.journal.view_of()[start..db.journal.len()]
+}
+
+/// Takes back unread bytes after a script/transaction group is rewritten. No active consumer may
+/// have read past `to`.
+pub fn Db.journal_retract(mut db: Db, to: u64) -> bool {
+    let end = db.journal_base + db.journal.len()
+    if to < db.journal_base || to > end { return false }
+    if db.journal_aof_on && db.journal_aof_at > to { return false }
+    if db.journal_repl_on && db.journal_repl_at > to { return false }
+    if db.journal_backup_on && db.journal_backup_at > to { return false }
+    db.journal.truncate(to - db.journal_base)
+    true
+}
+
+/// Drops the prefix of the journal that every active consumer has passed. Bytes stay while any
+/// consumer still has to read them.
+pub fn Db.journal_trim(mut db: Db) {
+    let end = db.journal_base + db.journal.len()
+    let cut = end
+    if db.journal_aof_on && db.journal_aof_at < cut { cut = db.journal_aof_at }
+    if db.journal_repl_on && db.journal_repl_at < cut { cut = db.journal_repl_at }
+    if db.journal_backup_on && db.journal_backup_at < cut { cut = db.journal_backup_at }
+    if cut < db.journal_base { cut = db.journal_base }
+    if cut > end { cut = end }
+    if cut > db.journal_base {
+        db.journal.consume(cut - db.journal_base)
+        db.journal_base = cut
+    }
+    if db.journal.len() == 0 && db.journal.cap() > 1_048_576 {
+        db.journal = std.bytes.Bytes.new()
+    }
 }
 
 /// Appends `DEL k` to the journal when journaling is on.
@@ -1779,6 +1833,41 @@ pub fn Db.hash_has_expiries(db: Db, id: u32) -> bool {
     pulse.dict.Dict.has_expiries(db.hashes.at[id].map)
 }
 
+/// Whether field `field` of hash/set `id` is expired and must be hidden on a replica read.
+@inline(always)
+pub fn Db.hash_field_expired(db: Db, id: u32, field: [u8]) -> bool {
+    if db.hide_now == 0 || id.to_u64() >= db.hashes.at.len() { return false }
+    let d = db.hashes.at[id].map
+    if !pulse.dict.Dict.has_expiries(d) { return false }
+    match pulse.dict.Dict.expiry(d, field) {
+        .Some(at) => at != 0 && at <= db.hide_now,
+        .None => false,
+    }
+}
+
+@inline(always)
+pub fn Db.hash_field_expired_hashed(db: Db, id: u32, field: [u8], h: u64) -> bool {
+    if db.hide_now == 0 || id.to_u64() >= db.hashes.at.len() { return false }
+    let d = db.hashes.at[id].map
+    if !pulse.dict.Dict.has_expiries(d) { return false }
+    match pulse.dict.Dict.expiry_hashed(d, field, h) {
+        .Some(at) => at != 0 && at <= db.hide_now,
+        .None => false,
+    }
+}
+
+/// Number of fields of hash/set `id` visible now (expired ones hidden during a replica read).
+pub fn Db.hash_live_len_id(db: Db, id: u32) -> u64 {
+    if id.to_u64() >= db.hashes.at.len() { return 0 }
+    let d = db.hashes.at[id].map
+    if db.hide_now == 0 || !pulse.dict.Dict.has_expiries(d) { return d.len() }
+    let n: u64 = 0
+    for i in 0..d.len() {
+        if !db.hash_field_expired_hashed(id, d.at(i).0, d.hash_at(i)) { n += 1 }
+    }
+    n
+}
+
 /// Appends `HDEL key field...`, or `SREM` for a set, to the journal when journaling is on.
 /// Several requests when there are many, since replay limits the size of one.
 pub fn Db.journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>, set: bool) {
@@ -2124,7 +2213,15 @@ pub fn Db.shell(db: Db) -> Db {
     out.databases = db.databases
     out.journaling = db.journaling
     out.journal_db = db.journal_db
-    out.journal_epoch = db.journal_epoch
+    let at = db.journal_base + db.journal.len()
+    out.journal_base = at
+    out.journal_aof_on = db.journal_aof_on
+    out.journal_aof_at = at
+    out.journal_aof_synced = at
+    out.journal_repl_on = db.journal_repl_on
+    out.journal_repl_at = at
+    out.journal_backup_on = db.journal_backup_on
+    out.journal_backup_at = at
     out.other = db.other
     out.hooked = db.hooked
     out.tell_misses = db.tell_misses

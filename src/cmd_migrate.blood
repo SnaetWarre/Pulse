@@ -171,7 +171,7 @@ fn parse_reply(data: [u8], pos: u64, depth: u64) -> Option<Parsed> {
     if kind == '$' {
         let n = pulse.cmd.parse_int(data[pos + 1..end]) ?? 0
         if n < 0 { return .Some(Parsed { end: next, kind: 3u8 }) }
-        let need = next + n.to_u64() + 2
+        let need = next.saturating_add(n.to_u64()).saturating_add(2)
         if need > data.len() { return .None }
         return .Some(Parsed { end: need, kind: 3u8 })
     }
@@ -179,9 +179,11 @@ fn parse_reply(data: [u8], pos: u64, depth: u64) -> Option<Parsed> {
         let n = pulse.cmd.parse_int(data[pos + 1..end]) ?? 0
         let at = next
         if n <= 0 { return .Some(Parsed { end: at, kind: 3u8 }) }
+        if n.to_u64() > 1_000_000u64 { return .Some(Parsed { end: data.len(), kind: 3u8 }) }
         let p = at
         for _ in 0..n.to_u64() {
             let one = parse_reply(data, p, depth + 1) ?? return .None
+            if one.end <= p && one.end < data.len() { return .Some(Parsed { end: data.len(), kind: 3u8 }) }
             p = one.end
         }
         return .Some(Parsed { end: p, kind: 3u8 })
@@ -197,12 +199,16 @@ const ERR_WRITE: str = "IOERR error or timeout writing to target instance"
 const ERR_READ: str = "IOERR error or timeout reading to target instance"
 
 fn deadline_from(ms: i64) -> u64 {
-    std.perf.now_ns() + if ms <= 0 { 1_000_000_000u64 } else { ms.to_u64() * 1_000_000u64 }
+    let add = if ms <= 0 { 1_000_000_000u64 } else { ms.to_u64().saturating_mul(1_000_000u64) }
+    std.perf.now_ns().saturating_add(add)
 }
 
 fn remaining_ms(deadline_ns: u64) -> i64 {
     let now = std.perf.now_ns()
-    if now >= deadline_ns { 0 } else { ((deadline_ns - now) / 1_000_000u64).to_i64() + 1 }
+    if now >= deadline_ns { return 0 }
+    let ms = (deadline_ns - now) / 1_000_000u64
+    if ms >= std.i64.MAX.to_u64() { return std.i64.MAX }
+    ms.to_i64() + 1
 }
 
 fn wait_ready(fd: i32, writable: bool, deadline_ns: u64) -> u8 needs { pulse.net.Channels } {
@@ -275,8 +281,8 @@ fn find_cached(ctx: pulse.ctx.Ctx, host: [u8], port: i64) -> Option<u64> {
 }
 
 fn dial(host: str, port: i64, deadline_ns: u64) -> Result<i32, str> needs { pulse.net.Channels } {
-    if port < 0 { return .Err("connect") }
-    let p: u16 = (port & 0xffff).to_u16()
+    if port < 0 || port > 65535 { return .Err("write") }
+    let p: u16 = port.to_u16()
     let opened = pulse.net.Channels.connect(host, p)
     match opened.status {
         .Connected => .Ok(opened.fd),
@@ -364,10 +370,11 @@ pub fn fulfil_job(mut ctx: pulse.ctx.Ctx, id: u64, mut out: std.bytes.Bytes) nee
     let want = (if job.has_auth { 1u64 } else { 0u64 }) + (if send_select { 1u64 } else { 0u64 }) + job.keys.len()
     let inbox = std.bytes.Bytes.with_capacity(1024)
     let replies: Vec<u8> = Vec.with_capacity(want) // 1 ok, 2 error
-        let first_error: Vec<u8> = []
+    let first_error: Vec<u8> = []
     let got: u64 = 0
     let parse_from: u64 = 0
     let failed = false
+    let read_error = false
     while got < want && !failed {
         // Parse what is buffered.
         let progressed = false
@@ -396,31 +403,35 @@ pub fn fulfil_job(mut ctx: pulse.ctx.Ctx, id: u64, mut out: std.bytes.Bytes) nee
             }
             continue
         }
+        if inbox.len() > 16_777_216u64 {
+            close_cached(mut ctx, i)
+            read_error = true
+            break
+        }
         let r = pulse.net.Channels.recv(fd, mut inbox, 65536)
         if r > 0 { continue }
         if r == -1 {
             let w = wait_ready(fd, false, deadline)
-            if w == 0 {
+            if w == 0 || w == 2 {
                 close_cached(mut ctx, i)
-                pulse.resp.error(mut out, std.bytes.of_str(ERR_READ))
-                return
-            }
-            if w == 2 {
-                close_cached(mut ctx, i)
-                pulse.resp.error(mut out, std.bytes.of_str(ERR_READ))
-                return
+                read_error = true
+                break
             }
             continue
         }
         close_cached(mut ctx, i)
-        pulse.resp.error(mut out, std.bytes.of_str(ERR_READ))
-        return
+        read_error = true
+        break
     }
-    ctx.migrate.sockets[i].last_used_ms = idle_ms()
+    if read_error && got < want {
+        read_error = true
+    } else if !read_error {
+        ctx.migrate.sockets[i].last_used_ms = idle_ms()
+    }
     let auth_n: u64 = if job.has_auth { 1u64 } else { 0u64 }
     let select_bad = send_select && auth_n < replies.len() && replies[auth_n] == 2
     let auth_bad = job.has_auth && replies.len() > 0 && replies[0] == 2
-    if select_bad { ctx.migrate.sockets[i].last_db = sock_db }
+    if select_bad && i < ctx.migrate.sockets.len() && ctx.migrate.sockets[i].fd >= 0 { ctx.migrate.sockets[i].last_db = sock_db }
     // Source deletion of the keys whose RESTORE succeeded, unless AUTH or SELECT failed.
     let deleted: Vec<Vec<u8>> = []
     if !job.copy && !auth_bad && !select_bad {
@@ -451,6 +462,8 @@ pub fn fulfil_job(mut ctx: pulse.ctx.Ctx, id: u64, mut out: std.bytes.Bytes) nee
         b.push_str("ERR Target instance replied with error: ")
         b.push_bytes(first_error.view_of())
         pulse.resp.error(mut out, b.view_of())
+    } else if read_error {
+        pulse.resp.error(mut out, std.bytes.of_str(ERR_READ))
     } else {
         pulse.resp.simple(mut out, "OK")
     }

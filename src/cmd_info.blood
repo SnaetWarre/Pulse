@@ -152,7 +152,8 @@ fn persistence(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("backup_in_progress:${bit(pulse.backup.in_progress(ctx))}\r\n")
     push_zeros(mut b, "module_fork_in_progress module_fork_last_cow_size")
     if ctx.aof_on {
-        b.push_str("aof_current_size:${s.log_size}\r\naof_base_size:${s.log_base}\r\naof_pending_rewrite:0\r\naof_buffer_length:${ctx.db.journal.len()}\r\n")
+        let aof_buf = if ctx.db.journal_aof_on && ctx.db.journal_end() > ctx.db.journal_aof_at { ctx.db.journal_end() - ctx.db.journal_aof_at } else { 0u64 }
+        b.push_str("aof_current_size:${s.log_size}\r\naof_base_size:${s.log_base}\r\naof_pending_rewrite:0\r\naof_buffer_length:$aof_buf\r\n")
         push_zeros(mut b, "aof_pending_bio_fsync aof_delayed_fsync")
     }
 }

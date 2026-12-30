@@ -274,6 +274,9 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db, settings: Vec<(str, str)> = []) 
         e => fail named(e, path)
     }
     let about = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail named(e, path) }
+    db.journal_aof_on = true
+    db.journal_aof_at = db.journal_end()
+    db.journal_aof_synced = db.journal_aof_at
     // A rewrite puts a new file in the place of this one, not of a link to it.
     (Aof { fd: std.os.into_raw(move fd), dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, whole: about.kind is .File }, dropped)
 }
@@ -293,14 +296,22 @@ pub fn Aof.attach(path: str) -> Aof needs { std.sys.Fs } fails { std.sys.IoError
     Aof { fd: raw, dirty: false, path: std.sys.Fs.resolve(path) ?? path.clone(), end, whole: about.kind is .File }
 }
 
-/// Writes `db.journal` to the end of the file and clears it. Call it before sending the replies the
-/// journal belongs to.
+/// Writes the part of the shared journal this log has not written yet. Call it before sending the
+/// replies the journal belongs to. The bytes remain for the other consumers until all have passed.
 pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let n: u64 = db.journal.len()
-    if n == 0 { return }
+    if !db.journal_aof_on {
+        db.journal_aof_on = true
+        db.journal_aof_at = db.journal_base
+        db.journal_aof_synced = db.journal_aof_at
+    }
+    let end = db.journal_end()
+    if end <= db.journal_aof_at { db.journal_trim(); return }
+    if db.journal_aof_at < db.journal_base { db.journal_aof_at = db.journal_base }
+    let data = db.journal_since(db.journal_aof_at)
+    if data.len() == 0 { db.journal_trim(); return }
     let at: u64 = a.end
     let written: u64 = try {
-        write_at_raw(a.fd, at, db.journal.view_of())?
+        write_at_raw(a.fd, at, data)?
     } catch {
         e => {
             truncate_quiet(a.fd, at)
@@ -310,16 +321,12 @@ pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { 
     a.end = at + written
     a.fresh += written
     a.dirty = true
-    let keep: bool = db.journal.cap() > JOURNAL_CAP
-    db.journal.clear()
-    db.journal_epoch += 1
-    if keep {
-        db.journal = std.bytes.Bytes.new()
-    }
+    db.journal_aof_at = end
+    db.journal_trim()
 }
 
 /// Pushes written bytes to disk; does nothing when there are none.
-pub fn Aof.sync(mut a: Aof) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Aof.sync(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !a.dirty { return }
     try {
         sync_raw(a.fd, .Stable)?
@@ -327,6 +334,7 @@ pub fn Aof.sync(mut a: Aof) needs { std.sys.Fs } fails { std.sys.IoError } {
         e => fail named(e, a.path)
     }
     a.dirty = false
+    db.journal_aof_synced = db.journal_aof_at
 }
 
 /// Adds to the new log what the old one has from `from` on, or a part of it when that is much. `to` is
@@ -378,6 +386,10 @@ pub fn Aof.rewrite(mut a: Aof, mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, std.o
     pulse.snapshot.write_file(mut ctx, temp_of(a.path), style, mode_of(a.path))?
     let _ = a.catch_up(a.end, 0)?
     ctx.db.journal_db = std.u64.MAX
+    ctx.db.journal_aof_on = true
+    ctx.db.journal_aof_at = ctx.db.journal_end()
+    ctx.db.journal_aof_synced = ctx.db.journal_aof_at
+    ctx.db.journal_trim()
 }
 
 pub fn Aof.close(move a: Aof) needs { std.sys.Fs } {

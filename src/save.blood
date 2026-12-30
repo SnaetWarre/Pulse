@@ -270,9 +270,12 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
         ctx.save.log_size = end
         ctx.save.log_base = end
         ctx.save.log_whole = whole
-        ctx.db.journal.clear(); ctx.db.journal_epoch += 1
+        ctx.db.journal_aof_on = true
+        ctx.db.journal_aof_at = ctx.db.journal_end()
+        ctx.db.journal_aof_synced = ctx.db.journal_aof_at
         ctx.db.journaling = true
         ctx.db.journal_db = std.u64.MAX
+        ctx.db.journal_trim()
         if ctx.save.aof_error.len() > 0 { aof_ok(mut ctx) }
         return .None
     }
@@ -288,7 +291,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
     }
     let outcome: Option<std.sys.IoError> = try {
         a.append(mut ctx.db)?
-        a.sync()?
+        a.sync(mut ctx.db)?
         .None
     } catch {
         e => .Some(e)
@@ -301,9 +304,10 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
         .None => {
             pulse.aof.Aof.close(move a)
             ctx.aof_on = false
+            ctx.db.journal_aof_on = false
             ctx.db.journaling = pulse.backup.capturing(ctx)
             if pulse.backup.capturing(ctx) { pulse.backup.adopt_journal(mut ctx) }
-            ctx.db.journal.clear(); ctx.db.journal_epoch += 1
+            ctx.db.journal_trim()
             ctx.save.log_whole = false
             ctx.save.log_size = 0
             ctx.save.log_base = 0
@@ -569,6 +573,8 @@ fn add_tail(mut ctx: pulse.ctx.Ctx, from: u64, to: u64) needs { std.sys.Fs } {
             r.failures = 0
             ctx.save.log_size = a.end
             ctx.save.log_base = a.end
+            ctx.db.journal_aof_synced = ctx.db.journal_aof_at
+            ctx.db.journal_trim()
         }
     } catch {
         e => {

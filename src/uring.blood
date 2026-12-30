@@ -171,12 +171,13 @@ priv fn serve_uring(
         if ctx.aof.is_some() || pulse.backup.capturing(ctx) {
             append_aof(mut ctx)?
         }
-        let sync_now = ctx.aof.is_some() && (ctx.save.sync_always || ctx.sync_first || !ctx.save.sync_never && now_ns >= next_sync)
+        let sync_now = ctx.aof.is_some() && (ctx.save.sync_always || !ctx.save.sync_never && now_ns >= next_sync)
         if sync_now {
-            ctx.sync_first = false
             sync_aof(mut ctx)?
+            pulse.repl.check_waiters(mut ctx, now_ms)
         }
         if ctx.aof.is_some() && now_ns >= next_sync { next_sync = advance(next_sync, now_ns, SYNC_NS) }
+        if ctx.db.news { settle(mut ctx, mut conns, mut touched, std.u64.MAX, now_ms, lim) }
         if stopped {
             break
         }

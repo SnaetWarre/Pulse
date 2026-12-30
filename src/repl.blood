@@ -93,6 +93,21 @@ pub struct Job {
     pub marker: str = ""
     pub snap_offset: i64 = 0
     pub finished: bool = false
+    /// Replicas that arrive together share one snapshot. Followers name the source job in `group`.
+    pub group: u64 = 0
+    pub refs: u64 = 0
+    pub fullresync: str = ""
+    pub old_sync: bool = false
+    pub queued: bool = false
+    pub pack: bool = true
+    pub sum: bool = true
+}
+
+/// The replication offset of a client's write is worked out when its journal bytes are pumped.
+pub struct Woff {
+    pub slot: u64 = 0
+    pub sid: u64 = 0
+    pub journal: u64 = 0
 }
 
 /// A client waiting for WAIT or WAITAOF.
@@ -104,6 +119,7 @@ pub struct Waiter {
     pub need: i64 = 0
     pub want_aof: bool = false
     pub local: bool = false
+    pub aof_target: u64 = 0
     pub done: bool = false
 }
 
@@ -170,14 +186,13 @@ pub struct State {
     pub marker: str = ""
     pub last_ping_ms: i64 = 0
     pub last_stream_ms: i64 = 0
-    pub journal_at: u64 = 0
-    pub journal_epoch: u64 = 0
     pub stats_full: u64 = 0
     pub stats_partial_ok: u64 = 0
     pub stats_partial_err: u64 = 0
     pub net_in: u64 = 0
     pub net_out: u64 = 0
     pub waiters: Vec<Waiter> = []
+    pub pending_woffs: Vec<Woff> = []
     pub next_waiter: u64 = 1
     /// 0 none, 1 waiting-for-sync, 2 in-progress.
     pub failover_state: u8 = 0
@@ -226,7 +241,6 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
     ctx.repl.marker = ctx.new_run_id()
     ctx.repl.last_ping_ms = now
     ctx.repl.last_stream_ms = now
-    ctx.repl.journal_epoch = ctx.db.journal_epoch
     let want = ctx.config_get(b"replicaof") ?? ""
     if want.len > 0 && want != "no one" {
         let host = ""
@@ -237,7 +251,8 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) {
         let rest = want[i..want.len].clone()
         let j: u64 = 0
         while j < rest.len && rest.byte(j) == ' ' { j += 1 }
-        port = (pulse.cmd.parse_int(std.bytes.of_str(rest[j..rest.len])) ?? 0).to_u16()
+        let pi = pulse.cmd.parse_int(std.bytes.of_str(rest[j..rest.len])) ?? 0
+        if pi < 0 || pi > 65535 { port = 0 } else { port = pi.to_u16() }
         if host.len > 0 { set_replica(mut ctx, host, port, now, true) }
         if ctx.save.loaded.repl_offset >= 0 && ctx.save.loaded.repl_id.len > 0 {
             ctx.repl.replid = ctx.save.loaded.repl_id.clone()
@@ -267,7 +282,23 @@ pub fn wants_journal(ctx: pulse.ctx.Ctx) -> bool {
 }
 
 pub fn refresh_journaling(mut ctx: pulse.ctx.Ctx) {
-    ctx.db.journaling = ctx.aof.is_some() || pulse.backup.capturing(ctx) || wants_journal(ctx)
+    let want_repl = wants_journal(ctx)
+    if want_repl && !ctx.db.journal_repl_on {
+        ctx.db.journal_repl_on = true
+        ctx.db.journal_repl_at = ctx.db.journal_end()
+    } else if !want_repl {
+        ctx.db.journal_repl_on = false
+    }
+    let want_backup = pulse.backup.capturing(ctx)
+    if want_backup && !ctx.db.journal_backup_on {
+        ctx.db.journal_backup_on = true
+        ctx.db.journal_backup_at = ctx.db.journal_end()
+    } else if !want_backup {
+        ctx.db.journal_backup_on = false
+    }
+    ctx.db.journal_aof_on = ctx.aof.is_some()
+    ctx.db.journaling = ctx.aof.is_some() || want_backup || want_repl
+    ctx.db.journal_trim()
 }
 
 fn backlog_cap(ctx: pulse.ctx.Ctx) -> u64 {
@@ -392,33 +423,57 @@ fn feed_raw(mut ctx: pulse.ctx.Ctx, data: [u8]) {
     refresh_journaling(mut ctx)
 }
 
+/// Notes a client's write at absolute journal position `at`, so WAIT can target its own last write.
+pub fn note_client_write(mut ctx: pulse.ctx.Ctx, slot: u64, sid: u64, at: u64) {
+    if slot >= ctx.clients.len() || ctx.clients[slot].id != sid { return }
+    ctx.clients[slot].woff_journal = at
+    let keep: Vec<Woff> = []
+    for w in ctx.repl.pending_woffs {
+        if !(w.slot == slot && w.sid == sid) { keep.push(move w) }
+    }
+    keep.push(Woff { slot, sid, journal: at })
+    ctx.repl.pending_woffs = move keep
+}
+
+/// The replication offset for a client's last write; it is its own last write, not the server's.
+pub fn client_woff(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> i64 {
+    if ses.slot < ctx.clients.len() && ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].woff_repl } else { 0 }
+}
+
+fn resolve_woffs(mut ctx: pulse.ctx.Ctx, from: u64, to: u64, start_off: i64, streamed: bool) {
+    if ctx.repl.pending_woffs.len() == 0 { return }
+    let kept: Vec<Woff> = []
+    for w in ctx.repl.pending_woffs {
+        if w.journal > to { kept.push(move w); continue }
+        let target = if streamed && w.journal >= from { start_off + (w.journal - from).to_i64() } else { start_off }
+        if w.slot < ctx.clients.len() && ctx.clients[w.slot].id == w.sid {
+            ctx.clients[w.slot].woff_repl = target
+        }
+    }
+    ctx.repl.pending_woffs = move kept
+}
+
 /// Consumes new journal bytes into the replication stream.
 pub fn pump_journal(mut ctx: pulse.ctx.Ctx) {
-    if ctx.db.journal.len() == 0 {
-        if ctx.db.journal_epoch != ctx.repl.journal_epoch {
-            ctx.repl.journal_epoch = ctx.db.journal_epoch
-            ctx.repl.journal_at = 0
+    if ctx.db.journal_repl_on {
+        let end = ctx.db.journal_end()
+        if ctx.db.journal_repl_at < ctx.db.journal_base { ctx.db.journal_repl_at = ctx.db.journal_base }
+        if ctx.db.journal_repl_at < end {
+            let from = ctx.db.journal_repl_at
+            let start_off = ctx.repl.offset
+            let bytes = ctx.db.journal_since(from).to_vec()
+            ctx.db.journal_repl_at = end
+            let streamed = ctx.repl.role == ROLE_MASTER && ctx.repl.backlog.active
+            if streamed { master_stream(mut ctx, bytes.view_of()) }
+            resolve_woffs(mut ctx, from, end, start_off, streamed)
+        } else {
+            resolve_woffs(mut ctx, end, end, ctx.repl.offset, false)
         }
-        if ctx.repl.journal_at != 0 { ctx.repl.journal_at = 0 }
-        return
+    } else {
+        let end = ctx.db.journal_end()
+        resolve_woffs(mut ctx, end, end, ctx.repl.offset, false)
     }
-    if ctx.db.journal_epoch != ctx.repl.journal_epoch {
-        ctx.repl.journal_epoch = ctx.db.journal_epoch
-        ctx.repl.journal_at = 0
-    }
-    let len = ctx.db.journal.len()
-    if ctx.repl.journal_at > len { ctx.repl.journal_at = 0 }
-    if ctx.repl.journal_at < len {
-        let bytes = ctx.db.journal.view_of()[ctx.repl.journal_at..len].to_vec()
-        ctx.repl.journal_at = len
-        if ctx.repl.role == ROLE_MASTER { master_stream(mut ctx, bytes.view_of()) }
-    }
-    if ctx.aof.is_none() && !pulse.backup.capturing(ctx) && ctx.db.journal.len() > 0 {
-        ctx.db.journal.clear()
-        ctx.db.journal_epoch += 1
-        ctx.repl.journal_epoch = ctx.db.journal_epoch
-        ctx.repl.journal_at = 0
-    }
+    ctx.db.journal_trim()
 }
 
 // ---------------------------------------------------------------------------
@@ -433,7 +488,8 @@ fn split_addr(text: str) -> (str, u16) {
     }
     if colon < 0 { return (text.clone(), 0u16) }
     let c = colon.to_u64()
-    let port = (pulse.cmd.parse_int(std.bytes.of_str(text[c + 1..text.len])) ?? 0).to_u16()
+    let pi = pulse.cmd.parse_int(std.bytes.of_str(text[c + 1..text.len])) ?? 0
+    let port: u16 = if pi < 0 || pi > 65535 { 0 } else { pi.to_u16() }
     (text[0..c].clone(), port)
 }
 
@@ -535,10 +591,26 @@ fn cancel_job(mut ctx: pulse.ctx.Ctx, id: u64) needs { std.sys.Fs, pulse.process
     let at = job_index(ctx, id)
     if at < 0 { return }
     let j = std.mem.replace(mut ctx.repl.jobs[at.to_u64()], Job {})
-    if j.started && j.child.pid > 0 && !j.child_done { j.child.stop() } else if j.child.pid > 0 && j.child_done { }
     if j.fd >= 0 { close_file(j.fd) }
-    if j.temp.len > 0 { std.sys.Fs.remove(j.temp) ?? () }
     let _ = ctx.repl.jobs.try_remove(at.to_u64())
+    if j.group != 0 {
+        let oi = job_index(ctx, j.group)
+        if oi >= 0 && ctx.repl.jobs[oi.to_u64()].refs > 0 {
+            ctx.repl.jobs[oi.to_u64()].refs -= 1
+        }
+        cleanup_owners(mut ctx)
+        return
+    }
+    if j.started && j.child.pid > 0 && !j.child_done { j.child.stop() }
+    if j.temp.len > 0 { std.sys.Fs.remove(j.temp) ?? () }
+    // Followers cannot read a canceled snapshot; close them.
+    for i in 0..ctx.repl.jobs.len() {
+        if ctx.repl.jobs[i].group == id {
+            let pid = ctx.repl.jobs[i].peer_id
+            let pi = peer_index_by_id(ctx, pid)
+            if pi >= 0 { ctx.repl.peers[pi.to_u64()].state = 255 }
+        }
+    }
 }
 
 fn job_index(ctx: pulse.ctx.Ctx, id: u64) -> i64 {
@@ -550,23 +622,30 @@ fn close_file(raw: i32) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(std.os.from_raw(raw))
 }
 
+fn clean_rdb_temp(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd); ctx.repl.link.rdb_fd = -1 }
+    if ctx.repl.link.rdb_temp.len > 0 {
+        std.sys.Fs.remove(ctx.repl.link.rdb_temp) ?? ()
+        ctx.repl.link.rdb_temp = ""
+    }
+}
+
 fn job_dir(ctx: pulse.ctx.Ctx) -> str { ctx.config_get(b"dir") ?? "." }
 
 fn new_job(mut ctx: pulse.ctx.Ctx, peer_id: u64, frame: u8, marker: str, pack: bool, sum: bool, now: i64) -> u64 {
     let id = ctx.repl.next_job
     ctx.repl.next_job += 1
-    let temp = "${job_dir(ctx)}/temp-repl-${ctx.process.id}-$id.rdb"
-    let job = Job { id, peer_id, temp, frame, marker: marker.clone(), snap_offset: ctx.repl.offset }
+    let job = Job { id, peer_id, frame, marker: marker.clone(), snap_offset: ctx.repl.offset, pack, sum }
     ctx.repl.jobs.push(job)
-    let _ = (pack, sum, now)
+    let _ = now
     id
 }
 
+/// Starts a full sync, or attaches this replica to the snapshot already running for its offset.
 pub fn start_sync_job(mut ctx: pulse.ctx.Ctx, id: u64) needs { Spawn, std.sys.Fs } {
     let at = job_index(ctx, id)
     if at < 0 { return }
     let jid = ctx.repl.jobs[at.to_u64()].peer_id
-    let temp = ctx.repl.jobs[at.to_u64()].temp.clone()
     let peer_at = peer_index_by_id(ctx, jid)
     if peer_at < 0 { let _ = ctx.repl.jobs.try_remove(at.to_u64()); return }
     let caps = ctx.repl.peers[peer_at.to_u64()].caps
@@ -574,12 +653,72 @@ pub fn start_sync_job(mut ctx: pulse.ctx.Ctx, id: u64) needs { Spawn, std.sys.Fs
     let no_s = (caps & 16) != 0
     let pack = ctx.config_get(b"rdbcompression") != .Some("no") && !no_c
     let sum = ctx.config_get(b"rdbchecksum") != .Some("no") && !no_s
-    ctx.repl.jobs[at.to_u64()].started = true
-    let child = Spawn.snapshot(mut ctx, temp, pack, sum) ?? return fail_job(mut ctx, at.to_u64())
-    ctx.repl.jobs[at.to_u64()].child = child
-    ctx.repl.peers[peer_at.to_u64()].state = 2
-    ctx.repl.peers[peer_at.to_u64()].job_id = id
+    let offset = ctx.repl.jobs[at.to_u64()].snap_offset
+    ctx.repl.jobs[at.to_u64()].pack = pack
+    ctx.repl.jobs[at.to_u64()].sum = sum
+    // Replicas arriving together with the same offset share one snapshot.
+    let share: i64 = -1
+    for i in 0..ctx.repl.jobs.len() {
+        let j = ctx.repl.jobs[i]
+        if i != at.to_u64() && j.group == 0 && j.started && j.ok && j.temp.len > 0 && j.snap_offset == offset && j.pack == pack && j.sum == sum {
+            share = i.to_i64()
+            break
+        }
+    }
+    if share >= 0 {
+        let si = share.to_u64()
+        let owner_id = ctx.repl.jobs[si].id
+        let temp = ctx.repl.jobs[si].temp.clone()
+        ctx.repl.jobs[si].refs += 1
+        ctx.repl.jobs[at.to_u64()].started = true
+        ctx.repl.jobs[at.to_u64()].child_done = false
+        ctx.repl.jobs[at.to_u64()].ok = true
+        ctx.repl.jobs[at.to_u64()].temp = temp
+        ctx.repl.jobs[at.to_u64()].group = owner_id
+        ctx.repl.jobs[at.to_u64()].refs = 0
+        ctx.repl.jobs[at.to_u64()].fullresync = ""
+    } else {
+        let temp = "${job_dir(ctx)}/temp-repl-${ctx.process.id}-$id.rdb"
+        let made = Spawn.snapshot(mut ctx, temp.clone(), pack, sum)
+        let .Some(child) = made else {
+            ctx.repl.jobs[at.to_u64()].ok = false
+            ctx.repl.jobs[at.to_u64()].child_done = true
+            ctx.repl.jobs[at.to_u64()].finished = true
+            let pi = peer_index_by_id(ctx, jid)
+            if pi >= 0 { ctx.repl.peers[pi.to_u64()].state = 255 }
+            return
+        }
+        ctx.repl.jobs[at.to_u64()].started = true
+        ctx.repl.jobs[at.to_u64()].child_done = false
+        ctx.repl.jobs[at.to_u64()].ok = true
+        ctx.repl.jobs[at.to_u64()].child = child
+        ctx.repl.jobs[at.to_u64()].temp = temp
+        ctx.repl.jobs[at.to_u64()].group = 0
+        ctx.repl.jobs[at.to_u64()].refs = 1
+        ctx.repl.jobs[at.to_u64()].fullresync = ""
+    }
+    let pi = peer_index_by_id(ctx, jid)
+    if pi >= 0 {
+        ctx.repl.peers[pi.to_u64()].state = 2
+        ctx.repl.peers[pi.to_u64()].job_id = id
+        ctx.repl.peers[pi.to_u64()].pending.clear()
+        ctx.repl.peers[pi.to_u64()].pending_at = 0
+        ctx.repl.peers[pi.to_u64()].ack_offset = -1
+    }
     ctx.db.journal_db = std.u64.MAX
+}
+
+fn cleanup_owners(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < ctx.repl.jobs.len() {
+        let j = ctx.repl.jobs[i]
+        if j.group == 0 && j.child_done && j.refs <= 1 && (j.finished || j.peer_id == 0) {
+            let gone = std.mem.replace(mut ctx.repl.jobs[i], Job {})
+            if gone.fd >= 0 { close_file(gone.fd) }
+            if gone.temp.len > 0 { std.sys.Fs.remove(gone.temp) ?? () }
+            let _ = ctx.repl.jobs.try_remove(i)
+        } else { i += 1 }
+    }
 }
 
 fn fail_job(mut ctx: pulse.ctx.Ctx, at: u64) {
@@ -601,11 +740,15 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
     }
     if p.state == 2 {
         let ji = job_index(ctx, p.job_id)
-        if ji < 0 || !ctx.repl.jobs[ji.to_u64()].ok { return -1 }
-        let j = ctx.repl.jobs[ji.to_u64()]
-        if !j.child_done { return 0 }
-        if j.fd < 0 {
-            let fd = std.sys.Fs.open(j.temp, .Read) ?? return -1
+        if ji < 0 { return -1 }
+        let jd = ctx.repl.jobs[ji.to_u64()]
+        let si = if jd.group == 0 { ji } else { job_index(ctx, jd.group) }
+        if si < 0 || !ctx.repl.jobs[si.to_u64()].ok { return -1 }
+        if !ctx.repl.jobs[si.to_u64()].child_done { return 0 }
+        let source_temp = ctx.repl.jobs[si.to_u64()].temp.clone()
+        let source_offset = ctx.repl.jobs[si.to_u64()].snap_offset
+        if jd.fd < 0 {
+            let fd = std.sys.Fs.open(source_temp, .Read) ?? return -1
             let size = std.sys.Fs.size(fd) ?? 0
             let raw = std.os.into_raw(move fd)
             ctx.repl.jobs[ji.to_u64()].fd = raw
@@ -615,6 +758,11 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
         let moved: u64 = 0
         if !jj.header_sent && room > moved {
             let head = std.bytes.Bytes.new()
+            if jj.fullresync.len > 0 {
+                head.push_str("+")
+                head.push_str(jj.fullresync)
+                head.push_str("\r\n")
+            }
             if jj.frame == 2 {
                 head.push_str("$$EOF:")
                 head.push_str(jj.marker)
@@ -644,21 +792,35 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
             moved += got
         }
         let j3 = ctx.repl.jobs[ji.to_u64()]
-        if j3.read >= j3.size && ctx.repl.jobs[ji.to_u64()].read >= ctx.repl.jobs[ji.to_u64()].size {
-            let jj2 = std.mem.replace(mut ctx.repl.jobs[ji.to_u64()], Job {})
-            if jj2.fd >= 0 { close_file(jj2.fd) }
-            if jj2.temp.len > 0 { std.sys.Fs.remove(jj2.temp) ?? () }
-            let _ = ctx.repl.jobs.try_remove(ji.to_u64())
-            if jj2.frame == 2 && room >= moved + 40 {
-                out.push_bytes(std.bytes.of_str(jj2.marker))
+        if j3.read >= j3.size {
+            if j3.frame == 2 {
+                if room < moved + 40 { return moved.to_i64() }
+                out.push_bytes(std.bytes.of_str(j3.marker))
                 moved += 40
-            } else if jj2.frame == 2 {
-                // Not enough room for the marker: keep the job with the marker left. Simpler:
-                // leave it to the next call by not accepting; room is always large enough.
+            }
+            let done = std.mem.replace(mut ctx.repl.jobs[ji.to_u64()], Job {})
+            if done.fd >= 0 { close_file(done.fd) }
+            if done.group != 0 {
+                let _ = ctx.repl.jobs.try_remove(ji.to_u64())
+                let oi = job_index(ctx, done.group)
+                if oi >= 0 {
+                    if ctx.repl.jobs[oi.to_u64()].refs > 0 { ctx.repl.jobs[oi.to_u64()].refs -= 1 }
+                }
+                cleanup_owners(mut ctx)
+            } else if done.refs <= 1 {
+                if done.temp.len > 0 { std.sys.Fs.remove(done.temp) ?? () }
+                let _ = ctx.repl.jobs.try_remove(ji.to_u64())
+            } else {
+                ctx.repl.jobs[ji.to_u64()] = done
+                ctx.repl.jobs[ji.to_u64()].fd = -1
+                ctx.repl.jobs[ji.to_u64()].finished = true
+                ctx.repl.jobs[ji.to_u64()].header_sent = false
+                ctx.repl.jobs[ji.to_u64()].read = 0
+                cleanup_owners(mut ctx)
             }
             ctx.repl.peers[idx].state = 3
             ctx.repl.peers[idx].is_online_since_ms = now
-            ctx.repl.peers[idx].ack_offset = jj2.snap_offset
+            ctx.repl.peers[idx].ack_offset = source_offset
             ctx.repl.peers[idx].last_ack_ms = now
             ctx.repl.peers[idx].job_id = 0
         }
@@ -685,6 +847,13 @@ pub fn fill_peer(mut ctx: pulse.ctx.Ctx, idx: u64, room: u64, mut out: std.bytes
 // ---------------------------------------------------------------------------
 // REPLCONF, PSYNC and SYNC on the master side
 
+fn note_ack(mut ctx: pulse.ctx.Ctx, at: u64, off0: i64, now: i64) {
+    if off0 > ctx.repl.peers[at].ack_offset { ctx.repl.peers[at].ack_offset = off0 }
+    ctx.repl.peers[at].ack_seq += 1
+    ctx.repl.peers[at].last_ack_ms = now
+    check_waiters(mut ctx, now)
+}
+
 pub fn replconf(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if (argc - 1) % 2 != 0 { return pulse.cmd.reply_syntax(mut out) }
@@ -696,16 +865,13 @@ pub fn replconf(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         let val = p.arg(buf, i + 1)
         if pulse.cmd.name_is(opt, "ACK") {
             if pulse.cmd.parse_int(val) is .Some(off0) {
-                let off = if off0 < 0 { 0 } else { off0 }
-                ctx.repl.peers[at].ack_offset = off
-                ctx.repl.peers[at].ack_seq += 1
-                ctx.repl.peers[at].last_ack_ms = now
-                check_waiters(mut ctx, now)
+                note_ack(mut ctx, at, off0, now)
             }
         } else if pulse.cmd.name_is(opt, "GETACK") {
             if !pulse.cmd.name_is(val, "*") { return pulse.cmd.reply_syntax(mut out) }
         } else if pulse.cmd.name_is(opt, "listening-port") {
             let .Some(port) = pulse.cmd.parse_int(val) else { return pulse.cmd.reply_not_integer(mut out) }
+            if port < 0 || port > 65535 { return pulse.cmd.reply_not_integer(mut out) }
             ctx.repl.peers[at].announced_port = port
             replying = true
         } else if pulse.cmd.name_is(opt, "ip-address") {
@@ -791,6 +957,7 @@ pub fn psync(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let frame: u8 = if old_sync { 3 } else if eof_ok { 2 } else { 1 }
     let marker = if frame == 2 { ctx.repl.marker.clone() } else { "" }
     let job_id = new_job(mut ctx, ctx.repl.peers[at].id, frame, marker, true, true, now)
+    ctx.repl.jobs[job_index(ctx, job_id).to_u64()].old_sync = old_sync
     ctx.repl.peers[at].state = 1
     ctx.repl.peers[at].job_id = job_id
     ctx.repl.peers[at].pending.clear()
@@ -1228,8 +1395,7 @@ fn after_ok_or_fail(mut ctx: pulse.ctx.Ctx, now: i64, line: [u8], delay: i64) ->
 }
 
 fn link_failed(mut ctx: pulse.ctx.Ctx, now: i64, delay: i64) -> bool needs { std.sys.Fs } {
-    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd) }
-    ctx.repl.link.rdb_fd = -1
+    clean_rdb_temp(mut ctx)
     link_set_down(mut ctx, now, delay)
     false
 }
@@ -1406,25 +1572,43 @@ fn db_is_empty(ctx: pulse.ctx.Ctx) -> bool {
     true
 }
 
+fn rdb_write_file(fd: i32, at: u64, data: [u8]) -> bool needs { std.sys.Fs } {
+    let f = std.os.from_raw(fd)
+    let done: u64 = 0
+    while done < data.len() {
+        let n: u64 = try { std.sys.Fs.write_at(f, at + done, data[done..data.len()])? } catch { std.sys.IoError { .. } => { let _ = std.os.into_raw(move f); return false } }
+        if n == 0 { let _ = std.os.into_raw(move f); return false }
+        done += n
+    }
+    let _ = std.os.into_raw(move f)
+    true
+}
+
 fn rdb_store(mut ctx: pulse.ctx.Ctx, data: [u8], now: i64) -> bool needs { std.sys.Fs } {
     if data.len() == 0 { return true }
-    let _ = now
     if ctx.repl.link.rdb_use_temp {
-        let fd = ctx.repl.link.rdb_fd
-        let f = std.os.from_raw(fd)
-        let done: u64 = 0
-        while done < data.len() {
-            let n: u64 = try { std.sys.Fs.write_at(f, ctx.repl.link.rdb_got + done, data[done..data.len()])? } catch { std.sys.IoError { .. } => { let _ = std.os.into_raw(move f); return false } }
-            if n == 0 { let _ = std.os.into_raw(move f); return false }
-            done += n
-        }
-        let _ = std.os.into_raw(move f)
+        if !rdb_write_file(ctx.repl.link.rdb_fd, ctx.repl.link.rdb_got, data) { return false }
         ctx.repl.link.rdb_got += data.len()
         return true
     }
     let limit = ctx.config_u64(b"replica-full-sync-buffer-limit")
     let cap: u64 = if limit > 0 { limit } else { 536_870_912u64 }
-    if ctx.repl.link.rdb_got + data.len() > cap { return false }
+    if ctx.repl.link.rdb_got + data.len() > cap {
+        // Like Redis, do not fail the sync over the memory limit: spill to a temporary file.
+        let path = "${job_dir(ctx)}/temp-${now / 1000}.${ctx.process.id}.rdb"
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) ?? return false
+        let raw = std.os.into_raw(move fd)
+        if ctx.repl.link.rdb_mem.len() > 0 {
+            if !rdb_write_file(raw, 0, ctx.repl.link.rdb_mem.view_of()) { close_file(raw); std.sys.Fs.remove(path) ?? (); return false }
+        }
+        if !rdb_write_file(raw, ctx.repl.link.rdb_mem.len(), data) { close_file(raw); std.sys.Fs.remove(path) ?? (); return false }
+        ctx.repl.link.rdb_temp = path
+        ctx.repl.link.rdb_fd = raw
+        ctx.repl.link.rdb_use_temp = true
+        ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+        ctx.repl.link.rdb_got += data.len()
+        return true
+    }
     ctx.repl.link.rdb_mem.push_bytes(data)
     ctx.repl.link.rdb_got += data.len()
     true
@@ -1437,7 +1621,6 @@ fn rdb_begin(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs } {
     ctx.repl.link.rdb_mode = mode
     let direct = mode == 2 || mode == 3 || mode == 1 && db_is_empty(ctx)
     ctx.repl.link.rdb_use_temp = !direct
-    if mode == 3 { ctx.db.flush_all() }
     if !direct {
         let path = "${job_dir(ctx)}/temp-${now / 1000}.${ctx.process.id}.rdb"
         let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) ?? return false
@@ -1501,15 +1684,18 @@ fn drop_subpeers(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs, pulse.pro
 }
 
 fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
-    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd) }
-    ctx.repl.link.rdb_fd = -1
+    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd); ctx.repl.link.rdb_fd = -1 }
     let temp = ctx.repl.link.rdb_temp.clone()
     let use_temp = ctx.repl.link.rdb_use_temp
     let ok = if use_temp {
-        rdb_load_file(mut ctx, temp, now, true)
+        rdb_load_file(mut ctx, temp, now, false)
     } else {
         let bytes = ctx.repl.link.rdb_mem.view_of().to_vec()
         rdb_load_bytes(mut ctx, bytes.view_of(), now)
+    }
+    if use_temp {
+        if temp.len > 0 { std.sys.Fs.remove(temp) ?? () }
+        ctx.repl.link.rdb_temp = ""
     }
     if !ok {
         ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
@@ -1553,9 +1739,6 @@ fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox:
                     sink.clear()
                 }
                 parser.finish()
-                if (ctx.aof.is_some() || pulse.backup.capturing(ctx)) && !is_getack && !is_ping {
-                    ctx.db.journal.push_bytes(raw.view_of())
-                }
                 ctx.repl.link.last_io_ms = now
                 feed_raw(mut ctx, raw.view_of())
                 if is_getack { send_ack(mut ctx, before) }
@@ -1685,8 +1868,7 @@ pub fn link_closed(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs, pulse.t
         refresh_gates(mut ctx)
     }
     let was_online = ctx.repl.link.state == 4
-    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd) }
-    ctx.repl.link.rdb_fd = -1
+    clean_rdb_temp(mut ctx)
     ctx.repl.link.fd = -1
     ctx.repl.link.new_fd = false
     ctx.repl.link.close_wanted = false
@@ -1702,10 +1884,6 @@ pub fn link_closed(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs, pulse.t
     ctx.repl.link.hs_lines = 0
     ctx.repl.link.inbox.clear()
     ctx.repl.link.parser = pulse.resp.Parser.new()
-    if ctx.repl.link.rdb_use_temp && ctx.repl.link.rdb_temp.len > 0 {
-        // A failed transfer leaves the temp file, as Redis does.
-        ctx.repl.link.rdb_temp = ""
-    }
     if ctx.repl.role == ROLE_REPLICA && ctx.repl.link.configured {
         if ctx.repl.link.reconnect_at_ms <= now { ctx.repl.link.reconnect_at_ms = now + 50 }
     }
@@ -1856,41 +2034,54 @@ pub fn next_wake(ctx: pulse.ctx.Ctx) -> i64 {
 }
 
 /// Runs timers and child checks. Called every turn of both loops.
-pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse.net.Channels, pulse.tls.Outgoing } {
+pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse.net.Channels, pulse.tls.Outgoing, pulse.repl.Spawn } {
     if ctx.repl.role == ROLE_MASTER && ctx.repl.jobs.len() == 0 && ctx.repl.peers.len() == 0 && !ctx.repl.backlog.active && ctx.repl.failover_state == 0 && ctx.migrate.sockets.len() == 0 && !ctx.repl.link.configured {
         return
     }
     let now = ctx.now_ms
-    // Cancel a snapshot whose replica went away.
+    // Cancel a snapshot whose replica went away. An owner with followers keeps its snapshot for them.
     let oi: u64 = 0
     while oi < ctx.repl.jobs.len() {
-        let pid = ctx.repl.jobs[oi].peer_id
-        if peer_index_by_id(ctx, pid) < 0 {
-            let id = ctx.repl.jobs[oi].id
-            cancel_job(mut ctx, id)
+        let j = ctx.repl.jobs[oi]
+        if peer_index_by_id(ctx, j.peer_id) < 0 {
+            if j.group != 0 || j.refs <= 1 || !j.started {
+                cancel_job(mut ctx, j.id)
+            } else {
+                let id = j.id
+                if peer_index_by_id(ctx, j.peer_id) < 0 { ctx.repl.jobs[oi].peer_id = 0 }
+                let _ = id
+                oi += 1
+            }
         } else { oi += 1 }
     }
     // Check snapshot children.
     for ji in 0..ctx.repl.jobs.len() {
         let j = ctx.repl.jobs[ji]
-        if j.started && !j.child_done && j.child.pid > 0 {
+        if j.group == 0 && j.started && !j.child_done && j.child.pid > 0 {
             let done = j.child.ended()
             if done is .Some(ok) {
                 j.child.let_go()
                 ctx.repl.jobs[ji].child_done = true
                 if !ok {
                     ctx.repl.jobs[ji].ok = false
-                    let temp = ctx.repl.jobs[ji].temp.clone()
-                    if temp.len > 0 { std.sys.Fs.remove(temp) ?? () }
+                    let oid = ctx.repl.jobs[ji].id
+                    for i in 0..ctx.repl.jobs.len() {
+                        if ctx.repl.jobs[i].group == oid {
+                            let pid = ctx.repl.jobs[i].peer_id
+                            let pi = peer_index_by_id(ctx, pid)
+                            if pi >= 0 { ctx.repl.peers[pi.to_u64()].state = 255 }
+                        }
+                    }
                     let pid = ctx.repl.jobs[ji].peer_id
                     let pi = peer_index_by_id(ctx, pid)
                     if pi >= 0 { ctx.repl.peers[pi.to_u64()].state = 255 }
-                    cancel_job(mut ctx, ctx.repl.jobs[ji].id)
+                    cancel_job(mut ctx, oid)
                 }
                 break
             }
         }
     }
+    cleanup_owners(mut ctx)
     if ctx.repl.role == ROLE_MASTER {
         backlog_resize(mut ctx)
         let ttl = ctx.config_u64(b"repl-backlog-ttl")
@@ -1983,7 +2174,9 @@ pub fn check_waiters(mut ctx: pulse.ctx.Ctx, now: i64) {
         let w = ctx.repl.waiters[i]
         if w.done || ctx.repl.waiters[i].done { continue }
         let count = acked_replicas(ctx, w.target)
-        if count >= w.need || w.need <= 0 {
+        let rep_ok = count >= w.need || w.need <= 0
+        let local_ok = !w.want_aof || !w.local || (ctx.aof_on && ctx.db.journal_aof_on && ctx.db.journal_aof_synced >= w.aof_target)
+        if rep_ok && local_ok {
             ctx.repl.waiters[i].done = true
             ctx.order(w.slot, .ReplWait)
         }
@@ -2190,6 +2383,7 @@ pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8],
     if online_peers(ctx) == 0 {
         return pulse.cmd.fail_with(mut out, "ERR FAILOVER requires connected replicas.")
     }
+    if to && (port < 0 || port > 65535) { return pulse.cmd.fail_with(mut out, "ERR FAILOVER target HOST and PORT is not a replica.") }
     let tp = find_failover_peer(ctx, host, if port < 0 || port > 65535 { 0u16 } else { port.to_u16() }, to)
     if tp < 0 {
         return pulse.cmd.fail_with(mut out, "ERR FAILOVER target HOST and PORT is not a replica.")
@@ -2204,14 +2398,14 @@ pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8],
         if peer.announced_port >= 0 { peer.announced_port.to_u16() } else { peer.peer_port }
     }
     ctx.repl.failover_peer = peer.id
-    ctx.repl.failover_deadline_ms = now + ms
+    ctx.repl.failover_deadline_ms = now.saturating_add(ms)
     ctx.repl.failover_force = force
     ctx.repl.failover_target_offset = ctx.repl.offset
     ctx.repl.failover_need_ack_seq = peer.ack_seq
     ctx.repl.failover_old_replid = ctx.repl.replid.clone()
     ctx.repl.failover_old_offset = ctx.repl.offset
     master_stream(mut ctx, b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n")
-    ctx.pause(now + ms + 60_000, false)
+    ctx.pause(now.saturating_add(ms).saturating_add(60_000), false)
     ctx.db.news = true
     pulse.resp.simple(mut out, "OK")
     .Continue
@@ -2324,7 +2518,7 @@ pub fn shutdown(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys, p
         pulse.net.Channels.close(ctx.repl.link.fd)
         ctx.repl.link.fd = -1
     }
-    if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd); ctx.repl.link.rdb_fd = -1 }
+    clean_rdb_temp(mut ctx)
     ctx.repl.link.state = 0
     ctx.repl.link.close_wanted = false
     ctx.repl.link.new_fd = false

@@ -84,7 +84,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let before = out.len()
     pulse.resp.array(mut out, n)
     ses.exec_len = n
-    ctx.scripts.mark = ctx.db.journal.len()
+    ctx.scripts.mark = ctx.db.journal_end()
     run_rest(mut ctx, mut ses, move rest, now, mut out, before)
 }
 

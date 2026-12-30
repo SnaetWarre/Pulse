@@ -68,3 +68,13 @@ test "migrate keeps REPLACE and COPY after KEYS as key names" {
     assert !job.replace && !job.copy
     assert job.keys.len() == 1 && job.keys[0].key.eq(b"REPLACE")
 }
+test "huge MIGRATE timeout does not overflow" {
+    let ctx = new_ctx(1000)
+    let deadline = deadline_from(std.i64.MAX)
+    assert deadline > std.perf.now_ns()
+    assert remaining_ms(deadline) > 0
+    assert parse_port(b"65536") == 65536
+    assert parse_port(b"-1") == -1
+    assert parse_port(b"999999999999999999999999") == std.i64.MAX
+    let _ = ctx
+}

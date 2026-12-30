@@ -262,7 +262,7 @@ fn why(e: Engine) -> Vec<u8> {
 fn begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut e: Engine, flags: u32, function: bool, now: i64) {
     let oom = ctx.db.over() && !ctx.make_room(ses.id)
     e.run = Run { flags, oom, function, began_ns: std.perf.now_ns(), now, now_us: ctx.now_us }
-    if !ses.in_exec { ctx.scripts.mark = ctx.db.journal.len() }
+    if !ses.in_exec { ctx.scripts.mark = ctx.db.journal_end() }
     e.ses.id = ses.id
     e.ses.user = ses.user
     e.ses.slot = ses.slot
@@ -339,9 +339,11 @@ pub fn go_on(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.
     ctx.scripts.busy = false
     ctx.db.limit = eng.run.limit
     ctx.db.journaling = eng.run.journaling
-    ctx.scripts.mark = ctx.db.journal.len()
-    if ctx.scripts.mark == 0 { std.mem.swap(mut ctx.db.journal, mut ctx.scripts.held) } else { ctx.db.journal.push_bytes(ctx.scripts.held.view_of()) }
-    ctx.scripts.held.clear()
+    ctx.scripts.mark = ctx.db.journal_end()
+    if ctx.scripts.held.len() > 0 {
+        ctx.db.journal.push_bytes(ctx.scripts.held.view_of())
+        ctx.scripts.held.clear()
+    }
     // The bytes before the script may have gone to the log meanwhile; its writes start here now.
     if eng.run.journal != std.u64.MAX { eng.run.journal = ctx.scripts.mark }
     if ctx.scripts.kill {
@@ -405,9 +407,13 @@ fn suspend(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, move e: Engine) {
     ctx.scripts.owner_fd = ses.fd
     // What it wrote so far goes to the append-only file together with the rest.
     let mark = ctx.scripts.mark
-    if mark == 0 { std.mem.swap(mut ctx.db.journal, mut ctx.scripts.held) } else {
-        ctx.scripts.held.push_bytes(ctx.db.journal.view_of()[mark..ctx.db.journal.len()])
-        ctx.db.journal.truncate(mark)
+    let end = ctx.db.journal_end()
+    if end > mark {
+        let base = ctx.db.journal_base
+        if mark >= base {
+            ctx.scripts.held.push_bytes(ctx.db.journal.view_of()[(mark - base)..ctx.db.journal.len()])
+        }
+        let _ = ctx.db.journal_retract(mark)
     }
     eng.run.journaling = ctx.db.journaling
     ctx.db.journaling = false

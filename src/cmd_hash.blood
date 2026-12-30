@@ -231,6 +231,8 @@ pub fn glance_live(mut ctx: pulse.ctx.Ctx, k: [u8], kind: pulse.db.Kind, now: i6
 priv fn settle(mut ctx: pulse.ctx.Ctx, f: pulse.db.Found, k: [u8], kind: pulse.db.Kind, now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
     let earliest = ctx.db.hash_next_expiry(f.id)
     if earliest == 0i64 || now == 0i64 || earliest > now { return .Some(f) }
+    // A replica hides expired fields on reads. Only the master's stream removes them.
+    if ctx.db.replica { return .Some(f) }
     let gone = ctx.db.hash_expire_fields(f.id, now)
     if gone.len() == 0u64 { return .Some(f) }
     let still = ctx.db.look_again(k, kind, now)?
@@ -420,11 +422,11 @@ fn cmd_hkeys(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         pulse.resp.array(mut out, 0)
         return .Continue
     }
-    let n = ctx.db.hashes.at[f.id].map.len()
+    let n = ctx.db.hash_len(f)
     pulse.resp.array(mut out, n)
+    let at: u64 = 0
     let i: u64 = 0
-    while i < n {
-        let (field, value) = ctx.db.hashes.at[f.id].map.at(i)
+    while i < n && ctx.db.hash_next(f, mut at) is .Some((field, value)) {
         pulse.resp.bulk(mut out, if keys { field } else { value })
         i += 1
     }
@@ -524,7 +526,35 @@ fn cmd_hrandfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         if count_opt { pulse.resp.array(mut out, 0) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
         return .Continue
     }
-    let n = ctx.db.hashes.at[f.id].map.len()
+    let n = ctx.db.hash_len(f)
+    let live = f.id != pulse.db.FOLDED && ctx.db.hide_now != 0 && ctx.db.hashes.at[f.id].map.has_expiries()
+    if live {
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity(n)
+        let mut_at: u64 = 0
+        while ctx.db.hash_next(f, mut mut_at) is .Some((field, value)) {
+            pairs.push((field.to_vec(), value.to_vec()))
+        }
+        if !count_opt {
+            if pairs.len() == 0 { pulse.resp.null_bulk_resp(mut out, ses.resp); return .Continue }
+            let idx = ctx.rand() % pairs.len()
+            pulse.resp.bulk(mut out, pairs[idx].0.view_of())
+            return .Continue
+        }
+        if count_i == 0i64 || pairs.len() == 0u64 {
+            pulse.resp.array(mut out, 0)
+            return .Continue
+        }
+        let picks = pulse.cmd.random_picks(mut ctx, pairs.len(), count_i)
+        let .Some(idxs) = picks else { return pulse.cmd.fail_with(mut out, "ERR value is out of range") }
+        pulse.resp.array(mut out, if withvalues && ses.resp < 3u8 { idxs.len() * 2u64 } else { idxs.len() })
+        for i in idxs {
+            let pair = pairs[i]
+            if withvalues && ses.resp >= 3u8 { pulse.resp.array(mut out, 2) }
+            pulse.resp.bulk(mut out, pair.0.view_of())
+            if withvalues { pulse.resp.bulk(mut out, pair.1.view_of()) }
+        }
+        return .Continue
+    }
     if !count_opt {
         let idx = ctx.rand() % n
         let (field, _) = ctx.db.hashes.at[f.id].map.at(idx)
@@ -549,6 +579,10 @@ fn cmd_hrandfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
 
 // ---------------------------------------------------------------------------
 // HSCAN.
+
+fn cmd_field_live(ctx: pulse.ctx.Ctx, id: u32, field: [u8]) -> bool {
+    !ctx.db.hash_field_expired(id, field)
+}
 
 fn scan_match(p: pulse.resp.Parser, buf: [u8], opts: ScanOpts, field: [u8]) -> bool {
     if !opts.has_match { return true }
@@ -591,29 +625,26 @@ fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
             return pulse.cmd.reply_syntax(mut out)
         }
     }
-    let big = ctx.db.hashes.at[f.id].big
+    let big = f.id != pulse.db.FOLDED && ctx.db.hashes.at[f.id].big
     if !big {
         // Compact hash: one call returns everything with cursor 0.
-        let n = ctx.db.hashes.at[f.id].map.len()
+        let n = ctx.db.hash_len(f)
         let matched: u64 = 0
         let j: u64 = 0
-        while j < n {
-            let (field, _) = ctx.db.hashes.at[f.id].map.at(j)
+        while ctx.db.hash_next(f, mut j) is .Some((field, _)) {
             if scan_match(p, buf, opts, field) { matched += 1 }
-            j += 1
         }
         pulse.resp.array(mut out, 2)
         pulse.resp.bulk(mut out, "0")
         if opts.novalues { pulse.resp.array(mut out, matched) } else { pulse.resp.array(mut out, matched * 2u64) }
         let j2: u64 = 0
-        while j2 < n {
-            let (field, value) = ctx.db.hashes.at[f.id].map.at(j2)
+        while ctx.db.hash_next(f, mut j2) is .Some((field, value)) {
             if scan_match(p, buf, opts, field) {
                 pulse.resp.bulk(mut out, field)
                 if !opts.novalues { pulse.resp.bulk(mut out, value) }
             }
-            j2 += 1
         }
+        let _ = n
         return .Continue
     }
     let next = pulse.dict.Dict.scan(ctx.db.hashes.at[f.id].map, cursor, opts.count)
@@ -622,7 +653,7 @@ fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let matched: u64 = 0
     for j in 0..idxs.len() {
         let (field, _) = ctx.db.hashes.at[f.id].map.at(idxs[j])
-        if scan_match(p, buf, opts, field) { matched += 1 }
+        if cmd_field_live(ctx, f.id, field) && scan_match(p, buf, opts, field) { matched += 1 }
     }
     pulse.resp.array(mut out, 2)
     let cb = std.bytes.Bytes.new()
@@ -631,7 +662,7 @@ fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     if opts.novalues { pulse.resp.array(mut out, matched) } else { pulse.resp.array(mut out, matched * 2u64) }
     for j in 0..idxs.len() {
         let (field, value) = ctx.db.hashes.at[f.id].map.at(idxs[j])
-        if scan_match(p, buf, opts, field) {
+        if cmd_field_live(ctx, f.id, field) && scan_match(p, buf, opts, field) {
             pulse.resp.bulk(mut out, field)
             if !opts.novalues { pulse.resp.bulk(mut out, value) }
         }

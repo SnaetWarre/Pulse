@@ -61,3 +61,97 @@ test "output buffer limits count for replicas" {
     assert peer_over_limit(mut ctx, 0, 16384, 1000) == false
     assert peer_over_limit(mut ctx, 0, 16385, 1000) == true
 }
+test "journal keeps bytes until every consumer has read them" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+    db.journaling = true
+    db.journal_aof_on = true
+    db.journal_repl_on = true
+    db.journal_backup_on = true
+    db.journal.push_bytes(b"abc")
+    db.journal_repl_at = 3
+    db.journal_trim()
+    assert db.journal.len() == 3
+    db.journal_aof_at = 3
+    db.journal_trim()
+    assert db.journal.len() == 3
+    db.journal_backup_at = 3
+    db.journal_trim()
+    assert db.journal.len() == 0 && db.journal_base == 3
+    // A script can take back unread bytes, but never what a consumer passed.
+    db.journal.push_bytes(b"xyz")
+    assert db.journal_retract(5)
+    assert db.journal.len() == 2
+    assert !db.journal_retract(1)
+}
+
+test "WAIT targets the client's own last write and ACKs only rise" {
+    let ctx = new_ctx()
+    ctx.db.journaling = true
+    ctx.db.journal_repl_on = true
+    ctx.db.journal_repl_at = 0
+    ctx.repl.role = ROLE_MASTER
+    ctx.repl.backlog = ring(64)
+    ctx.clients[0].id = 7
+    ctx.clients[0].fd = 5
+    ctx.clients.push(pulse.ctx.Client { id: 8, fd: 6 })
+    ctx.db.journal.push_bytes(b"abc")
+    db_note(mut ctx, 0, 7, 3)
+    pump_journal(mut ctx)
+    assert ctx.clients[0].woff_repl == 3
+    ctx.db.journal.push_bytes(b"def")
+    db_note(mut ctx, 1, 8, 6)
+    pump_journal(mut ctx)
+    assert ctx.clients[0].woff_repl == 3
+    assert ctx.clients[1].woff_repl == 6
+    ctx.repl.peers.push(Peer { id: 1, state: 3, ack_offset: 0 })
+    note_ack(mut ctx, 0, 999, 10)
+    assert ctx.repl.peers[0].ack_offset == 999
+    note_ack(mut ctx, 0, -9999, 11)
+    assert ctx.repl.peers[0].ack_offset == 999
+    note_ack(mut ctx, 0, 5, 12)
+    assert ctx.repl.peers[0].ack_offset == 999
+}
+
+priv fn db_note(mut ctx: pulse.ctx.Ctx, slot: u64, sid: u64, at: u64) {
+    ctx.clients[slot].woff_journal = at
+    ctx.repl.pending_woffs.push(Woff { slot, sid, journal: at })
+}
+
+test "a hostile master cannot block or redirect a replica" {
+    let ctx = new_ctx()
+    ctx.db.replica = true
+    ctx.repl.role = ROLE_REPLICA
+    let ses = pulse.ctx.Session.new()
+    let now: i64 = 1000
+    let req = b"*3\r\n$5\r\nBLPOP\r\n$7\r\nmissing\r\n$1\r\n0\r\n"
+    let p = pulse.resp.Parser.new()
+    assert p.next(req) is .Ready
+    let sink = std.bytes.Bytes.new()
+    pulse.cmd.apply_master(mut ctx, mut ses, p, req, now, mut sink)
+    p.finish()
+    assert !ses.blocked && ctx.blocked_count() == 0
+    let req2 = b"*3\r\n$9\r\nREPLICAOF\r\n$9\r\n127.0.0.1\r\n$5\r\n59999\r\n"
+    let p2 = pulse.resp.Parser.new()
+    assert p2.next(req2) is .Ready
+    pulse.cmd.apply_master(mut ctx, mut ses, p2, req2, now, mut sink)
+    p2.finish()
+    assert !ctx.repl.link.configured
+    let multi = b"*1\r\n$5\r\nMULTI\r\n"
+    let set = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+    let exec = b"*1\r\n$4\r\nEXEC\r\n"
+    let pm = pulse.resp.Parser.new()
+    assert pm.next(multi) is .Ready
+    pulse.cmd.apply_master(mut ctx, mut ses, pm, multi, now, mut sink)
+    pm.finish()
+    let ps = pulse.resp.Parser.new()
+    assert ps.next(set) is .Ready
+    pulse.cmd.apply_master(mut ctx, mut ses, ps, set, now, mut sink)
+    ps.finish()
+    assert ctx.db.find(b"k", now) is .None
+    let pe = pulse.resp.Parser.new()
+    assert pe.next(exec) is .Ready
+    pulse.cmd.apply_master(mut ctx, mut ses, pe, exec, now, mut sink)
+    pe.finish()
+    assert ctx.db.find(b"k", now) is .Some(_)
+}
+
