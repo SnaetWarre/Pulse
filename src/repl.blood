@@ -1946,17 +1946,6 @@ fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, std.
     drop_subpeers(mut ctx, now)
     ctx.repl.link.syncing = false
     ctx.repl.link.new_fd = false
-    if ctx.aof is .Some(_) {
-        let held = std.mem.take(mut ctx.aof)
-        let .Some(a) = held else { return true }
-        let ok = try {
-            a.rewrite(mut ctx)?
-            ctx.save.log_size = a.end
-            true
-        } catch { std.sys.IoError { .. } => false }
-        ctx.aof = .Some(a)
-        if !ok { return link_failed(mut ctx, now, 1000) }
-    }
     refresh_journaling(mut ctx)
     link_online_mark(mut ctx, now)
     true
