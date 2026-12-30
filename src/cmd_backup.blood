@@ -1,0 +1,59 @@
+/// The BACKUP command family.
+namespace pulse.cmd_backup
+
+const HELP: [str; 17] = [
+    "BACKUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "START",
+    "    Start a new backup into the configured 'backupdirname'.",
+    "SEAL",
+    "    Freeze the current backup (BASE + INCR + manifest).",
+    "ABORT",
+    "    Cancel a backup that has not been sealed yet.",
+    "CLEANUP",
+    "    Remove a sealed backup's files and return to idle.",
+    "STATUS",
+    "    Report the current backup state.",
+    "LIST",
+    "    List the immutable files pinned so far.",
+    "HELP",
+    "    Return this help.",
+    "HELP",
+    "    Print this help.",
+]
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> pulse.cmd.Action {
+    match id {
+        pulse.table.C_BACKUP_HELP => pulse.cmd.reply_lines(mut out, HELP[..]),
+        pulse.table.C_BACKUP_STATUS => status(mut ctx, ses, mut out),
+        pulse.table.C_BACKUP_LIST => list(mut ctx, mut out),
+        pulse.table.C_BACKUP_START => { pulse.files.wish(mut ctx, id, .Disk(.BackupStart), mut out); pulse.cmd.Action.Continue },
+        pulse.table.C_BACKUP_SEAL => { pulse.files.wish(mut ctx, id, .Disk(.BackupSeal), mut out); pulse.cmd.Action.Continue },
+        pulse.table.C_BACKUP_ABORT => { pulse.files.wish(mut ctx, id, .Disk(.BackupAbort), mut out); pulse.cmd.Action.Continue },
+        pulse.table.C_BACKUP_CLEANUP => { pulse.files.wish(mut ctx, id, .Disk(.BackupCleanup), mut out); pulse.cmd.Action.Continue },
+        _ => pulse.cmd.unsupported(mut out, id),
+    }
+    .Continue
+}
+
+fn status(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.backup.ensure(mut ctx)
+    let s = ctx.backup[0]
+    pulse.resp.map(mut out, ses.resp, 4)
+    pulse.resp.bulk_str(mut out, "state")
+    pulse.resp.bulk_str(mut out, s.name())
+    pulse.resp.bulk_str(mut out, "error")
+    pulse.resp.bulk_str(mut out, s.error)
+    pulse.resp.bulk_str(mut out, "start_time")
+    pulse.resp.integer(mut out, s.start_ms / 1000)
+    pulse.resp.bulk_str(mut out, "end_time")
+    pulse.resp.integer(mut out, s.end_ms / 1000)
+    .Continue
+}
+
+fn list(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.backup.ensure(mut ctx)
+    let paths = ctx.backup[0].listed()
+    pulse.resp.array(mut out, paths.len())
+    for path in paths { pulse.resp.bulk_str(mut out, path) }
+    .Continue
+}

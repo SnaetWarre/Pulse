@@ -68,8 +68,7 @@ pub fn Pack.key_at(p: Pack, i: u64) -> [u8] from { p } {
 /// The value of entry `i`, to change in place.
 pub fn Pack.value_mut(mut p: Pack, i: u64) -> [u8] from { p } {
     let (_, value, end) = parts(p.data.view_of(), offset(p, i))
-    let data: [u8] = p.data.view_of_mut()
-    data[value..end]
+    p.data.slice_mut(value, end)
 }
 
 /// The entry of `k`, whose hash is `h`.

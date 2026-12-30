@@ -1,0 +1,323 @@
+/// Splits Lua source into tokens.
+namespace pulse.lua
+
+@derive(Copy, Eq)
+pub enum Tok {
+    Eof, Name, Text, Number,
+    And, Break, Do, Else, Elseif, End, False, For, Function, If, In, Local, Nil, Not, Or, Repeat, Return, Then, True, Until, While,
+    Concat, Dots, Equal, NotEqual, LessEq, GreaterEq,
+    /// Any other single character.
+    Char(u8)
+}
+
+@derive(Copy)
+struct Token {
+    tok: Tok
+    /// The string of a name or text.
+    text: u32
+    num: f64
+    /// Where the token is in the source.
+    from: u64
+    to: u64
+}
+
+pub struct Lexer {
+    at: u64
+    pub line: u32
+    /// How the chunk is called in messages.
+    pub source: u32
+    /// The name that the chunk was given, with its `@` or `=`.
+    pub chunk: u32
+    /// The last text with its quotes, for messages.
+    lexeme: Vec<u8>
+}
+
+fn keyword(b: [u8]) -> Tok {
+    match b.len() {
+        2 => if b.eq("do") { .Do } else if b.eq("if") { .If } else if b.eq("in") { .In } else if b.eq("or") { .Or } else { .Name },
+        3 => if b.eq("end") { .End } else if b.eq("and") { .And } else if b.eq("nil") { .Nil } else if b.eq("not") { .Not } else if b.eq("for") { .For } else { .Name },
+        4 => if b.eq("then") { .Then } else if b.eq("else") { .Else } else if b.eq("true") { .True } else { .Name },
+        5 => if b.eq("local") { .Local } else if b.eq("false") { .False } else if b.eq("while") { .While } else if b.eq("break") { .Break } else if b.eq("until") { .Until } else { .Name },
+        6 => if b.eq("return") { .Return } else if b.eq("elseif") { .Elseif } else if b.eq("repeat") { .Repeat } else { .Name },
+        8 => if b.eq("function") { .Function } else { .Name },
+        _ => .Name,
+    }
+}
+
+/// How a kind of token is shown in a message.
+fn tok_text(t: Tok) -> str {
+    match t {
+        .Eof => "<eof>",
+        .Name => "<name>",
+        .Text => "<string>",
+        .Number => "<number>",
+        .And => "and",
+        .Break => "break",
+        .Do => "do",
+        .Else => "else",
+        .Elseif => "elseif",
+        .End => "end",
+        .False => "false",
+        .For => "for",
+        .Function => "function",
+        .If => "if",
+        .In => "in",
+        .Local => "local",
+        .Nil => "nil",
+        .Not => "not",
+        .Or => "or",
+        .Repeat => "repeat",
+        .Return => "return",
+        .Then => "then",
+        .True => "true",
+        .Until => "until",
+        .While => "while",
+        .Concat => "..",
+        .Dots => "...",
+        .Equal => "==",
+        .NotEqual => "~=",
+        .LessEq => "<=",
+        .GreaterEq => ">=",
+        .Char(c) => if c < 32 || c == 127 { "char(${c})" } else { std.text.from_utf8([c].to_vec()) ?? "?" },
+    }
+}
+
+fn is_alpha(c: u8) -> bool { ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' }
+
+fn is_num(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The byte at `i`, 0 after the end.
+@inline(always)
+fn peek(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+/// A message with the chunk, the line and, unless it is empty, the text it is about.
+@cold
+fn Lexer.fail(lx: Lexer, mut h: Heap, msg: str, near: [u8]) -> Raise {
+    let need = h.bytes(lx.source).len() + msg.len + near.len + 64
+    let ok = try { h.temp(need)?; true } catch { Raise {} => false }
+    if !ok { return Raise {} }
+    let out: Vec<u8> = []
+    out.push_bytes(h.bytes(lx.source))
+    out.push(':')
+    push_int(mut out, lx.line.to_i64())
+    out.push_bytes(": ")
+    out.push_bytes(msg)
+    if near.len() > 0 {
+        out.push_bytes(" near '")
+        out.push_bytes(near)
+        out.push('\'')
+    }
+    let made: Option<u32> = try { .Some(h.intern_limited(out)?) } catch { Raise {} => .None }
+    h.untemp(need)
+    let .Some(id) = made else { return Raise {} }
+    h.throw(.Str(id))
+}
+
+fn Lexer.newline(mut lx: Lexer, s: [u8]) {
+    let c = s[lx.at]
+    lx.at += 1
+    let d = peek(s, lx.at)
+    if (d == '\n' || d == '\r') && d != c { lx.at += 1 }
+    lx.line += 1
+}
+
+/// The number of `=` in `[==[`, or -1 for a single `[`, or -2 for something like `[==x`.
+fn long_level(s: [u8], at: u64) -> i64 {
+    let c = s[at]
+    let i = at + 1
+    while peek(s, i) == '=' { i += 1 }
+    if peek(s, i) == c { return (i - at - 1).to_i64() }
+    if i == at + 1 { -1 } else { -2 }
+}
+
+/// The start and end of what is between the long brackets that begin here.
+fn Lexer.long_text(mut lx: Lexer, mut h: Heap, s: [u8], level: u64, comment: bool) -> (u64, u64) fails { Raise } {
+    lx.at += level + 2
+    if lx.at < s.len() && (s[lx.at] == '\n' || s[lx.at] == '\r') { lx.newline(s) }
+    let from = lx.at
+    loop {
+        if lx.at >= s.len() {
+            fail lx.fail(mut h, if comment { "unfinished long comment" } else { "unfinished long string" }, "<eof>")
+        }
+        let c = s[lx.at]
+        if c == ']' && long_level(s, lx.at) == level.to_i64() {
+            let to = lx.at
+            lx.at += level + 2
+            return (from, to)
+        }
+        if c == '\n' || c == '\r' { lx.newline(s) } else { lx.at += 1 }
+    }
+}
+
+fn Lexer.next(mut lx: Lexer, mut h: Heap, s: [u8]) -> Token fails { Raise } {
+    loop {
+        let from = lx.at
+        if from >= s.len() { return token(.Eof, from, from) }
+        let c = s[from]
+        match c {
+            '\n' | '\r' => lx.newline(s),
+            ' ' | '\t' | 11 | 12 => lx.at += 1,
+            '-' => {
+                if peek(s, from + 1) != '-' {
+                    lx.at += 1
+                    return token(.Char(c), from, lx.at)
+                }
+                lx.at += 2
+                if peek(s, lx.at) == '[' && long_level(s, lx.at) >= 0 {
+                    let level = long_level(s, lx.at).to_u64()
+                    let _ = lx.long_text(mut h, s, level, true)?
+                } else {
+                    while lx.at < s.len() && s[lx.at] != '\n' && s[lx.at] != '\r' { lx.at += 1 }
+                }
+            },
+            '[' => {
+                let level = long_level(s, from)
+                if level == -1 {
+                    lx.at += 1
+                    return token(.Char(c), from, lx.at)
+                }
+                if level == -2 {
+                    let i = from + 1
+                    while peek(s, i) == '=' { i += 1 }
+                    fail lx.fail(mut h, "invalid long string delimiter", s[from..i])
+                }
+                let (a, b) = lx.long_text(mut h, s, level.to_u64(), false)?
+                lx.lexeme.clear()
+                h.reserve(lx.at - from)?
+                lx.lexeme.push_bytes(s[from..lx.at])
+                let cost = lx.lexeme.len()
+                h.temp(cost)?
+                let made: Option<Value> = try {
+                    .Some(if has_cr(s[a..b]) { h.str(one_newline(s[a..b]))? } else { h.str(s[a..b])? })
+                } catch { Raise {} => .None }
+                h.untemp(cost)
+                let .Some(v) = made else { fail Raise {} }
+                return text_token(v, from, lx.at)
+            },
+            '"' | '\'' => return lx.quoted(mut h, s)?,
+            '=' => return lx.pair(s, .Equal),
+            '<' => return lx.pair(s, .LessEq),
+            '>' => return lx.pair(s, .GreaterEq),
+            '~' => return lx.pair(s, .NotEqual),
+            '.' => {
+                if is_num(peek(s, from + 1)) { return lx.number(mut h, s)? }
+                let dots: u64 = 1
+                while dots < 3 && peek(s, from + dots) == '.' { dots += 1 }
+                lx.at += dots
+                return token(if dots == 3 { .Dots } else if dots == 2 { .Concat } else { .Char('.') }, from, lx.at)
+            },
+            _ => {
+                if is_num(c) { return lx.number(mut h, s)? }
+                if !is_alpha(c) {
+                    lx.at += 1
+                    return token(.Char(c), from, lx.at)
+                }
+                while is_alpha(peek(s, lx.at)) || is_num(peek(s, lx.at)) { lx.at += 1 }
+                let word: [u8] = s[from..lx.at]
+                let k = keyword(word)
+                if k != .Name { return token(k, from, lx.at) }
+                return Token { tok: .Name, text: h.intern_limited(word)?, num: 0.0, from, to: lx.at }
+            },
+        }
+    }
+}
+
+fn token(tok: Tok, from: u64, to: u64) -> Token { Token { tok, text: NONE, num: 0.0, from, to } }
+
+fn text_token(v: Value, from: u64, to: u64) -> Token {
+    let id = if v is .Str(id) { id } else { NONE }
+    Token { tok: .Text, text: id, num: 0.0, from, to }
+}
+
+/// A character that may have `=` after it.
+fn Lexer.pair(mut lx: Lexer, s: [u8], both: Tok) -> Token {
+    let from = lx.at
+    if peek(s, from + 1) == '=' {
+        lx.at += 2
+        return token(both, from, lx.at)
+    }
+    lx.at += 1
+    token(.Char(s[from]), from, lx.at)
+}
+
+fn has_cr(b: [u8]) -> bool {
+    for c in b { if c == '\r' { return true } }
+    false
+}
+
+/// Every kind of line end counts as one `\n`.
+fn one_newline(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\n' || c == '\r' {
+            let d = peek(b, i)
+            if (d == '\n' || d == '\r') && d != c { i += 1 }
+            out.push('\n')
+        } else { out.push(c) }
+    }
+    out
+}
+
+fn Lexer.number(mut lx: Lexer, mut h: Heap, s: [u8]) -> Token fails { Raise } {
+    let from = lx.at
+    while is_num(peek(s, lx.at)) || peek(s, lx.at) == '.' { lx.at += 1 }
+    if (peek(s, lx.at) | 32) == 'e' {
+        lx.at += 1
+        if peek(s, lx.at) == '+' || peek(s, lx.at) == '-' { lx.at += 1 }
+    }
+    while is_alpha(peek(s, lx.at)) || is_num(peek(s, lx.at)) { lx.at += 1 }
+    let .Some(num) = parse_number(s[from..lx.at]) else { fail lx.fail(mut h, "malformed number", s[from..lx.at]) }
+    Token { tok: .Number, text: NONE, num, from, to: lx.at }
+}
+
+fn Lexer.quoted(mut lx: Lexer, mut h: Heap, s: [u8]) -> Token fails { Raise } {
+    let from = lx.at
+    let quote = s[from]
+    lx.at += 1
+    lx.lexeme.clear()
+    lx.lexeme.push(quote)
+    loop {
+        if lx.at >= s.len() { fail lx.fail(mut h, "unfinished string", "<eof>") }
+        let c = s[lx.at]
+        if c == quote { break }
+        if c == '\n' || c == '\r' { fail lx.fail(mut h, "unfinished string", lx.lexeme) }
+        lx.at += 1
+        if c != '\\' {
+            h.reserve(lx.lexeme.len() + 1)?
+            lx.lexeme.push(c)
+            continue
+        }
+        if lx.at >= s.len() { continue }
+        let e = s[lx.at]
+        if e == '\n' || e == '\r' {
+            lx.newline(s)
+            lx.lexeme.push('\n')
+            continue
+        }
+        if is_num(e) {
+            let v: u64 = 0
+            let n: u64 = 0
+            while n < 3 && is_num(peek(s, lx.at)) {
+                v = v * 10 + (s[lx.at] - '0').to_u64()
+                lx.at += 1
+                n += 1
+            }
+            if v > 255 { fail lx.fail(mut h, "escape sequence too large", lx.lexeme) }
+            lx.lexeme.push(v.to_u8())
+            continue
+        }
+        lx.at += 1
+        lx.lexeme.push(match e { 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => e })
+    }
+    lx.at += 1
+    let cost = lx.lexeme.len()
+    h.temp(cost)?
+    let made: Option<Value> = try { .Some(h.str(lx.lexeme.view_of()[1..lx.lexeme.len()])?) } catch { Raise {} => .None }
+    h.untemp(cost)
+    let .Some(v) = made else { fail Raise {} }
+    lx.lexeme.push(quote)
+    text_token(v, from, lx.at)
+}

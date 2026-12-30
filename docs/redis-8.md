@@ -121,12 +121,22 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG` and `ACL` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, array, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG`, `ACL`, scripting and function commands.
 
 - `MIGRATE` is missing.
 - Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
 - There is no cluster mode. `CLUSTER`, `ASKING`, `READONLY` and `READWRITE` give the error that Redis gives when it is off.
-- `LASTSAVE` gives the time the server started, because Pulse can't save snapshots yet.
+- Pulse refuses to start with a `dump.rdb` that holds vector sets, functions or hash templates, and names what it found. Arrays are saved, rewritten and backed up like the other types. It also knows the older forms of the file, but we only tested it with files of Redis 8.12.2.
+- `appendonly`, `appendfilename` and `appenddirname` choose the log file (`dir/appenddirname/appendfilename`). `BGREWRITEAOF` without AOF writes a log that the next start only loads with `appendonly yes`.
+- `BACKUP` writes a base RDB, an incremental RESP log and a manifest in `backupdirname`. `backup-sealed-ttl` removes sealed files automatically. Pulse doesn't have Redis's `preload-file` setting to load a manifest.
+- A transaction is marked by `MULTI` and `EXEC` in the log, so a crash that cuts its end off doesn't apply part of it.
+- If syncing the append-only file fails, Pulse stops. Redis keeps running.
+- When the append-only file is empty and there is a `dump.rdb`, Pulse loads that and puts its keys into the log. Redis starts empty.
+- A server that never had any keys doesn't replace an existing `dump.rdb` when it stops by itself. Redis does. `SAVE` and `SHUTDOWN SAVE` do in both.
+- `rdb_changes_since_last_save` and the `save` rules count a command as one change. In Redis `RPUSH k a b c` counts as three.
+- `DEBUG RELOAD NOFLUSH` without `MERGE` gives an error when a key exists already. Redis stops.
+- `SAVE`, `DEBUG RELOAD` and the save after `FLUSHALL` don't count in the time that `SLOWLOG` and `INFO commandstats` give.
+- When Pulse is killed during a save, `temp-<number>.rdb` can stay behind, as with Redis. It can be deleted.
 - When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
 - A hash field that expired but is still there is removed by any hash command in Pulse, and tracking clients hear of the key then. In Redis some commands leave it, and clients hear of it when the server cleans up.
 - After `FLUSHALL` or `FLUSHDB`, Redis can reply one turn of its event loop later. Messages of `CLIENT TRACKING` in `BCAST` mode, which come at the end of a turn, can then come before the reply instead of after it. Commands of other clients can also run between the flush and what the same client sent after it.
@@ -142,21 +152,23 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `SLOWLOG` hides the arguments of a malformed `AUTH`, `HELLO` or `CONFIG SET requirepass` as well.
 - A command that waits counts in `total_commands_processed` when it begins to wait. In Redis it counts when its wait ends.
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
-- Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
-- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default.
+- Pulse listens on 127.0.0.1 unless told otherwise. `bind` takes IP addresses, `*`, `::*` and `localhost`, but no other host names. It takes at most 16,384 databases.
+- A `CONFIG SET` of `port`, `bind` or `dir` inside a transaction replies in its place, but what it asks of the system comes after `EXEC`. A `CONFIG GET` after it in the same transaction shows the new value even if it then fails. A connection that no one accepted yet when `bind` changes ends in Redis, and stays in Pulse if its address does.
+- At startup Pulse refuses the settings `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet.
 - `CONFIG REWRITE` and `ACL LOAD` inside a transaction do their work after `EXEC`, so the commands after them in it still see the old users.
-- `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
+- `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `RELOAD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
 - An `aclfile` that is a directory, or that has a zero byte in a line, is an error. Redis takes the directory for an empty file. An unmatched parenthesis in the file is an error too, and crashes Redis 8.12.2.
 - An inline request can be up to 64 KiB, and a zero byte in it counts as a space. Redis takes longer ones, and stops answering that client after a zero byte.
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
 - `CONFIG GET dir` keeps symbolic links as they were given.
-- `--port 0` picks a free port. Redis refuses to start.
+- `--port 0` without a `unixsocket` picks a free port. Redis refuses to start.
 - Redis checks a few values more at startup: `array-slice-size`, `proc-title-template` and `locale-collate`.
-- A client with `MONITOR` that falls more than 32 MiB behind is disconnected, as a subscriber is. Redis has no limit for it by default.
+- A client with `MONITOR` that falls more than 32 MiB behind is disconnected. Redis has no limit for it by default.
+- `timeout`, the soft part of `client-output-buffer-limit` and `maxmemory-clients` are checked ten times a second, and `maxmemory-clients` counts the sizes of the buffers in Pulse. Replies are sent in parts of about 1 MiB, so a client with many small unread replies stays under a `normal` limit that it would reach in Redis.
 - `MODULE LIST` names `vectorset`, as Redis does, but Pulse can't load modules.
 - `LOLWUT` draws its own picture.
 - `INFO` has the fields of Redis. Those about things that Pulse doesn't have are 0, and the CPU time is up to 0.1 seconds old. `avg_ttl` is the average at that moment of up to 1,000 places in the table of keys, where Redis has a value that follows slowly. `keysizes` and `streams` are empty.
-- Pulse keeps its own total of the memory that keys, their tables and client buffers take, from the sizes of what it asks the C library for. `used_memory`, `MEMORY USAGE` and `maxmemory` go by that. It leaves out subscriptions, watched and tracked keys, `SLOWLOG` and the append-only buffer. `MEMORY USAGE` takes `SAMPLES` but doesn't need it. `maxmemory-clients` has no effect.
+- Pulse keeps its own total of the memory that keys, their tables and client buffers take, from the sizes of what it asks the C library for. `used_memory`, `MEMORY USAGE` and `maxmemory` go by that. It leaves out subscriptions, watched and tracked keys, `SLOWLOG` and the append-only buffer. `MEMORY USAGE` takes `SAMPLES` but doesn't need it.
 - To evict, Pulse looks at 32 times `maxmemory-samples` keys and gives up the best tenth of them, at most 16, before it looks again. Under an `lfu` policy, of keys that are used equally little the one not used for longest goes first. When only a few of very many keys may go, such as 10 with an expiry among a million under a `volatile` policy, one command looks at no more than 20,000 keys for them. Until they are found, Pulse accepts commands that Redis might refuse.
 - `MEMORY PURGE` does nothing, and `MEMORY DOCTOR` knows three problems: a peak in the past, a high RSS and big client buffers. Its advice is worded differently.
 - Small hashes, sets and sorted sets that no command used for a while are packed in the block of their key, which takes less memory. A command that changes one, or needs its table, opens it again. Reads of a few fields, and changes to sets of integers, work on the packed form.
@@ -170,6 +182,12 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `RESTORE` of a small hash, set or sorted set takes 3 to 6 times as long as in Redis, about 9 to 24 microseconds for 100 items. Redis stores the packed bytes as they are, and Pulse builds its own tables.
 - `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
 - Set commands may return members in another order, which Redis leaves open. `SMEMBERS` on a small set of integers sorts them, as Redis does.
+- `ARINFO` describes how Redis would arrange the array, not how Pulse does. The numbers are the same as long as `array-sparse-kmin` and `array-sparse-kmax` stay what they were when the array was made. After a change, the ones that `FULL` adds can be a little off.
+- `ARLASTITEMS` refuses to reply with more than 1,000,000 places if some of them are empty, as `ARGETRANGE` does. In Redis two values far apart are enough for a reply without end.
+- `ARGREP` with `RE` finds the same as Redis with these exceptions. In some patterns Redis lets `$` match before a zero byte, and minds the case of `\x41` with `NOCASE`. Redis lets letters through that a set excludes, when a range follows a letter that is in it, as in `[^aa-c]`, or a class does and `NOCASE` is on, as in `[^ab[:alpha:]]`. When a flag such as `(?i)` or a comment stands inside a group, Redis applies a `|` or a repetition behind that group to something else than the group. Pulse has no approximate matching, such as `{~1}`. Redis 8.12.2 accepts it, and can crash on it.
+- A pattern that would take more than 20,000 instructions, such as `((a{0,255}){0,255}){0,255}`, gets `Out of memory`. One `ARGREP` ends with `ERR regular expression takes too long` when its patterns need more than 100 million steps, not counting one per byte. Redis has neither limit, and this pattern stopped it in our test.
+- An array index with a zero byte in it is an error. Redis stops reading there.
+- `RESTORE` of an array keeps every double as it was dumped. Redis drops the last two bits of one that it would not have written.
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
 - An expired hash field or set member that nobody has removed yet still counts in Redis for a moment, for instance in the replies of `HLEN`, `SCARD`, `HDEL` and `SREM`. Pulse removes it before the command runs, and sends the `hexpired` or `sexpired` event then. `ZUNION` and its relatives refuse a set with expiring members, and in that moment only Redis still does.
 - `OBJECT ENCODING` goes by what a value is now. In Redis its history counts too, so the two can differ after:
@@ -189,7 +207,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
 - The largest negative count of `HRANDFIELD`, `SRANDMEMBER` and `ZRANDMEMBER` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
-- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`. It checks a few values less strictly than Redis, such as `cluster-announce-ip` and `repl-backlog-size`, takes one word only for `cluster-slot-stats-enabled` and `oom-score-adj-values`, and never changes `dir` and `dbfilename`.
+- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`. It checks a few values less strictly than Redis, such as `cluster-announce-ip` and `repl-backlog-size`, and takes one word only for `cluster-slot-stats-enabled` and `oom-score-adj-values`.
 - `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it at startup, and refuses such a number in `CONFIG SET`.
 - `LCS` takes about a bit for each pair of bytes, where Redis takes four bytes, so it can answer where Redis is out of memory.
 - A request whose arguments don't end in `\r\n` is an error, and the connection closes. Redis skips two bytes there without a look at them.
@@ -198,3 +216,13 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `subexpiry` in `INFO keyspace` counts the hashes with an expiring field at that moment. Redis still counts one after `HPERSIST`.
 - `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
 - `SET` with `GET` and a digest of the wrong length replies with the error only. Redis sends the old value and then the error, which is one reply too many.
+- The Lua debugger is not implemented. `SCRIPT DEBUG YES|SYNC|NO` is remembered per connection, and `EVALSHA`/`EVALSHA_RO` are refused while it is on as Redis does, but `EVAL` runs straight away instead of pausing for debugger commands, and `redis.breakpoint` and `redis.debug` do nothing.
+- `EVAL` keeps at most 500 scripts it compiled and drops the least recently used one. `SCRIPT LOAD` scripts stay until `SCRIPT FLUSH`. Redis keeps every script until it is flushed.
+- Lua `pairs` and `cjson.encode` visit string keys of a table in insertion order, where Redis follows its Lua hash table order. Values agree; the order of named fields in JSON and in `pairs` output can differ. `FUNCTION LIST` and `FUNCTION DUMP` also use the order libraries were loaded.
+- `cjson.encode` fails with `ERR not enough memory` once one call would build more than 64 MiB. This stops a tiny table with a huge sparse array and the sparse check turned off from taking the server for a long time, as it does in Redis.
+- Expressions made only of numeric literals can fold signed zero the other way, for example `(-0.0) + (0)` gives `-0` in Pulse and `0` in Redis. Numbers computed at run time agree.
+- A script's Lua VM has a 512 MiB memory limit, shared by every script the server runs, and functions keep their compiled code in it after loading.
+- Lua's compiler counts its temporary parse and code-generation memory against that 512 MiB limit and stops after 1,000,000 parser steps; `loadstring` or `load` returns nil and `not enough memory` for a chunk above the limit. It also runs as one native call, so a very large chunk may delay other clients until it gives up instead of getting BUSY.
+- `string.dump` always fails with `unable to dump given function`, and `load`/`loadstring` accept source text only, not bytecode. This keeps bytecode from bypassing the parser and the limits above.
+- A plain `string.find` on very long input stops after 60,000,000 matching steps and raises `pattern too complex`; Redis searches until it finishes and returns nil. The same step limit is documented for patterns, and here it also applies to plain searches.
+- `table.sort` sorts in place with a heap sort rather than the reference's quicksort. For an order that is not a strict order the resulting permutation may differ (it is unspecified either way), and a comparator sees a different number of calls. Nested sorts reach `C stack overflow` at the same depth as Redis.

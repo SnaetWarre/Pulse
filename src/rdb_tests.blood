@@ -363,7 +363,7 @@ test "rdb reads what Redis 8.12.2 wrote for expiring members and released entrie
         assert xs[0].field.eq(b"m") && xs[0].expire_ms == 4_102_444_800_000i64
         assert xs[1].field.eq(b"plain") && xs[1].expire_ms == 0i64
         let out: Vec<u8> = [34u8]
-        write_compact_timed(mut out, xs, false)
+        write_compact_timed(mut out, xs, false, true)
         assert out.view_of().eq(packed)
     } else {
         assert false

@@ -1,0 +1,368 @@
+/// Libraries of functions: loading them, and FUNCTION DUMP and RESTORE.
+namespace pulse.script
+
+/// Where the first line of `code` ends, and its words without the `#!`.
+struct Head {
+    end: u64
+    words: Vec<Vec<u8>>
+}
+
+/// The first line of a script or library, which begins with `#!`. Nothing when it has no end or a
+/// quote stays open.
+fn head_of(code: [u8]) -> Option<Head> {
+    let end = std.bytes.find_byte(code, 0, code.len(), '\n')
+    if end == code.len() { return .None }
+    for i in 0..end { if code[i] == 0 { return .None } }
+    let .Some(words) = pulse.config.words(code[0..end]) else { return .None }
+    .Some(Head { end, words })
+}
+
+fn is_name(name: [u8]) -> bool {
+    for c in name { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return false } }
+    name.len() > 0
+}
+
+const BAD_NAME: str = "Library names can only contain letters, numbers, or underscores(_) and must be at least one character long"
+
+fn with(text: str, more: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    b.push_bytes(more)
+    b
+}
+
+/// The name in the first line of a library, and where that line ends.
+fn library_name(code: [u8]) -> std.Result<(Vec<u8>, u64), Vec<u8>> {
+    if !code.starts_with(b"#!") { return .Err(b"ERR Missing library metadata".to_vec()) }
+    let .Some(head) = head_of(code) else { return .Err(b"ERR Invalid library metadata".to_vec()) }
+    if head.words.len() == 0 || head.words[0].len() < 2 { return .Err(b"ERR Invalid library metadata".to_vec()) }
+    let name: Option<Vec<u8>> = .None
+    for i in 1..head.words.len() {
+        let w: [u8] = head.words[i]
+        if w.len() < 5 || !pulse.cmd.name_is(w[0..5], "name=") { return .Err(with("ERR Invalid metadata value given: ", w)) }
+        if name is .Some(_) { return .Err(b"ERR Invalid metadata value, name argument was given multiple times".to_vec()) }
+        name = .Some(w[5..w.len()].to_vec())
+    }
+    let .Some(n) = name else { return .Err(b"ERR Library name was not given".to_vec()) }
+    if !is_name(n) { return .Err(with("ERR ", std.bytes.of_str(BAD_NAME))) }
+    let engine: [u8] = head.words[0][2..head.words[0].len()]
+    if !pulse.cmd.name_is(engine, "lua") {
+        let b = with("ERR Engine '", engine)
+        b.push_bytes("' not found")
+        return .Err(move b)
+    }
+    .Ok((n, head.end))
+}
+
+/// Runs the code of a library, which registers its functions. Nothing keeps them yet but the VM.
+fn build(mut ctx: pulse.ctx.Ctx, mut e: Engine, move name: Vec<u8>, code: [u8], end: u64) -> std.Result<Library, Vec<u8>> {
+    let wrong = run_library(mut ctx, mut e, code[end..code.len()])
+    e.vm.stop()
+    let functions = std.mem.take(mut e.found)
+    if wrong is .None && functions.len() == 0 { wrong = .Some(b"ERR No functions registered".to_vec()) }
+    if wrong is .Some(text) {
+        for f in functions { e.vm.unpin(f.handle) }
+        return .Err(text)
+    }
+    .Ok(Library { name: move name, code: code.to_vec(), functions: move functions })
+}
+
+/// Returns what went wrong.
+fn run_library(mut ctx: pulse.ctx.Ctx, mut e: Engine, code: [u8]) -> Option<Vec<u8>> {
+    let from = std.perf.now_ns()
+    e.found = []
+    e.vm.globals = e.load_globals
+    e.vm.heap.fuel = if e.vm.gc_stress { 200 } else { pulse.lua.SLICE }
+    let ready = try {
+        let f = e.vm.load(code, "user_function")?
+        e.vm.start(f, [])?
+        true
+    } catch { pulse.lua.Raise {} => false }
+    if !ready { return .Some(with("ERR Error compiling function: ", why(e))) }
+    let next: Option<pulse.lua.Exit> = .None
+    loop {
+        let x = next ?? e.vm.run()
+        next = .None
+        match x {
+            .Host { id, args } => next = load_host(mut ctx, mut e, id, args),
+            // What the log holds was fast enough before.
+            .Tick => if !ctx.replay && std.perf.now_ns() - from > LOAD_NS { return .Some(b"ERR Error registering functions: ERR FUNCTION LOAD timeout".to_vec()) },
+            .Done(_) => return .None,
+            .Failed => return .Some(with("ERR Error registering functions: ", error_text(mut ctx, e))),
+        }
+    }
+    .None
+}
+
+/// `redis.register_function`.
+fn register(mut e: Engine, c: pulse.lua.Args) fails { pulse.lua.Raise } {
+    if c.n == 0 || c.n > 2 { fail e.raise("wrong number of arguments to redis.register_function")? }
+    let name: Option<Vec<u8>> = .None
+    let callback: Option<pulse.lua.Value> = .None
+    let about: Option<Vec<u8>> = .None
+    let flags: u32 = 0
+    if c.n == 2 {
+        name = text_in(e, e.vm.arg(c, 1))
+        if name is .None { fail e.raise("first argument to redis.register_function must be a string")? }
+        if !(e.vm.arg(c, 2) is .Func(_)) { fail e.raise("second argument to redis.register_function must be a function")? }
+        callback = .Some(e.vm.arg(c, 2))
+    } else {
+        let .Table(t) = e.vm.arg(c, 1) else {
+            fail e.raise("calling redis.register_function with a single argument is only applicable to Lua table (representing named arguments).")?
+        }
+        let at: u64 = 0
+        while e.vm.heap.entry_from(t, at) is .Some((next, key, val)) {
+            at = next
+            let field = if key is .Str(s) { std.text.from_utf8_lossy(e.vm.heap.bytes(s)) } else { "" }
+            match field {
+                "function_name" => {
+                    name = text_in(e, val)
+                    if name is .None { fail e.raise("function_name argument given to redis.register_function must be a string")? }
+                },
+                "description" => {
+                    about = text_in(e, val)
+                    if about is .None { fail e.raise("description argument given to redis.register_function must be a string")? }
+                },
+                "callback" => {
+                    if !(val is .Func(_)) { fail e.raise("callback argument given to redis.register_function must be a function")? }
+                    callback = .Some(val)
+                },
+                "flags" => {
+                    let .Table(list) = val else { fail e.raise("flags argument to redis.register_function must be a table representing function flags")? }
+                    let i: u64 = 1
+                    loop {
+                        let f = e.vm.heap.get_int(list, i)
+                        if f is .Nil { break }
+                        let known: Option<u32> = if f is .Str(s) { flag_of(e.vm.heap.bytes(s)) } else { .None }
+                        let .Some(bit) = known else { fail e.raise("unknown flag given")? }
+                        flags = flags | bit
+                        i += 1
+                    }
+                },
+                _ => fail e.raise("unknown argument given to redis.register_function")?,
+            }
+        }
+    }
+    let .Some(n) = name else { fail e.raise("redis.register_function must get a function name argument")? }
+    let .Some(f) = callback else { fail e.raise("redis.register_function must get a callback argument")? }
+    if !is_name(n) { fail e.raise(BAD_NAME)? }
+    e.vm.heap.reserve(256 + n.len())?
+    let made = Function { name: move n, handle: e.vm.pin(f), flags, about: move about }
+    for i in 0..e.found.len() {
+        if !same_name(e.found[i].name, made.name) { continue }
+        e.vm.unpin(e.found[i].handle)
+        e.found[i] = move made
+        return
+    }
+    e.found.push(move made)
+}
+
+/// A string, or a number as one.
+fn text_in(e: Engine, v: pulse.lua.Value) -> Option<Vec<u8>> {
+    match v { .Str(_) | .Num(_) => .Some(e.vm.text_of(v)), _ => .None }
+}
+
+/// The bit of the flag with this name.
+fn flag_of(name: [u8]) -> Option<u32> {
+    for i in 0..5 { if name == std.bytes.of_str(FLAG_NAMES[i]).view_of() { return .Some(1u32 << i.to_u32()) } }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// All libraries
+
+fn lower(name: [u8]) -> Vec<u8> {
+    let r = name.to_vec()
+    for i in 0..r.len() { if r[i] >= 'A' && r[i] <= 'Z' { r[i] += 32 } }
+    r
+}
+
+/// Whether two names differ in nothing but case.
+fn same_name(a: [u8], b: [u8]) -> bool { a.len() == b.len() && lower(a) == lower(b) }
+
+/// The place of a library.
+pub fn Scripts.library(s: Scripts, name: [u8]) -> Option<u64> {
+    for i in 0..s.libs.len() { if s.libs[i].name.view_of() == name { return .Some(i) } }
+    .None
+}
+
+/// The place of the library with this function, and that of the function in it.
+pub fn Scripts.function(s: Scripts, name: [u8]) -> Option<(u64, u64)> {
+    if s.by_name.len() == 0 { return .None }
+    let .Some(i) = s.by_name[0].index_of_slice_opt(lower(name)) else { return .None }
+    .Some(s.by_name[0].values_view()[i])
+}
+
+pub fn Scripts.function_count(s: Scripts) -> u64 { if s.by_name.len() == 0 { 0 } else { s.by_name[0].len() } }
+
+/// Finds out again where each function is.
+fn index_functions(mut ctx: pulse.ctx.Ctx) {
+    let all = std.SecureMap.with_key<Vec<u8>, (u64, u64)>(ctx.db.key)
+    for i in 0..ctx.scripts.libs.len() {
+        for j in 0..ctx.scripts.libs[i].functions.len() { all.insert(lower(ctx.scripts.libs[i].functions[j].name), (i, j)) }
+    }
+    ctx.scripts.by_name = [move all]
+}
+
+/// Forgets a library, whose functions `index_functions` still has to miss.
+fn drop_library(mut ctx: pulse.ctx.Ctx, mut e: Engine, at: u64) {
+    let .Some(l) = ctx.scripts.libs.try_remove(at) else { return }
+    for f in l.functions { e.vm.unpin(f.handle) }
+    ctx.scripts.weigh(mut ctx.db, 0, l.code.len())
+}
+
+/// How a new library may replace others.
+@derive(Copy, Eq)
+pub enum Policy { Append, Replace, Flush }
+
+/// Loads libraries, all of them or none. Returns why it can't. `after` is what is wrong with the rest
+/// of a payload that they come from.
+fn add_libraries(mut ctx: pulse.ctx.Ctx, mut e: Engine, codes: [Vec<u8>], after: Option<str>, policy: Policy) -> Option<Vec<u8>> {
+    let made: Vec<Library> = []
+    let wrong: Option<Vec<u8>> = .None
+    for code in codes {
+        wrong = add_one(mut ctx, mut e, code, mut made)
+        if wrong is .Some(_) { break }
+    }
+    if wrong is .None && after is .Some(text) { wrong = .Some(std.bytes.of_str(text)) }
+    if wrong is .None && policy != .Flush { wrong = clash(ctx, made, policy) }
+    if wrong is .Some(_) {
+        for l in made { for f in l.functions { e.vm.unpin(f.handle) } }
+        return wrong
+    }
+    if policy == .Flush { while ctx.scripts.libs.len() > 0 { drop_library(mut ctx, mut e, ctx.scripts.libs.len() - 1) } }
+    while made.try_remove(0) is .Some(l) {
+        if ctx.scripts.library(l.name) is .Some(at) { drop_library(mut ctx, mut e, at) }
+        ctx.scripts.weigh(mut ctx.db, l.code.len(), 0)
+        ctx.scripts.libs.push(move l)
+    }
+    index_functions(mut ctx)
+    .None
+}
+
+/// Builds one library and checks that its names are not in `made` yet.
+fn add_one(mut ctx: pulse.ctx.Ctx, mut e: Engine, code: [u8], mut made: Vec<Library>) -> Option<Vec<u8>> {
+    let (name, end) = match library_name(code) { .Ok(x) => x, .Err(text) => return .Some(text) }
+    for l in made { if l.name == name { return .Some(exists(name)) } }
+    let lib = match build(mut ctx, mut e, move name, code, end) { .Ok(x) => x, .Err(text) => return .Some(text) }
+    let twice: Option<Vec<u8>> = .None
+    for l in made { for g in l.functions { for f in lib.functions { if same_name(g.name, f.name) { twice = .Some(f.name.clone()) } } } }
+    if twice is .Some(n) {
+        for f in lib.functions { e.vm.unpin(f.handle) }
+        return .Some(function_exists(n))
+    }
+    made.push(move lib)
+    .None
+}
+
+fn exists(name: [u8]) -> Vec<u8> {
+    let b = with("ERR Library '", name)
+    b.push_bytes("' already exists")
+    b
+}
+
+fn function_exists(name: [u8]) -> Vec<u8> {
+    let b = with("ERR Function ", name)
+    b.push_bytes(" already exists")
+    b
+}
+
+/// Why new libraries can't join those that are there, if so.
+fn clash(ctx: pulse.ctx.Ctx, made: Vec<Library>, policy: Policy) -> Option<Vec<u8>> {
+    for l in made {
+        if policy == .Append && ctx.scripts.library(l.name) is .Some(_) {
+            let b = with("ERR Library ", l.name)
+            b.push_bytes(" already exists")
+            return .Some(move b)
+        }
+    }
+    for l in made {
+        for f in l.functions {
+            let .Some((i, _)) = ctx.scripts.function(f.name) else { continue }
+            // The library that has it now may be one of those that go.
+            let goes = false
+            for other in made { if other.name == ctx.scripts.libs[i].name { goes = true } }
+            if !goes { return .Some(function_exists(f.name)) }
+        }
+    }
+    .None
+}
+
+/// How long the text of the scripts and that of the libraries is.
+pub fn Scripts.sizes(s: Scripts) -> (u64, u64) {
+    let n: u64 = 0
+    for l in s.libs { n += l.code.len() }
+    (s.text - n, n)
+}
+
+/// What the VM uses.
+pub fn Scripts.vm_size(s: Scripts) -> u64 { if s.engine.len() > 0 { s.engine[0].vm.heap.used } else { 0 } }
+
+pub fn Scripts.count(s: Scripts) -> u64 { s.cached.len() }
+
+/// Counts text that came or went as used memory.
+fn Scripts.weigh(mut s: Scripts, mut db: pulse.db.Db, more: u64, less: u64) {
+    s.text = s.text + more - less
+    db.other = db.other + more - less
+}
+
+/// Forgets every library, for loading a snapshot in place of what the server has.
+pub fn clear_libraries(mut ctx: pulse.ctx.Ctx) {
+    if ctx.scripts.libs.len() == 0 { return }
+    let .Some(e) = take(mut ctx) else { return }
+    let eng = move e
+    while ctx.scripts.libs.len() > 0 { drop_library(mut ctx, mut eng, ctx.scripts.libs.len() - 1) }
+    ctx.scripts.by_name = []
+    eng.vm.clean()
+    put(mut ctx, move eng)
+}
+
+/// The most code one library may take in an RDB file.
+pub const MAX_LIBRARY: u64 = 67_108_864
+
+/// Loads one library from an RDB file. Returns why it can't.
+pub fn load_rdb_library(mut ctx: pulse.ctx.Ctx, code: [u8]) -> Option<str> {
+    if code.len() > MAX_LIBRARY { return .Some("the library is too large") }
+    let .Some(e) = take(mut ctx) else { return .Some("not enough memory") }
+    let eng = move e
+    let wrong = add_libraries(mut ctx, mut eng, [code.to_vec()], .None, .Append)
+    put(mut ctx, move eng)
+    match wrong {
+        .None => .None,
+        .Some(text) => .Some(std.text.from_utf8_lossy(text)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FUNCTION DUMP and RESTORE
+
+/// What comes before a library in an RDB file.
+const LIBRARY: u8 = 0xf5
+/// The same before Redis 7.0 was finished.
+const OLD_LIBRARY: u8 = 0xf6
+
+fn dump(ctx: pulse.ctx.Ctx) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for l in ctx.scripts.libs {
+        b.push(LIBRARY)
+        pulse.rdb.write_string(mut b, l.code, true)
+    }
+    pulse.rdb.seal(mut b)
+    b
+}
+
+/// The code of the libraries in what `dump` made, as far as it is sound, and what is wrong with the rest.
+fn undump(data: [u8]) -> (Vec<Vec<u8>>, Option<str>) {
+    let all: Vec<Vec<u8>> = []
+    if !pulse.rdb.sealed(data) { return (all, .Some("ERR DUMP payload version or checksum are wrong")) }
+    let r = pulse.rdb.Rd { d: data[0..data.len() - 10] }
+    r.start()
+    try {
+        while r.i < r.d.len() {
+            let kind = r.u8()?
+            if kind == OLD_LIBRARY { return (all, .Some("ERR Pre-GA function format not supported")) }
+            if kind != LIBRARY { return (all, .Some("ERR given type is not a function")) }
+            all.push(pulse.rdb.rd_string(mut r)?)
+        }
+    } catch { pulse.rdb.Bad {} => return (all, .Some("ERR Failed loading library payload")) }
+    (all, .None)
+}

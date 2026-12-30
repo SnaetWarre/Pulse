@@ -1,0 +1,463 @@
+/// The functions without a library, and coroutines.
+namespace pulse.lua
+
+/// What a function that calls others many times keeps in between.
+pub struct Job {
+    text: Vec<u8> = []
+    from: Vec<Value> = []
+    to: Vec<Value> = []
+    at: u64 = 0
+    end: u64 = 0
+    count: u64 = 0
+    limit: u64 = 0
+    /// The first step has no result to look at.
+    begun: bool = false
+    /// Temporary bytes this job holds, charged to the heap limit.
+    cost: u64 = 0
+    /// In-place heap sort state.
+    sort_size: u64 = 0
+    sort_i: u64 = 0
+    sort_build: u64 = 0
+    sort_end: u64 = 0
+    sort_child: u64 = 0
+    /// 0 build the heap, 1 take the largest off it.
+    sort_phase: u8 = 0
+    /// 0 look for children, 1 comparing two children, 2 comparing a parent with the larger
+    /// child, 3 a sift is done.
+    sort_stage: u8 = 0
+    /// The next result is from the yielding function, not a comparison.
+    sort_yield: bool = false
+}
+
+/// Drops the innermost job and gives its temporary memory back.
+fn Vm.drop_job(mut vm: Vm) {
+    if vm.jobs.try_pop() is .Some(j) { vm.heap.untemp(j.cost) }
+}
+
+/// Charges temporary bytes a job holds, to be given back when the job ends.
+fn Vm.job_charge(mut vm: Vm, n: u64) fails { Raise } {
+    if n == 0 { return }
+    vm.heap.temp(n)?
+    let j = vm.jobs.len() - 1
+    vm.jobs[j].cost += n
+}
+
+/// Starts such a function: pushes its frame and its job. `begin_job` runs the first step.
+fn Vm.push_job(mut vm: Vm, kind: Kind, c: Args, move job: Job, x: u32) -> Frame fails { Raise } {
+    let cost = job.cost
+    let f = Frame { kind, base: c.at.to_u32(), at: c.at.to_u32(), want: c.want, x }
+    let ready = try { vm.wait(f)?; true } catch { Raise {} => false }
+    if !ready {
+        vm.heap.untemp(cost)
+        fail Raise {}
+    }
+    vm.jobs.push(move job)
+    f
+}
+
+/// Ends it when the first step was the last.
+fn Vm.after_first(mut vm: Vm, step: Did) -> Did {
+    if step is .Ret(_) {
+        let _ = vm.pop()
+        vm.drop_job()
+    }
+    step
+}
+
+fn Vm.next_entry(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let t = vm.table_arg(c, 1)?
+    let .Some((_, k, v)) = vm.heap.next(t, vm.arg(c, 2))? else { return vm.ret(c, .Nil) }
+    vm.stack[c.at] = k
+    vm.stack[c.at + 1] = v
+    .Ret(2)
+}
+
+/// `[string "..."]` for source text, or the name after `=` or `@`.
+fn chunk_name(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if name.len() > 0 && (name[0] == '=' || name[0] == '@') {
+        let n = name.len()
+        if n <= 80 { out.push_bytes(name[1..n]) } else if name[0] == '=' { out.push_bytes(name[1..80]) } else {
+            out.push_bytes("...")
+            out.push_bytes(name[n - 72..n])
+        }
+        return out
+    }
+    let end: u64 = 0
+    while end < name.len() && name[end] != '\n' && name[end] != '\r' { end += 1 }
+    out.push_bytes("[string \"")
+    if end < name.len() || end > MAX_CHUNK_NAME {
+        out.push_bytes(name[0..std.num.min(end, MAX_CHUNK_NAME)])
+        out.push_bytes("...")
+    } else { out.push_bytes(name[0..end]) }
+    out.push_bytes("\"]")
+    out
+}
+
+const MAX_CHUNK_NAME: u64 = 63
+
+/// Compiles for `load` and `loadstring`: a function, or nil and the message.
+fn Vm.load_text(mut vm: Vm, c: Args, src: [u8], name: u32) -> Did fails { Raise } {
+    vm.heap.work(src.len() * 4)
+    let shown = chunk_name(vm.heap.bytes(name))
+    let source = vm.heap.intern(shown)
+    let r: Option<u32> = try { .Some(compile(mut vm.heap, mut vm.protos, src, source, name)?) } catch { Raise {} => .None }
+    if r is .Some(proto) { return vm.ret(c, .Func(vm.heap.closure(proto, [])?)) }
+    vm.stack[c.at + 1] = vm.heap.err
+    vm.stack[c.at] = .Nil
+    .Ret(2)
+}
+
+/// Adds what the reader of `load` returned and asks for more, or compiles at the end.
+fn Vm.load_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
+    let base = f.base.to_u64()
+    let j = vm.jobs.len() - 1
+    let more = false
+    if vm.jobs[j].begun {
+        if v is .Str(s) {
+            more = vm.heap.bytes(s).len() > 0
+            vm.job_charge(vm.heap.bytes(s).len())?
+            vm.jobs[j].text.push_bytes(vm.heap.bytes(s))
+        } else if v is .Num(x) {
+            more = true
+            let before = vm.jobs[j].text.len()
+            push_number(mut vm.jobs[j].text, x)
+            vm.job_charge(vm.jobs[j].text.len() - before)?
+        } else if !(v is .Nil) {
+            vm.stack[base] = .Nil
+            vm.stack[base + 1] = vm.heap.str("reader function must return a string")?
+            return .Ret(2)
+        }
+    } else {
+        more = true
+        vm.jobs[j].begun = true
+    }
+    if !more {
+        let text = std.mem.take(mut vm.jobs[j].text)
+        let name = if vm.stack[base + 2] is .Str(s) { s } else { vm.heap.intern("=(load)") }
+        return vm.load_text(Args { at: base, n: 2, want: 0 }, text.view_of(), name)?
+    }
+    vm.stack[base + 3] = vm.stack[base + 1]
+    .Call(Args { at: base + 3, n: 0, want: 2 })
+}
+
+/// `table.foreach` and, when `x` is not 0, `table.foreachi`.
+fn Vm.each_step(mut vm: Vm, f: Frame, v: Value) -> Did fails { Raise } {
+    let base = f.base.to_u64()
+    let j = vm.jobs.len() - 1
+    if !(v is .Nil) && vm.jobs[j].begun {
+        vm.stack[base] = v
+        return .Ret(1)
+    }
+    vm.jobs[j].begun = true
+    let .Table(t) = vm.stack[base + 1] else { return .Ret(0) }
+    let key: Value = .Nil
+    let val: Value = .Nil
+    if f.x == 0 {
+        let .Some((_, k, x)) = vm.heap.next(t, vm.stack[base + 3])? else { return .Ret(0) }
+        key = k
+        val = x
+        vm.stack[base + 3] = k
+    } else {
+        vm.jobs[j].at += 1
+        if vm.jobs[j].at > vm.jobs[j].end { return .Ret(0) }
+        key = .Num(vm.jobs[j].at.to_f64())
+        val = vm.heap.get_int(t, vm.jobs[j].at)
+    }
+    vm.stack[base + 4] = vm.stack[base + 2]
+    vm.stack[base + 5] = key
+    vm.stack[base + 6] = val
+    .Call(Args { at: base + 4, n: 2, want: 2 })
+}
+
+fn Vm.base_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    match id {
+        // assert
+        0 => {
+            if !truthy(vm.some_arg(c, 1)?) {
+                if vm.arg(c, 2) is .Nil { fail vm.heap.fail("assertion failed!") }
+                let s = vm.str_arg(c, 2)?
+                vm.heap.err = .Str(s)
+                vm.heap.err_at = true
+                fail Raise {}
+            }
+            for i in 0..c.n { vm.stack[c.at + i] = vm.stack[c.at + i + 1] }
+            .Ret(c.n)
+        },
+        // collectgarbage
+        1 => {
+            let opt: str = if vm.arg(c, 1) is .Nil { "collect" } else { std.text.from_utf8_lossy(vm.heap.bytes(vm.str_arg(c, 1)?)) }
+            let _ = vm.opt_int(c, 2, 0)?
+            match opt {
+                "collect" => {
+                    // The arguments are not used any more, so this is a safe moment.
+                    vm.collect()
+                    vm.ret(c, .Num(0.0))
+                },
+                "count" => vm.ret(c, .Num(vm.heap.used.to_f64() / 1024.0)),
+                "step" => vm.ret(c, .Bool(false)),
+                "stop" | "restart" => vm.ret(c, .Num(0.0)),
+                "setpause" | "setstepmul" => vm.ret(c, .Num(200.0)),
+                _ => fail vm.bad_arg(c, 1, "invalid option '$opt'"),
+            }
+        },
+        // error
+        2 => {
+            let level = vm.opt_int(c, 2, 1)?
+            let v = vm.arg(c, 1)
+            if level > 0 && (v is .Str(_) || v is .Num(_)) {
+                let s = vm.str_arg(c, 1)?
+                let msg_len = vm.heap.bytes(s).len()
+                let text = vm.position(level.to_u64())
+                vm.heap.temp(text.len() + msg_len)?
+                text.push_bytes(vm.heap.bytes(s))
+                let made: Option<u32> = try { .Some(vm.heap.intern_limited(text)?) } catch { Raise {} => .None }
+                vm.heap.untemp(text.len())
+                let .Some(msg_id) = made else { fail Raise {} }
+                v = .Str(msg_id)
+            }
+            fail vm.heap.throw(v)
+        },
+        // gcinfo
+        3 => vm.ret(c, .Num((vm.heap.used / 1024).to_f64())),
+        // getmetatable
+        4 => {
+            let v = vm.some_arg(c, 1)?
+            let shown = vm.meta_of(v, vm.names.metatable)
+            if !(shown is .Nil) { return vm.ret(c, shown) }
+            let m = match v { .Table(t) => vm.heap.tables[t.to_u64()].meta, .Str(_) => vm.string_meta, _ => NONE }
+            vm.ret(c, if m == NONE { .Nil } else { .Table(m) })
+        },
+        // ipairs
+        5 => {
+            let t = vm.table_arg(c, 1)?
+            vm.stack[c.at] = vm.inext
+            vm.stack[c.at + 1] = .Table(t)
+            vm.stack[c.at + 2] = .Num(0.0)
+            .Ret(3)
+        },
+        // load
+        6 => {
+            if !(vm.arg(c, 1) is .Func(_)) { fail vm.wrong_type(c, 1, "function") }
+            if vm.arg(c, 2) is .Nil { vm.stack[c.at + 2] = .Nil } else { let _ = vm.str_arg(c, 2)? }
+            let f = vm.push_job(.Load, c, Job {}, 0)?
+            vm.after_first(vm.load_step(f, .Nil)?)
+        },
+        // loadstring
+        7 => {
+            let s = vm.str_arg(c, 1)?
+            let name = if vm.arg(c, 2) is .Nil { s } else { vm.str_arg(c, 2)? }
+            let src = vm.heap.bytes_owned(s)
+            vm.heap.temp(src.len())?
+            let done: Option<Did> = try { .Some(vm.load_text(c, src, name)?) } catch { Raise {} => .None }
+            vm.heap.untemp(src.len())
+            let .Some(did) = done else { fail Raise {} }
+            did
+        },
+        8 => vm.next_entry(c)?,
+        // pairs
+        9 => {
+            let t = vm.table_arg(c, 1)?
+            vm.stack[c.at] = vm.next
+            vm.stack[c.at + 1] = .Table(t)
+            vm.stack[c.at + 2] = .Nil
+            .Ret(3)
+        },
+        // pcall
+        10 => {
+            let _ = vm.some_arg(c, 1)?
+            vm.wait(Frame { kind: .Pcall, base: c.at.to_u32(), at: c.at.to_u32(), want: c.want })?
+            .Call(Args { at: c.at + 1, n: c.n - 1, want: 0 })
+        },
+        // rawequal
+        11 => {
+            let a = vm.some_arg(c, 1)?
+            let b = vm.some_arg(c, 2)?
+            vm.ret(c, .Bool(same(a, b)))
+        },
+        // rawget
+        12 => {
+            let t = vm.table_arg(c, 1)?
+            let k = vm.some_arg(c, 2)?
+            vm.ret(c, vm.heap.get(t, k))
+        },
+        // rawset
+        13 => {
+            let t = vm.table_arg(c, 1)?
+            let k = vm.some_arg(c, 2)?
+            let v = vm.some_arg(c, 3)?
+            vm.writable(t)?
+            vm.heap.set(t, k, v)?
+            vm.ret(c, .Table(t))
+        },
+        // select
+        14 => {
+            if vm.arg(c, 1) is .Str(s) && vm.heap.bytes(s).eq("#") { return vm.ret(c, .Num((c.n - 1).to_f64())) }
+            let i = vm.int_arg(c, 1)?
+            let n = c.n.to_i64()
+            if i < 0 { i = n.saturating_add(i) } else if i > n { i = n }
+            if i < 1 { fail vm.bad_arg(c, 1, "index out of range") }
+            let from = i.to_u64() + 1
+            let count = c.n + 1 - from
+            for j in 0..count { vm.stack[c.at + j] = vm.stack[c.at + from + j] }
+            .Ret(count)
+        },
+        // setmetatable
+        15 => {
+            let t = vm.table_arg(c, 1)?
+            let m = vm.arg(c, 2)
+            let ok = c.n >= 2 && (m is .Nil || m is .Table(_))
+            if !ok { fail vm.bad_arg(c, 2, "nil or table expected") }
+            if !(vm.meta_of(.Table(t), vm.names.metatable) is .Nil) { fail vm.heap.fail("cannot change a protected metatable") }
+            vm.writable(t)?
+            vm.heap.tables[t.to_u64()].meta = if m is .Table(x) { x } else { NONE }
+            vm.ret(c, .Table(t))
+        },
+        // tonumber
+        16 => {
+            let base = vm.opt_int(c, 2, 10)?
+            if base == 10 {
+                let v = vm.some_arg(c, 1)?
+                return vm.ret(c, if vm.heap.number(v) is .Some(x) { .Num(x) } else { .Nil })
+            }
+            let s = vm.str_arg(c, 1)?
+            if base < 2 || base > 36 { fail vm.bad_arg(c, 2, "base out of range") }
+            vm.ret(c, if parse_base(vm.heap.bytes(s), base.to_u64()) is .Some(x) { .Num(x) } else { .Nil })
+        },
+        // tostring
+        17 => {
+            let v = vm.some_arg(c, 1)?
+            let f = vm.meta_of(v, vm.names.tostring)
+            if f is .Nil { return vm.ret(c, vm.show(v)?) }
+            vm.wait(Frame { kind: .Text, base: c.at.to_u32(), at: c.at.to_u32(), want: c.want })?
+            vm.stack[c.at + 2] = f
+            vm.stack[c.at + 3] = v
+            .Call(Args { at: c.at + 2, n: 1, want: 2 })
+        },
+        // type
+        18 => {
+            let name = type_name(vm.some_arg(c, 1)?)
+            vm.ret(c, .Str(vm.heap.intern(name)))
+        },
+        // unpack
+        19 => {
+            let t = vm.table_arg(c, 1)?
+            let i = vm.opt_int(c, 2, 1)?.to_i32().to_i64()
+            let e = if vm.arg(c, 3) is .Nil { vm.heap.length(t).to_i64() } else { vm.int_arg(c, 3)?.to_i32().to_i64() }
+            if i > e { return .Ret(0) }
+            // The reference has 32-bit ints here, so a difference past 2^31-1 wraps.
+            let n = (e - i).to_i32().to_i64()
+            if n < 0 || n >= MAX_UNPACK { fail vm.heap.fail("too many results to unpack") }
+            vm.room(c.at + n.to_u64() + 1)?
+            vm.heap.work(n.to_u64() / 4)
+            for j in 0..n.to_u64() + 1 { vm.stack[c.at + j] = vm.heap.get_num(t, (i + j.to_i64()).to_f64()) }
+            .Ret(n.to_u64() + 1)
+        },
+        // xpcall
+        20 => {
+            let _ = vm.some_arg(c, 2)?
+            let f = vm.arg(c, 1)
+            vm.stack[c.at] = vm.arg(c, 2)
+            vm.stack[c.at + 1] = f
+            vm.wait(Frame { kind: .Xpcall, base: c.at.to_u32(), at: c.at.to_u32(), want: c.want })?
+            .Call(Args { at: c.at + 1, n: 0, want: 0 })
+        },
+        // __redis__err__handler
+        _ => {
+            let v = vm.arg(c, 1)
+            if v is .Table(_) { return vm.ret(c, v) }
+            let text = vm.show(v)?
+            let .Str(text_id) = text else { return vm.ret(c, text) }
+            let out: Vec<u8> = b"ERR ".to_vec()
+            out.push_bytes(vm.heap.bytes(text_id))
+            let t = vm.heap.table(0, 0)?
+            vm.heap.set_str(t, "err", vm.heap.str_move(move out)?)?
+            vm.ret(c, .Table(t))
+        },
+    }
+}
+
+const MAX_UNPACK: i64 = 7_999
+
+fn Vm.writable(mut vm: Vm, t: u32) fails { Raise } {
+    if vm.heap.tables[t.to_u64()].readonly { fail vm.heap.fail_plain("Attempt to modify a readonly table") }
+}
+
+/// A value as `tostring` shows it. Redis doesn't show addresses.
+pub fn Vm.show(mut vm: Vm, v: Value) -> Value fails { Raise } {
+    match v {
+        .Str(_) => v,
+        .Num(x) => {
+            let out: Vec<u8> = []
+            push_number(mut out, x)
+            vm.heap.str_move(move out)?
+        },
+        .Nil => .Str(vm.heap.intern("nil")),
+        .Bool(b) => .Str(vm.heap.intern(if b { "true" } else { "false" })),
+        _ => {
+            let kind = type_name(v)
+            .Str(vm.heap.intern("$kind: <opaque>"))
+        },
+    }
+}
+
+/// A whole number in another base, as `strtoul` reads it.
+fn parse_base(s: [u8], base: u64) -> Option<f64> {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && is_space(s[i]) { i += 1 }
+    let neg = i < n && s[i] == '-'
+    if i < n && (s[i] == '-' || s[i] == '+') { i += 1 }
+    if base == 16 && i + 2 < n && s[i] == '0' && (s[i + 1] | 32) == 'x' { i += 2 }
+    let v: u64 = 0
+    let any = false
+    let over = false
+    while i < n {
+        let ch = s[i]
+        let l = ch | 32
+        let d: u64 = if is_num(ch) { (ch - '0').to_u64() } else if l >= 'a' && l <= 'z' { (l - 'a').to_u64() + 10 } else { 99 }
+        if d >= base { break }
+        let next = v.wrapping_mul(base).wrapping_add(d)
+        if v.mul_hi(base) != 0 || next < d { over = true }
+        v = next
+        any = true
+        i += 1
+    }
+    while i < n && is_space(s[i]) { i += 1 }
+    if !any || i < n { return .None }
+    if over { v = std.u64.MAX } else if neg { v = v.wrapping_neg() }
+    .Some(v.to_f64())
+}
+
+fn Vm.coroutine_native(mut vm: Vm, id: u32, c: Args) -> Did fails { Raise } {
+    match id {
+        // create, wrap
+        0 | 4 => {
+            let f = vm.arg(c, 1)
+            let lua = if f is .Func(x) { vm.heap.funcs[x.to_u64()].native == NONE } else { false }
+            if !lua { fail vm.bad_arg(c, 1, "Lua function expected") }
+            let t = vm.new_thread(f)?
+            if id == 0 { return vm.ret(c, t) }
+            vm.ret(c, .Func(vm.heap.native(NAT_WRAPPED, t)?))
+        },
+        // resume
+        1 => {
+            let .Thread(t) = vm.arg(c, 1) else { fail vm.bad_arg(c, 1, "coroutine expected") }
+            vm.resume(t, c, c.at + 2, .Resume)?
+        },
+        // running
+        2 => vm.ret(c, if vm.current == MAIN { .Nil } else { .Thread(vm.current) }),
+        // status
+        3 => {
+            let .Thread(t) = vm.arg(c, 1) else { fail vm.bad_arg(c, 1, "coroutine expected") }
+            let name = match vm.threads[t.to_u64()].status {
+                .Suspended => "suspended",
+                .Running => "running",
+                .Normal => "normal",
+                .Dead => "dead",
+            }
+            vm.ret(c, .Str(vm.heap.intern(name)))
+        },
+        _ => vm.yield_values(c)?,
+    }
+}

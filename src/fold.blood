@@ -250,7 +250,7 @@ priv fn score_width(bits: u64) -> u8 {
 }
 
 /// The score that `v` stands for.
-priv fn read_score(v: [u8]) -> f64 {
+pub fn folded_score_of(v: [u8]) -> f64 {
     if v.len() == 8 { return f64.from_bits(std.bytes.load_u64_le(v, 0)) }
     read_int(v, 0, v.len().to_u8()).to_f64()
 }
@@ -321,7 +321,7 @@ priv fn read_zset(mut z: ZSet, b: [u8]) {
     let at: u64 = 2
     while at < b.len() {
         let (member, v, next) = pair(b, at)
-        let score = read_score(v)
+        let score = folded_score_of(v)
         z.scores.add_new(member, pulse.cmd_zset.score_bytes(score))
         z.order.insert(score, member)
         at = next
@@ -405,7 +405,7 @@ pub fn Db.folded_get(db: Db, i: u64, field: [u8]) -> Option<[u8]> from { db } {
 
 /// The score of `member` in the folded sorted set of entry `i`.
 pub fn Db.folded_score(db: Db, i: u64, member: [u8]) -> Option<f64> {
-    .Some(read_score(db.folded_get(i, member) ?? return .None))
+    .Some(folded_score_of(db.folded_get(i, member) ?? return .None))
 }
 
 /// Whether the folded set of entry `i` has `member`.

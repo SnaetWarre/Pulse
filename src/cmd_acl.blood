@@ -19,7 +19,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_ACL_LOG => show_log(mut ctx, ses, p, buf, mut out),
         pulse.table.C_ACL_SAVE | pulse.table.C_ACL_LOAD => {
             if (ctx.config_get(b"aclfile") ?? "").len == 0 { return .Some(pulse.cmd.fail_with(mut out, "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration.")) }
-            pulse.files.wish(mut ctx, if id == pulse.table.C_ACL_SAVE { .SaveUsers } else { .LoadUsers }, mut out)
+            pulse.files.wish(mut ctx, id, if id == pulse.table.C_ACL_SAVE { .SaveUsers } else { .LoadUsers }, mut out)
             .Continue
         },
         pulse.table.C_ACL_HELP => pulse.cmd.reply_lines(mut out, HELP),
@@ -103,8 +103,8 @@ fn note(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, why: pulse.acl.Reason, o
     ctx.users.refused[match why { .Command => 0u64, .Key => 1, .Channel => 2, .Auth => 3 }] += 1
     trim_log(mut ctx)
     if ctx.config_u64(b"acllog-max-len") == 0 { return }
-    let context = if ses.multi || ses.in_exec { "multi" } else { "toplevel" }
-    ctx.note(ses, false)
+    let context = if ses.script { "lua" } else if ses.multi || ses.in_exec { "multi" } else { "toplevel" }
+    if !ses.script { ctx.note(ses, false) }
     let line = std.bytes.Bytes.new()
     pulse.cmd_conn.client_line(mut line, ctx, ses.slot)
     line.truncate(line.len() - 1)
@@ -150,10 +150,10 @@ fn show_log(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
         pulse.resp.map(mut out, ses.resp, 10)
         pulse.resp.bulk(mut out, "count")
         pulse.resp.integer(mut out, e.count.to_i64())
-        for (name, value) in [("reason", match e.why { .Command => "command", .Key => "key", .Channel => "channel", .Auth => "auth" }), ("context", e.context)] {
-            pulse.resp.bulk_str(mut out, name)
-            pulse.resp.bulk_str(mut out, value)
-        }
+        pulse.resp.bulk(mut out, "reason")
+        pulse.resp.bulk_str(mut out, match e.why { .Command => "command", .Key => "key", .Channel => "channel", .Auth => "auth" })
+        pulse.resp.bulk(mut out, "context")
+        pulse.resp.bulk_str(mut out, e.context)
         pulse.resp.bulk(mut out, "object")
         pulse.resp.bulk(mut out, e.object.view_of())
         pulse.resp.bulk(mut out, "username")

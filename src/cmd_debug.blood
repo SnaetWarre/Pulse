@@ -1,7 +1,7 @@
 /// DEBUG, MODULE, MONITOR and the like.
 namespace pulse.cmd_debug
 
-const DEBUG_HELP: [str; 36] = [
+const DEBUG_HELP: [str; 49] = [
     "DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
     "CHANGE-REPL-ID",
     "    Change the replication IDs of the instance.",
@@ -22,6 +22,19 @@ const DEBUG_HELP: [str; 36] = [
     "    Reply with a test value of the specified type. <type> can be: string,",
     "    integer, double, bignum, null, array, set, map, attrib, push, verbatim,",
     "    true, false.",
+    "RELOAD [option ...]",
+    "    Save the RDB on disk and reload it back to memory. Valid <option> values:",
+    "    * MERGE: conflicting keys will be loaded from RDB.",
+    "    * NOFLUSH: the existing database will not be removed before load, but",
+    "      conflicting keys will generate an exception and kill the server.",
+    "    * NOSAVE: the database will be loaded from an existing RDB file.",
+    "    Examples:",
+    "    * DEBUG RELOAD: verify that the server is able to persist, flush and reload",
+    "      the database.",
+    "    * DEBUG RELOAD NOSAVE: replace the current database with the contents of an",
+    "      existing RDB file.",
+    "    * DEBUG RELOAD NOSAVE NOFLUSH MERGE: add the contents of an existing RDB",
+    "      file to the database.",
     "SET-ACTIVE-EXPIRE <0|1>",
     "    Setting it to 0 disables expiring keys (and hash-fields) in background ",
     "    when they are not accessed (otherwise the Redis behavior). Setting it",
@@ -127,7 +140,7 @@ pub fn show(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
     let us = (ctx.now_us % 1_000_000).to_u64()
     let unit: u64 = 100_000
     while unit > 0 { b.push_byte('0' + (us / unit % 10).to_u8()); unit /= 10 }
-    b.push_str(" [${ses.db} ${ctx.clients[ses.slot].addr}]")
+    b.push_str(" [${ses.db} ${if ses.script { "lua" } else { ctx.clients[ses.slot].addr.clone() }}]")
     let hidden = pulse.stats.secrets(id, p, buf)
     for i in 0..p.argc() {
         b.push_byte(' ')
@@ -165,6 +178,8 @@ fn debug(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     } else if argc == 3 && pulse.cmd.name_is(sub, "QUICKLIST-PACKED-THRESHOLD") {
         let size = pulse.config.parse_memory_bytes(p.arg(buf, 2)) ?? std.u64.MAX
         if size >= 4_294_967_296 { return .Some(pulse.cmd.fail_with(mut out, "ERR argument must be a memory value bigger than 1 and smaller than 4gb")) }
+    } else if pulse.cmd.name_is(sub, "RELOAD") {
+        return .Some(pulse.cmd_save.reload(mut ctx, ses, p, buf, mut out))
     } else if argc >= 3 && argc <= 5 && pulse.cmd.name_is(sub, "POPULATE") {
         return .Some(populate(mut ctx, p, buf, now, mut out))
     } else if argc == 3 && pulse.cmd.name_is(sub, "PROTOCOL") {

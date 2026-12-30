@@ -1,0 +1,69 @@
+namespace pulse.lua
+
+priv fn finish(mut vm: Vm, src: [u8], stress: bool) -> Value fails { Raise } {
+    vm.gc_stress = stress
+    let f = vm.load(src, "user_script")?
+    vm.start(f, [])?
+    let result: Value = .Nil
+    let failed = false
+    let steps: u64 = 0
+    loop {
+        match vm.run() {
+            .Done(n) => {
+                result = if n == 0 { .Nil } else { vm.stack[0] }
+                break
+            },
+            .Tick => {
+                steps += 1
+                if steps > 100_000 { break }
+            },
+            .Failed => {
+                failed = true
+                break
+            },
+            .Host { .. } => {
+                failed = true
+                break
+            },
+        }
+    }
+    vm.stop()
+    if failed { return .Nil }
+    result
+}
+
+test "gc stress keeps captured cells and callback values alive" {
+    let vm = Vm.new(7)?
+    let v = finish(mut vm,
+        b"local t={x=1} local function f() return t end local s=string.gsub('ab','%a',function(c) collectgarbage('collect') return c..'x' end) local a={3,1,2} table.sort(a,function(x,y) collectgarbage('collect') return x<y end) return t.x .. #s .. a[1] .. a[3]",
+        true)?
+    match v {
+        .Str(s) => assert vm.heap.bytes(s).eq("1413"),
+        _ => assert false,
+    }
+}
+
+test "compiler charges memory and stops at its step limit" {
+    let vm = Vm.new(9)?
+    let before = vm.heap.used
+    let src: Vec<u8> = []
+    for _ in 0..400_000 { src.push_bytes(b"do end ") }
+    let failed = try { let _ = vm.load(src, "big")?; false } catch { Raise {} => true }
+    assert failed
+    assert vm.heap.err is .Str(e) && vm.heap.bytes(e).eq("not enough memory")
+    assert vm.heap.used < before + 1024
+    vm.stop()
+}
+
+test "nested table.sort reaches C stack overflow without copies" {
+    let vm = Vm.new(11)?
+    let before = vm.heap.used
+    let v = finish(mut vm,
+        b"local t={3,2,1} local d=0 local function c(a,b) d=d+1 if d<250 then table.sort(t,c) end return a<b end local ok,e=pcall(table.sort,t,c) return tostring(e)",
+        false)?
+    match v {
+        .Str(s) => assert vm.heap.bytes(s).eq("C stack overflow"),
+        _ => assert false,
+    }
+    assert vm.heap.used < before + 100_000
+}
