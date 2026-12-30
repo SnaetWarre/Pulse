@@ -135,3 +135,17 @@ test "CONFIG REWRITE" {
     assert after("client-output-buffer-limit pubsub 1 2 3\n$rest$users", ["client-output-buffer-limit", "normal 1024 0 0 slave 268435456 67108864 60 pubsub 1 2 3"])
         == "client-output-buffer-limit normal 1kb 0 0\n$rest${users}client-output-buffer-limit pubsub 1 2 3\n$save"
 }
+
+test "options: the words of a setting in one piece" {
+    provide { std.sys.SystemFs } {
+        for line in ["replicaof \"127.0.0.1 7000\"", "replicaof 127.0.0.1 7000"] {
+            let s = pulse.config.Start {}
+            pulse.config.read_lines(std.bytes.of_str(line), mut s, 0)?
+            let set = ""
+            for (k, v) in s.values { if k == "replicaof" { set = v.clone() } }
+            assert set == "127.0.0.1 7000"
+        }
+        let s = pulse.config.Start {}
+        assert try { pulse.config.read_lines(b"replicaof \"127.0.0.1 7000 x\"", mut s, 0)?; false } catch { _ => true }
+    }
+}

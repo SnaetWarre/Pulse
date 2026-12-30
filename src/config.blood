@@ -730,6 +730,12 @@ fn take(mut s: Start, w: Vec<Vec<u8>>) -> Option<str> {
     let replica = name == "replicaof" || name == "slaveof"
     let n: u64 = if replica { 3 } else { 2 }
     if name == "oom-score-adj-values" { n = 4 }
+    if n > 2 && w.len() == 2 {
+        // `--replicaof "host port"`: Redis also takes the words in one piece.
+        let parts: Vec<Vec<u8>> = [w[0].clone()]
+        for part in words(w[1]) ?? [] { parts.push(part.clone()) }
+        if parts.len() > 2 { return take(mut s, parts) }
+    }
     if w.len() != n && !listed(SEVERAL, key) || w.len() < 2 { return .Some("wrong number of arguments") }
     let b = std.bytes.Bytes.new()
     for i in 1..w.len() {
