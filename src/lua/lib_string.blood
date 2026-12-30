@@ -477,7 +477,8 @@ fn Vm.string_format(mut vm: Vm, c: Args, f: u32) -> Did fails { Raise } {
                 put_padded(mut out, sp, sign_of(v < 0, sp), digits, sp.zero && sp.prec < 0)
             },
             'o' | 'u' | 'x' | 'X' => {
-                let v = to_u64_c(vm.num_arg(c, next)?)
+                let x = vm.num_arg(c, next)?
+                let v = if x != x { 0x8000_0000_0000_0000 } else { to_u64_c(x) }
                 let base: u64 = if kind == 'o' { 8 } else if kind == 'u' { 10 } else { 16 }
                 let digits = int_digits(v, base, kind == 'X', sp.prec)
                 let prefix = ""

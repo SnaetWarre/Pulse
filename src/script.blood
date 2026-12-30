@@ -274,7 +274,7 @@ fn begin(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut e: Engine, flags: u
     e.vm.clock = (ctx.process.main.user + ctx.process.main.sys).to_f64() / 1_000_000.0
     e.run.cpu_base = e.vm.clock
     e.run.began_ns = std.perf.now_ns()
-    e.vm.heap.fuel = pulse.lua.SLICE
+    e.vm.heap.fuel = if e.vm.gc_stress { 200 } else { pulse.lua.SLICE }
 }
 
 /// Whether there is no room for the data that a script with these flags may add.

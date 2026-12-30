@@ -434,11 +434,12 @@ pub fn Vm.collect(mut vm: Vm) {
 /// Runs until the script is done or needs the server.
 pub fn Vm.run(mut vm: Vm) -> Exit {
     // The host may have used it up.
-    if vm.heap.fuel <= 0 { vm.heap.fuel = SLICE; return .Tick }
+    let slice = if vm.gc_stress { 200 } else { SLICE }
+    if vm.heap.fuel <= 0 { vm.heap.fuel = slice; return .Tick }
     loop {
         let r: Option<Exit> = try { .Some(vm.exec()?) } catch { Raise {} => .None }
         if r is .Some(e) {
-            if e is .Tick { vm.heap.fuel = SLICE }
+            if e is .Tick { vm.heap.fuel = slice }
             return e
         }
         if vm.unwind() is .Some(e) { return e }

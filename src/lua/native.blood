@@ -187,7 +187,6 @@ pub fn to_i32_c(x: f64) -> i32 {
 
 /// A number as C's cast to unsigned 64 bits does on x86-64.
 pub fn to_u64_c(x: f64) -> u64 {
-    if x != x { return 0x8000_0000_0000_0000 }
     let half: f64 = 9223372036854775808.0
     if !(x < half) {
         let y = x - half

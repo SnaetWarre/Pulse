@@ -70,7 +70,7 @@ fn run_library(mut ctx: pulse.ctx.Ctx, mut e: Engine, code: [u8]) -> Option<Vec<
     let from = std.perf.now_ns()
     e.found = []
     e.vm.globals = e.load_globals
-    e.vm.heap.fuel = pulse.lua.SLICE
+    e.vm.heap.fuel = if e.vm.gc_stress { 200 } else { pulse.lua.SLICE }
     let ready = try {
         let f = e.vm.load(code, "user_function")?
         e.vm.start(f, [])?
