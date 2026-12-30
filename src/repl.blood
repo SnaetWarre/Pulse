@@ -1582,6 +1582,7 @@ fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbo
         let state = ctx.repl.link.state
         if state == 2 {
             let line = take_line(mut inbox) ?? return Feed { keep: true, inbox: move inbox }
+            if line.len() == 0 { continue }
             if !link_handshake_line(mut ctx, now, line.view_of()) { return Feed { keep: false, inbox: move inbox } }
             continue
         }
@@ -1593,6 +1594,7 @@ fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbo
                 let end = if nl > 0 && data[nl - 1] == '\r' { nl - 1 } else { nl }
                 let line = data[0..end].to_vec()
                 inbox.consume(nl + 1)
+                if line.len() == 0 { continue }
                 if line.len() < 2 || line[0] != '$' { return Feed { keep: link_failed(mut ctx, now, 1000), inbox: move inbox } }
                 if line.len() > 5 && pulse.ctx.eq_ci(line[1..5], "EOF:") {
                     let marker = line[5..line.len()].to_vec()
