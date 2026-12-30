@@ -260,7 +260,7 @@ fn forget(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs, pulse.process.Sys } {
 }
 
 fn count_commands(bytes: [u8]) -> u64 {
-    let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
+    let parser = pulse.resp.Parser { max_bulk: 4_294_967_295, max_args: 4_294_967_295 }
     let n: u64 = 0
     loop {
         match parser.next(bytes) {

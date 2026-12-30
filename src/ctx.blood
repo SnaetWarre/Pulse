@@ -41,6 +41,16 @@ pub struct Wait {
     keys: Vec<Vec<u8>> = []
 }
 
+/// Values at least this long are sent from where they are stored in pieces.
+pub const STREAM_MIN: u64 = 1_048_576
+
+/// A large GET reply that the server sends in pieces after the command returns.
+@derive(Copy)
+pub struct StreamStart {
+    pub watch: u32
+    pub len: u64
+}
+
 /// A client in a list. The list is in order of `sid`, and the client may be gone from `slot`.
 @derive(Copy)
 pub struct Who {
@@ -121,6 +131,8 @@ pub struct Client {
     /// Absolute journal position of this client's last write, and the replication offset it maps to.
     pub woff_journal: u64 = 0
     pub woff_repl: i64 = 0
+    /// The stream id while this client is sending a large GET reply, else -1.
+    pub stream_watch: i64 = -1
 }
 
 pub const NO_COMMAND: u64 = 0xffff_ffff
@@ -289,6 +301,8 @@ pub struct Session {
     pub multi_writes: bool = false
     /// Whether a queued command may need more memory.
     pub multi_grows: bool = false
+    /// A queued command went over the query limit, so the server closes this client.
+    pub cut_next: bool = false
     pub in_exec: bool = false
     /// It stands for a script of that client. Then `in_exec` is true as well.
     pub script: bool = false
@@ -472,6 +486,14 @@ pub struct Ctx {
     pub repl: pulse.repl.State = pulse.repl.State {}
     /// The outgoing TLS client of the master link, when tls-replication is on.
     pub link_tls: Option<pulse.tls.Client> = .None
+    /// Set by GET when it starts a large reply that the server sends in pieces.
+    pub stream: Option<StreamStart> = .None
+    /// Clients whose large reply is still being sent.
+    pub stream_slots: Vec<u64> = []
+    /// A captured SET is running, so its request bytes must not be copied into the journal.
+    pub capture_journal: bool = false
+    /// A log write failed while replies had to wait for the log. The loop stops before sending them.
+    pub io_failed: bool = false
     /// Next vset-uid handed to a newly created vector set.
     pub next_vset_uid: u64 = 0
 }
@@ -735,9 +757,29 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
     if active { ctx.clients[i].active_ms = ctx.now_ms }
 }
 
+/// Remembers that the client in `slot` is sending a large GET reply through `watch`.
+pub fn Ctx.start_stream(mut ctx: Ctx, slot: u64, watch: u32) {
+    ctx.clients[slot].stream_watch = watch.to_i64()
+    ctx.stream_slots.push(slot)
+}
+
+/// Ends the large GET reply of the client in `slot`, if it has one.
+pub fn Ctx.end_stream(mut ctx: Ctx, slot: u64) {
+    let w = ctx.clients[slot].stream_watch
+    if w < 0i64 { return }
+    ctx.clients[slot].stream_watch = -1
+    pulse.db.Db.close_stream(mut ctx.db, w.to_u32())
+    let i: u64 = 0
+    while i < ctx.stream_slots.len() {
+        if ctx.stream_slots[i] == slot { let _ = ctx.stream_slots.try_remove(i); break }
+        i += 1u64
+    }
+}
+
 /// Removes the client in `slot` from every registry, unless `sid` has left it already.
 pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     if sid == 0 || ctx.clients[slot].id != sid { return }
+    ctx.end_stream(slot)
     ctx.remove_watches(slot)
     ctx.remove_blocked(slot)
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }

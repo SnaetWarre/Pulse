@@ -59,7 +59,7 @@ pub fn falls_behind(mut ctx: pulse.ctx.Ctx, slot: u64, monitor: bool, waiting: u
     let b = if ctx.is_subscriber(slot) { ctx.bounds.subscriber } else { ctx.bounds.normal }
     let hard = if monitor && b.hard == 0 { MONITOR_BEHIND } else { b.hard }
     if b.soft > 0 && waiting > b.soft { ctx.bounds.crowded = true }
-    if hard == 0 || waiting <= hard { return false }
+    if hard == 0 || waiting < hard { return false }
     ctx.bounds.cut_output += 1
     true
 }

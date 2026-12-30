@@ -595,6 +595,12 @@ priv fn do_feed_and_pump(
         if !drained { ctx.tls.conns[slot].fatal = true; return .Failed }
         if r > 0 {
             let n = r.to_u64()
+            if added.saturating_add(n) > max_plain {
+                let take = max_plain - added
+                inbox.push_bytes(buf[0..take])
+                ctx.tls.conns[slot].fatal = true
+                return .Failed
+            }
             inbox.push_bytes(buf[0..n])
             added += n
         } else if r == 0 {

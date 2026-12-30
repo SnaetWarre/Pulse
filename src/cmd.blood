@@ -7,6 +7,8 @@ pub enum Action {
     Continue
     /// Send what is in `out`, then close the connection (QUIT, or an HTTP request).
     Close
+    /// The command wrote the header of a large GET reply, and the server sends its value in pieces.
+    Stream
 }
 
 pub fn name_is(name: [u8], lit: str) -> bool {
@@ -224,7 +226,7 @@ pub fn journal_end(mut ctx: pulse.ctx.Ctx, mark: Option<u64>) {
     if ctx.db.journaling && !ctx.replay && at >= ctx.db.journal_base && at < end {
         let all = ctx.db.journal.view_of()
         let tail = all[(at - ctx.db.journal_base)..all.len()]
-        let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
+        let parser = pulse.resp.Parser { max_bulk: 4_294_967_295, max_args: 4_294_967_295 }
         let wrap_at: u64 = 0
         let count: u64 = 0
         loop {
@@ -272,10 +274,12 @@ fn finish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
     if ctx.prop_default || ctx.has_override {
         if ctx.db.journaling && !ctx.replay {
             ctx.db.journal_here()
-            if ctx.has_override {
-                ctx.db.journal.push_bytes(ctx.override.view_of())
-            } else {
-                journal_raw(mut ctx.db, p, buf)
+            if !ctx.capture_journal {
+                if ctx.has_override {
+                    ctx.db.journal.push_bytes(ctx.override.view_of())
+                } else {
+                    journal_raw(mut ctx.db, p, buf)
+                }
             }
         }
         if ctx.has_override {
@@ -528,6 +532,15 @@ pub fn is_confirmation(p: pulse.resp.Parser, buf: [u8]) -> bool { confirms(resol
 fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, top: u64) -> Option<u64> {
     let argc = p.argc()
     let id = top
+    if ses.multi && ses.traffic.queued > 0u64 && top != pulse.table.C_MULTI && top != pulse.table.C_EXEC
+        && top != pulse.table.C_DISCARD && top != pulse.table.C_WATCH {
+        let adding: u64 = 0
+        for i in 0..argc { adding = adding.saturating_add(p.arg(buf, i).len()) }
+        if ses.traffic.queued.saturating_add(adding) > ctx.bounds.query {
+            ses.cut_next = true
+            return .None
+        }
+    }
     if pulse.table.SUBS[top] != 0 && argc >= 2 {
         let sub = p.arg(buf, 1)
         let .Some(found) = pulse.table.lookup_sub(top, sub) else {
@@ -595,7 +608,8 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         // After an error EXEC refuses them all anyway.
         if !ses.multi_error {
             ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) })
-            ses.traffic.queued += p.pos.saturating_sub(p.start)
+            // As Redis counts it: the bytes of the arguments, not their wire framing.
+            for i in 0..p.argc() { ses.traffic.queued = ses.traffic.queued.saturating_add(p.arg(buf, i).len()) }
             if writes(id) { ses.multi_writes = true }
             if flags & pulse.table.FLAG_DENYOOM != 0 { ses.multi_grows = true }
         }
@@ -637,6 +651,8 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
             }
             act = timed(mut ctx, mut ses, p, buf, now, mut out, id)
             shown = confirms(id) && !(id == pulse.table.C_RESET && skipped)
+        } else if ses.cut_next {
+            return .Close
         } else if ses.postponed {
             ses.block_args = copy_args(p, buf)
             return .Continue

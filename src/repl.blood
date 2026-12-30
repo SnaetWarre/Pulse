@@ -1207,6 +1207,7 @@ fn start_link_tls(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { pulse.net.Ch
 
 /// Feeds ciphertext to the link's TLS client and decrypts whatever plaintext is ready.
 fn link_tls_transform(mut ctx: pulse.ctx.Ctx, raw: [u8], mut plain: std.bytes.Bytes, now: i64) -> bool needs { pulse.tls.Outgoing } {
+    if raw.len > 0 { ctx.repl.link.last_io_ms = now }
     let taken = std.mem.replace(mut ctx.link_tls, .None)
     let .Some(client) = taken else { return false }
     let c = client
@@ -1246,7 +1247,7 @@ fn link_tls_transform(mut ctx: pulse.ctx.Ctx, raw: [u8], mut plain: std.bytes.By
 }
 
 /// Feeds raw socket bytes already read by the event loop into the link's TLS client.
-pub fn link_tls_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u8], now: i64) -> bool needs { pulse.tls.Outgoing, std.sys.Fs, pulse.process.Sys } {
+pub fn link_tls_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u8], now: i64) -> bool needs { pulse.tls.Outgoing, std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     let plain = std.bytes.Bytes.new()
     if !link_tls_transform(mut ctx, raw, mut plain, now) { return false }
     if plain.len() > 0 { return link_feed(mut ctx, mut ses, plain.view_of(), now) }
@@ -1254,7 +1255,7 @@ pub fn link_tls_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, raw: [u
 }
 
 /// Reads and decrypts whatever the link socket has ready (epoll path).
-pub fn link_tls_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, fd: i32, now: i64) -> bool needs { pulse.net.Channels, pulse.tls.Outgoing, std.sys.Fs, pulse.process.Sys } {
+pub fn link_tls_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, fd: i32, now: i64) -> bool needs { pulse.net.Channels, pulse.tls.Outgoing, std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     let raw = std.bytes.Bytes.with_capacity(16_384)
     let plain = std.bytes.Bytes.new()
     let rounds: u64 = 0
@@ -1754,25 +1755,76 @@ fn drop_subpeers(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs, pulse.pro
     }
 }
 
-fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
+fn finish_rdb(mut ctx: pulse.ctx.Ctx, now: i64) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     if ctx.repl.link.rdb_fd >= 0 { close_file(ctx.repl.link.rdb_fd); ctx.repl.link.rdb_fd = -1 }
     let temp = ctx.repl.link.rdb_temp.clone()
     let use_temp = ctx.repl.link.rdb_use_temp
+    let fresh = ctx.db.shell()
+    let old = std.mem.replace(mut ctx.db, fresh)
+    let old_scripts = std.mem.replace(mut ctx.scripts, pulse.script.Scripts {})
     let ok = if use_temp {
-        rdb_load_file(mut ctx, temp, now, false)
+        try {
+            if pulse.snapshot.load_file(mut ctx, temp, now, false)? is .Some(_) { true } else { false }
+        } catch {
+            std.sys.IoError { .. } => false,
+            pulse.snapshot.Broken { .. } => false,
+        }
     } else {
         let bytes = ctx.repl.link.rdb_mem.view_of().to_vec()
-        rdb_load_bytes(mut ctx, bytes.view_of(), now)
+        try {
+            let _ = pulse.snapshot.load(mut ctx, bytes.view_of(), now, false)?
+            true
+        } catch {
+            pulse.snapshot.Broken { .. } => false,
+        }
     }
     if use_temp {
         if temp.len > 0 { std.sys.Fs.remove(temp) ?? () }
         ctx.repl.link.rdb_temp = ""
     }
     if !ok {
+        let bad = std.mem.replace(mut ctx.db, old)
+        let _ = bad
+        let _ = std.mem.replace(mut ctx.scripts, old_scripts)
         ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
         return link_failed(mut ctx, now, 1000)
     }
+    // The snapshot replaces the old dataset. Its log must start from this data too, atomically,
+    // before any write can be confirmed or counted as saved.
+    if ctx.aof.is_some() {
+        let held = std.mem.take(mut ctx.aof)
+        let .Some(a) = held else {
+            let bad = std.mem.replace(mut ctx.db, old)
+            let _ = bad
+            let _ = std.mem.replace(mut ctx.scripts, old_scripts)
+            ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+            return link_failed(mut ctx, now, 1000)
+        }
+        let failed = false
+        try { a.rewrite(mut ctx)? } catch { std.sys.IoError { .. } => { failed = true } }
+        if failed {
+            std.sys.Fs.remove(pulse.aof.temp_of(a.path)) ?? ()
+            ctx.aof = .Some(a)
+            let bad = std.mem.replace(mut ctx.db, old)
+            let _ = bad
+            let _ = std.mem.replace(mut ctx.scripts, old_scripts)
+            ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+            return link_failed(mut ctx, now, 1000)
+        }
+        ctx.save.log_size = a.end
+        ctx.save.log_base = a.end
+        ctx.aof_path = a.path.clone()
+        ctx.aof = .Some(a)
+    }
+    let killed = old
+    let _ = killed
+    let _ = old_scripts
     ctx.repl.link.rdb_mem = std.bytes.Bytes.new()
+    // A backup based on the old dataset cannot continue over the new one; start it again on the new data.
+    if pulse.backup.in_progress(ctx) {
+        let _ = pulse.backup.abort(mut ctx)
+        let _ = pulse.backup.start(mut ctx)
+    }
     ctx.db.replica = true
     ctx.repl.replid = ctx.repl.link.new_replid.clone()
     ctx.repl.replid2 = zero_replid()
@@ -1796,7 +1848,7 @@ const MASTER_BULK_MAX: u64 = 536_870_912;
 
 fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox: std.bytes.Bytes, now: i64) -> bool {
     let max_request: u64 = if ctx.max_bulk_len > MASTER_BULK_MAX { ctx.max_bulk_len } else { MASTER_BULK_MAX }
-    let parser = std.mem.replace(mut ctx.repl.link.parser, pulse.resp.Parser { max: max_request, max_args: pulse.resp.MAX_ARGS })
+    let parser = std.mem.replace(mut ctx.repl.link.parser, pulse.resp.Parser { max_bulk: max_request, max_args: pulse.resp.MAX_ARGS })
     let sink = std.bytes.Bytes.new()
     let keep = true
     loop {
@@ -1839,7 +1891,7 @@ fn process_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut inbox:
 
 struct Feed { keep: bool, inbox: std.bytes.Bytes }
 
-fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbox: std.bytes.Bytes, now: i64) -> Feed needs { std.sys.Fs, pulse.process.Sys } {
+fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbox: std.bytes.Bytes, now: i64) -> Feed needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     loop {
         let state = ctx.repl.link.state
         if state == 2 {
@@ -1915,9 +1967,10 @@ fn link_feed_inner(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move inbo
     }
 }
 
-pub fn link_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, data: [u8], now: i64) -> bool needs { std.sys.Fs, pulse.process.Sys } {
+pub fn link_feed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, data: [u8], now: i64) -> bool needs { std.sys.Fs, std.os.Libc, pulse.process.Sys } {
     if ctx.repl.link.state == 0 || ctx.repl.link.fd < 0 { return false }
     ctx.repl.net_in += data.len()
+    ctx.repl.link.last_io_ms = now
     let inbox = std.mem.replace(mut ctx.repl.link.inbox, std.bytes.Bytes.new())
     inbox.push_bytes(data)
     let got = link_feed_inner(mut ctx, mut ses, move inbox, now)
@@ -2083,22 +2136,21 @@ pub fn next_wake(ctx: pulse.ctx.Ctx) -> i64 {
         if l.configured && l.state == 0 {
             if out == 0 || l.reconnect_at_ms < out { out = l.reconnect_at_ms }
         }
-        if (l.state == 1 || l.state == 5) && l.fd >= 0 {
+        if l.state == 1 && l.fd >= 0 {
             let due = l.connect_ms + ctx.config_u64(b"repl-timeout").to_i64() * 1000
-            if l.state == 1 {
-                let due2 = if l.next_connect_ms != 0 { l.next_connect_ms } else { l.connect_ms + 50 }
-                let d = if due2 < due { due2 } else { due }
-                if out == 0 || d < out { out = d }
-            } else if out == 0 || due < out {
-                out = due
-            }
+            let due2 = if l.next_connect_ms != 0 { l.next_connect_ms } else { l.connect_ms + 50 }
+            let d = if due2 < due { due2 } else { due }
+            if out == 0 || d < out { out = d }
         }
-        if l.state == 4 {
-            let due = l.last_ack_sent_ms + 1000i64
-            if out == 0 || due < out { out = due }
+        if (l.state == 2 || l.state == 3 || l.state == 4 || l.state == 5) && l.fd >= 0 {
+            if l.state == 4 {
+                let due = l.last_ack_sent_ms + 1000i64
+                if out == 0 || due < out { out = due }
+            }
             let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
             if t > 0 {
-                let due_to = l.last_io_ms + t
+                let base = if l.last_io_ms != 0 { l.last_io_ms } else { l.connect_ms }
+                let due_to = base + t
                 if out == 0 || due_to < out { out = due_to }
             }
         }
@@ -2208,9 +2260,10 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse
         if ctx.repl.link.state == 1 && ctx.repl.link.fd >= 0 {
             poll_connect(mut ctx, now)
         }
-        if ctx.repl.link.state == 5 && ctx.repl.link.fd >= 0 {
+        if ctx.repl.link.state >= 2 && ctx.repl.link.state <= 5 && ctx.repl.link.fd >= 0 {
             let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
-            if t > 0 && ctx.repl.link.connect_ms != 0 && now - ctx.repl.link.connect_ms > t {
+            let base = if ctx.repl.link.last_io_ms != 0 { ctx.repl.link.last_io_ms } else { ctx.repl.link.connect_ms }
+            if t > 0 && base != 0 && now - base > t {
                 link_failed(mut ctx, now, 0)
             }
         }
@@ -2222,10 +2275,6 @@ pub fn tend(mut ctx: pulse.ctx.Ctx) needs { pulse.process.Sys, std.sys.Fs, pulse
             }
             if now >= due {
                 send_ack(mut ctx, ctx.repl.offset)
-            }
-            let t = ctx.config_u64(b"repl-timeout").to_i64() * 1000
-            if t > 0 && ctx.repl.link.last_io_ms != 0 && now - ctx.repl.link.last_io_ms > t {
-                link_failed(mut ctx, now, 0)
             }
         }
     }

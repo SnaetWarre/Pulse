@@ -168,7 +168,7 @@ pub fn io_reason(kind: std.sys.IoKind) -> str {
                 5 => "Input/output error",
                 13 => "Permission denied",
                 20 => "Not a directory",
-                27 => "File too large",
+                27 => "No space left on device",
                 28 => "No space left on device",
                 30 => "Read-only file system",
                 122 => "Disk quota exceeded",

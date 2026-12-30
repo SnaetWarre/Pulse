@@ -88,7 +88,7 @@ struct Entry {
     /// The `KEY_` bits.
     flags: u8 = 0
     blob: Vec<u8>
-    /// Position in the pool of `kind`, unused for a string.
+    /// Position in the pool of `kind`. For a string, `pin + 1` while a stream holds its value in a pin.
     id: u32 = 0
     /// `Db.clock` when a command last used the key. Under an LFU policy: minutes in the high 24
     /// bits and an access counter in the low 8.
@@ -207,6 +207,14 @@ fn first_step(kind: Kind) -> u64 {
 /// The step of a size: 0 for nothing, else one more than the power of two below it.
 @inline(always)
 fn step_of(n: u64) -> u8 { (64 - n.leading_zeros()).to_u8() }
+
+/// A reply that is sending a string value in pieces. It holds a pin with the value itself, so
+/// no key or database operation can change what it sends.
+pub struct StreamWatch {
+    pin: Option<u32> = .None
+    klen: u64 = 0
+    active: bool = false
+}
 
 pub struct Db {
     /// Which database is currently loaded in the fields below.
@@ -350,6 +358,16 @@ pub struct Db {
     pub vectors: Pool<pulse.vector.VectorSet> = Pool { at: [] }
     /// Arrays waiting to be freed in steps, after `waste` itself.
     waste_arrays: Vec<pulse.array.Array> = []
+    /// Values kept for large replies that are still being sent after the key changed or went.
+    pins: Vec<Option<Vec<u8>>> = []
+    pin_refs: Vec<u32> = []
+    pin_free: Vec<u32> = []
+    /// Active large GET replies, and free places in `streams`.
+    views: Vec<StreamWatch> = []
+    view_free: Vec<u32> = []
+    /// A large SET has moved its key+value blob into the keyspace and waits to take the buffer.
+    adopt_pending: bool = false
+    adopt_idx: i64 = -1
 }
 
 /// The key holds another kind of value.
@@ -373,6 +391,173 @@ fn copy_bytes(s: [u8]) -> Vec<u8> {
 
 pub fn Db.new(key: std.crypto.SipKey) -> Db {
     Db { key, journal: std.bytes.Bytes.new() }
+}
+
+@inline(always)
+priv fn pin_at(db: Db, i: u64) -> Option<u32> {
+    if db.entries[i].kind == .Str && db.entries[i].id != 0u32 { .Some(db.entries[i].id - 1u32) } else { .None }
+}
+
+/// Length of the key and value that string entry `i` holds, in its pin when it has one.
+@inline(always)
+priv fn string_len(db: Db, i: u64) -> u64 {
+    if db.entries[i].id != 0u32 {
+        let p = (db.entries[i].id - 1u32).to_u64()
+        if db.pins[p] is .Some(pin) { return pin.len() }
+    }
+    db.entries[i].blob.len()
+}
+
+/// Lets go of the pin of string entry `i` and returns the length it had before.
+@cold
+priv fn unlink_pinned(mut db: Db, i: u64) -> u64 {
+    let total = string_len(db, i)
+    let p = db.entries[i].id - 1u32
+    db.entries[i].id = 0u32
+    release_pin(mut db, p)
+    total
+}
+
+/// Updates the accounted memory of string entry `i` after its key buffer changed from `cap`.
+@inline(always)
+priv fn recapped(mut db: Db, i: u64, cap: u64) {
+    let now = db.entries[i].blob.cap()
+    if now != cap { db.held = db.held + pulse.dict.block_size(now) - pulse.dict.block_size(cap) }
+}
+
+/// Registers a large GET reply for `k` and returns its stream id. Its value moves into a pin so
+/// no later command can change or free what it sends.
+pub fn Db.open_stream(mut db: Db, k: [u8]) -> u32 {
+    let klen: u64 = 0
+    let slot: u32 = 0
+    if seek(db, k, hash_of(db, k)) is .Some(i) {
+        klen = db.entries[i].klen.to_u64()
+        if pin_at(db, i) is .Some(p) {
+            slot = p
+            if db.pin_refs[p.to_u64()] < 4_294_967_295u32 { db.pin_refs[p.to_u64()] += 1u32 }
+        } else {
+            let key = copy_bytes(db.entries[i].blob[0..klen])
+            let old_cap = db.entries[i].blob.cap()
+            let old = std.mem.replace(mut db.entries[i].blob, key)
+            slot = pin_new(mut db, move old, 2u32)
+            db.entries[i].id = slot + 1u32
+            db.other = db.other.saturating_add(pulse.dict.block_size(old_cap))
+            recapped(mut db, i, old_cap)
+        }
+    }
+    let w = StreamWatch { pin: .Some(slot), klen, active: true }
+    if db.view_free.try_pop() is .Some(id) {
+        let _ = std.mem.replace(mut db.views[id.to_u64()], move w)
+        return id
+    }
+    db.views.push(move w)
+    (db.views.len() - 1u64).to_u32()
+}
+
+/// Ends a large GET reply and frees its reference to the pinned value.
+pub fn Db.close_stream(mut db: Db, id: u32) {
+    let i = id.to_u64()
+    if i >= db.views.len() || !db.views[i].active { return }
+    if db.views[i].pin is .Some(p) { release_pin(mut db, p) }
+    db.views[i].active = false
+    db.views[i].pin = .None
+    db.view_free.push(id)
+}
+
+priv fn release_pin(mut db: Db, id: u32) {
+    let i = id.to_u64()
+    if i >= db.pin_refs.len() || db.pin_refs[i] == 0 { return }
+    db.pin_refs[i] -= 1
+    if db.pin_refs[i] != 0 { return }
+    let .Some(old) = std.mem.replace(mut db.pins[i], .None) else { return }
+    let cap = old.cap()
+    db.other = db.other.saturating_sub(pulse.dict.block_size(cap))
+    db.pin_free.push(id)
+}
+
+priv fn pin_new(mut db: Db, move blob: Vec<u8>, refs: u32) -> u32 {
+    let id: u32 = if db.pin_free.try_pop() is .Some(free) { free } else {
+        db.pins.push(.None)
+        db.pin_refs.push(0u32)
+        (db.pins.len() - 1u64).to_u32()
+    }
+    db.pins[id.to_u64()] = .Some(move blob)
+    db.pin_refs[id.to_u64()] = refs
+    id
+}
+
+priv fn unlink_pin(mut db: Db, i: u64) {
+    if pin_at(db, i) is .Some(p) {
+        db.entries[i].id = 0u32
+        release_pin(mut db, p)
+    }
+}
+
+@inline(always)
+priv fn unlink_pin_str(mut db: Db, i: u64) {
+    if db.entries[i].id != 0u32 {
+        let p = db.entries[i].id - 1u32
+        db.entries[i].id = 0u32
+        release_pin(mut db, p)
+    }
+}
+
+/// Moves a pinned value back into its entry before an in-place change. The entry is a string.
+priv fn materialize_pin(mut db: Db, i: u64) {
+    if db.entries[i].id != 0u32 {
+        let p = db.entries[i].id - 1u32
+        let .Some(pin_blob) = db.pins[p.to_u64()] else { return }
+        let cap = db.entries[i].blob.cap()
+        let restored = copy_bytes(pin_blob.view_of())
+        db.entries[i].blob = move restored
+        db.entries[i].id = 0u32
+        release_pin(mut db, p)
+        recapped(mut db, i, cap)
+    }
+}
+
+/// Appends up to `max` bytes of stream `id` from `offset` into `out`, and returns how many.
+pub fn Db.stream_piece(mut db: Db, id: u32, offset: u64, max: u64, mut out: std.bytes.Bytes) -> u64 {
+    let si = id.to_u64()
+    if si >= db.views.len() || !db.views[si].active { return 0 }
+    let .Some(p) = db.views[si].pin else { return 0 }
+    let .Some(blob) = db.pins[p.to_u64()] else { return 0 }
+    let view = blob.view_of()
+    let klen = db.views[si].klen
+    let data = view[klen..view.len()]
+    if offset >= data.len() { return 0 }
+    let n = pulse.cmd.least(max, data.len() - offset)
+    out.push_bytes(data[offset..offset + n])
+    n
+}
+
+/// Starts moving an owned `key+value` blob from a captured SET into the keyspace.
+pub fn Db.adopt_begin(mut db: Db) {
+    db.adopt_pending = true
+    db.adopt_idx = -1
+}
+
+/// The entry that took a captured SET's placeholder, or a negative number when none did.
+pub fn Db.adopt_done(db: Db) -> i64 { db.adopt_idx }
+
+/// Clears the adoption state after a command that did not store the blob.
+pub fn Db.adopt_cancel(mut db: Db) {
+    db.adopt_pending = false
+    db.adopt_idx = -1
+}
+
+/// Replaces the placeholder blob with `blob`, which starts with the key.
+pub fn Db.adopt_finish(mut db: Db, move blob: Vec<u8>) {
+    let at = db.adopt_idx
+    db.adopt_idx = -1
+    db.adopt_pending = false
+    if at < 0i64 { return }
+    let i = at.to_u64()
+    if i >= db.entries.len() { return }
+    let old_cap = db.entries[i].blob.cap()
+    let old_len = db.entries[i].blob.len()
+    db.entries[i].blob = move blob
+    resized(mut db, i, old_cap, old_len)
 }
 
 /// Keys held, counting expired ones nothing has removed yet (as Redis's DBSIZE does).
@@ -575,6 +760,9 @@ pub fn Db.drop_found(mut db: Db, f: Found) { remove_at(mut db, f.entry) }
 /// Removes every key of the active database and frees the memory.
 pub fn Db.flush(mut db: Db) {
     let room = table_size(db)
+    if db.pins.len() > 0 {
+        for i in 0..db.entries.len() { if pin_at(db, i) is .Some(_) { unlink_pin(mut db, i) } }
+    }
     let gone = std.mem.replace(mut db.entries, [])
     if !Db.any_keys(db) {
         drop_pools(mut db)
@@ -665,6 +853,15 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
 
 /// Clears every database.
 pub fn Db.flush_all(mut db: Db) {
+    if db.pins.len() > 0 {
+        let orig = db.active
+        for n in 0..db.databases {
+            if n != orig && (n >= db.saved.len() || db.saved[n].entries.len() == 0) { continue }
+            if n != orig { let _ = db.use_db(n) }
+            for i in 0..db.entries.len() { if pin_at(db, i) is .Some(_) { unlink_pin(mut db, i) } }
+        }
+        if db.active != orig { let _ = db.use_db(orig) }
+    }
     let gone = std.mem.take(mut db.saved)
     gone.push(Saved { entries: std.mem.take(mut db.entries) })
     for i in 0..gone.len() {
@@ -751,6 +948,20 @@ priv fn journal_select(mut db: Db) {
     pulse.resp.array(mut db.journal, 2)
     pulse.resp.bulk(mut db.journal, "SELECT")
     pulse.resp.bulk(mut db.journal, n.view_of())
+}
+
+/// Appends a plain `SET key value` for a captured large string, copying it into the journal once.
+pub fn Db.journal_large_set(mut db: Db, key: [u8], value: [u8]) {
+    db.journal_here()
+    db.journal.push_str("*3\r\n$3\r\nSET\r\n$")
+    db.journal.push_u64(key.len())
+    db.journal.push_str("\r\n")
+    db.journal.push_bytes(key)
+    db.journal.push_str("\r\n$")
+    db.journal.push_u64(value.len())
+    db.journal.push_str("\r\n")
+    db.journal.push_bytes(value)
+    db.journal.push_str("\r\n")
 }
 
 /// The absolute end of the shared journal stream.
@@ -852,7 +1063,7 @@ pub fn Db.journal_check(db: Db) -> bool {
 priv fn journal_slice_ok(db: Db, view: [u8], from: u64, to: u64) -> bool {
     let _ = db
     if from > to || to > view.len() { return false }
-    let parser = pulse.resp.Parser { max: 4_294_967_295, max_args: 4_294_967_295 }
+    let parser = pulse.resp.Parser { max_bulk: 4_294_967_295, max_args: 4_294_967_295 }
     let bytes = view[from..to]
     let depth = false
     loop {
@@ -1023,7 +1234,14 @@ priv fn grow(mut db: Db, n: u64, cap: u64) {
 /// Where `sizes` counts the value of `e`.
 @inline(always)
 fn size_place(db: Db, e: Entry) -> u64 {
-    if e.kind == .Str { return step_of(e.blob.len() - e.klen.to_u64()).to_u64() }
+    if e.kind == .Str {
+        let total = e.blob.len()
+        if e.id != 0u32 && (e.id - 1u32).to_u64() < db.pins.len() {
+            let p = (e.id - 1u32).to_u64()
+            if db.pins[p] is .Some(pin) { total = pin.len() }
+        }
+        return step_of(total - e.klen.to_u64()).to_u64()
+    }
     let step = if e.id == FOLDED { step_of(count_of(e.blob.view_of()[e.klen.to_u64()..e.blob.len()])) } else { counted_step(db, e.kind, e.id) }
     first_step(e.kind) + step.to_u64()
 }
@@ -1083,7 +1301,11 @@ priv fn join(k: [u8], v: [u8]) -> Vec<u8> {
 /// Removes entry `i` and its value. The last entry takes its place.
 fn remove_at(mut db: Db, i: u64) {
     let e = detach_at(mut db, i)
-    if e.kind != .Str { release(mut db, e.kind, e.id) }
+    if e.kind == .Str {
+        if e.id != 0u32 { release_pin(mut db, e.id - 1u32) }
+    } else {
+        release(mut db, e.kind, e.id)
+    }
 }
 
 /// Takes entry `i` out of the table. Its value stays in the pool. The last entry takes its place.
@@ -1279,8 +1501,43 @@ fn late(db: Db, i: u64) -> bool { db.entries[i].expire_ms != 0 && db.entries[i].
 /// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
 @inline(always)
 pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
+    if db.adopt_pending {
+        db.adopt_pending = false
+        if db.tell_new { note_set(mut db, k) }
+        set_placeholder(mut db, k, expire_ms)
+        return
+    }
     if db.tell_new { note_set(mut db, k) }
     db.set_changed(k, v, expire_ms)
+}
+
+/// The keyspace side of a SET whose value is already in a buffer that will take its place.
+priv fn set_placeholder(mut db: Db, k: [u8], expire_ms: i64) {
+    let hash = hash_of(db, k)
+    let found = seek(db, k, hash)
+    if found is .Some(old) {
+        if late(db, old) { drop_expired(mut db, k, old); found = .None }
+    }
+    let .Some(i) = found else {
+        let key = copy_bytes(k)
+        add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: key })
+        db.adopt_idx = (db.entries.len() - 1u64).to_i64()
+        return
+    }
+    note_expiry(mut db, i, expire_ms)
+    db.entries[i].flags &= KEY_NO_EVICT
+    let was = db.entries[i].blob.len()
+    if db.entries[i].kind != .Str {
+        replace_collection(mut db, i, k.len())
+        was = db.entries[i].blob.len()
+    } else if db.entries[i].id != 0u32 {
+        was = unlink_pinned(mut db, i)
+    }
+    let cap = db.entries[i].blob.cap()
+    db.entries[i].blob = copy_bytes(k)
+    resized(mut db, i, cap, was)
+    touch(mut db, i)
+    db.adopt_idx = i.to_i64()
 }
 
 @cold
@@ -1305,9 +1562,14 @@ pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     }
     if expire_ms != 0 || db.entries[i].expire_ms != 0 { note_expiry(mut db, i, expire_ms) }
     db.entries[i].flags &= KEY_NO_EVICT
-    if db.entries[i].kind != .Str { replace_collection(mut db, i, k.len()) }
-    let cap = db.entries[i].blob.cap()
     let was = db.entries[i].blob.len()
+    if db.entries[i].kind != .Str {
+        replace_collection(mut db, i, k.len())
+        was = db.entries[i].blob.len()
+    } else if db.entries[i].id != 0u32 {
+        was = unlink_pinned(mut db, i)
+    }
+    let cap = db.entries[i].blob.cap()
     if cap > 64 && cap / 4 > k.len() + v.len() {
         // Give back the memory of a much longer value.
         db.entries[i].blob = join(k, v)
@@ -1348,22 +1610,40 @@ priv fn count_blessed(mut db: Db, expire_ms: i64, more: bool) {
     if more { db.blessed += 1; db.blessed_volatile += volatile } else { db.blessed -= 1; db.blessed_volatile -= volatile }
 }
 
+/// The value of string entry `i`.
+@inline(always)
+fn str_text(db: Db, i: u64) -> [u8] from { db } {
+    let klen = db.entries[i].klen.to_u64()
+    if db.entries[i].id != 0u32 {
+        let p = db.entries[i].id - 1u32
+        let .Some(blob) = db.pins[p.to_u64()] else { return [] }
+        let view = blob.view_of()
+        return view[klen..view.len()]
+    }
+    let view = db.entries[i].blob.view_of()
+    view[klen..view.len()]
+}
+
 /// The value of entry `i`, which must be a string or folded.
 fn text(db: Db, i: u64) -> [u8] from { db } {
-    db.entries[i].blob[db.entries[i].klen.to_u64()..db.entries[i].blob.len()]
+    if db.entries[i].kind == .Str { return str_text(db, i) }
+    let klen = db.entries[i].klen.to_u64()
+    let view = db.entries[i].blob.view_of()
+    view[klen..view.len()]
 }
 
 @inline(always)
 pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
     let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
-    .Some(text(db, i))
+    .Some(str_text(db, i))
 }
 
 /// The string at `k`, to change in place.
 pub fn Db.str_mut(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
     let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
+    materialize_pin(mut db, i)
     let klen = db.entries[i].klen.to_u64()
     let end = db.entries[i].blob.len()
     .Some(db.entries[i].blob.slice_mut(klen, end))
@@ -1378,8 +1658,9 @@ pub fn Db.mark(mut db: Db, k: [u8], raw: bool) {
 pub fn Db.str_put(mut db: Db, k: [u8], v: [u8], now: i64) fails { WrongType } {
     if Db.visit(mut db, k, now) is .Some(i) {
         if db.entries[i].kind != .Str { fail WrongType {} }
-        let cap = db.entries[i].blob.cap()
         let was = db.entries[i].blob.len()
+        if db.entries[i].id != 0u32 { was = unlink_pinned(mut db, i) }
+        let cap = db.entries[i].blob.cap()
         db.entries[i].blob.truncate(k.len())
         db.entries[i].blob.push_bytes(v)
         db.entries[i].flags |= KEY_RAW
@@ -1429,7 +1710,10 @@ pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongTy
     }
     let i = idx ?? 0
     if db.entries[i].kind != .Str { fail WrongType {} }
-    let .Some(old) = parse_strict_i64(text(db, i)) else { fail NotInteger {} }
+    if db.entries[i].id != 0u32 { materialize_pin(mut db, i) }
+    let klen = db.entries[i].klen.to_u64()
+    let value_view = db.entries[i].blob.view_of()
+    let .Some(old) = parse_strict_i64(value_view[klen..value_view.len()]) else { fail NotInteger {} }
     let sum: i64 = try { old.checked_add(delta)? } catch { std.Overflow { .. } => fail WouldOverflow {} }
     let cap = db.entries[i].blob.cap()
     let was = db.entries[i].blob.len()
@@ -1707,13 +1991,18 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
         remove_at(mut db, di)
     }
     let .Some(si) = Db.find(mut db, src, now) else { return .Missing }
+    let nb: Vec<u8> = if db.entries[si].kind == .Str || db.entries[si].id == FOLDED {
+        let value = text(db, si)
+        let out = Vec.with_capacity(dst.len() + value.len())
+        out.push_bytes(dst)
+        out.push_bytes(value)
+        out
+    } else { [] }
     let e = detach_at(mut db, si)
-    if e.kind == .Str || e.id == FOLDED {
-        let klen = e.klen.to_u64()
-        let vlen = e.blob.len() - klen
-        let nb = Vec.with_capacity(dst.len() + vlen)
-        nb.push_bytes(dst)
-        nb.push_bytes(e.blob.view_of()[klen..])
+    if e.kind == .Str {
+        if e.id != 0u32 { release_pin(mut db, e.id - 1u32); e.id = 0u32 }
+        e.blob = move nb
+    } else if e.id == FOLDED {
         e.blob = move nb
     } else {
         e.blob = copy_bytes(dst)
@@ -1763,7 +2052,7 @@ pub fn Db.copy_key(mut db: Db, src: [u8], dst: [u8], dest_db: u64, replace: bool
     if whole {
         add(mut db, Entry {
             hash: hash_of(db, dst), expire_ms: expiry, klen: dst.len().to_u32(),
-            kind, flags, id, blob: join(dst, str_val.view_of()),
+            kind, flags, id: if kind == .Str { 0u32 } else { id }, blob: join(dst, str_val.view_of()),
         })
     } else {
         let nid = clone_value(mut db, kind, id, dst)
@@ -2179,7 +2468,7 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64) -> Option<str> {
     let .Some(i) = Db.inspect(mut db, k, now) else { return .None }
     let kind = db.entries[i].kind
     if kind == .Str {
-        let v = text(db, i)
+        let v = str_text(db, i)
         let flags = db.entries[i].flags
         if flags & KEY_RAW != 0 { return .Some("raw") }
         if flags & KEY_TEXT == 0 && is_redis_int(v) { return .Some("int") }
@@ -2213,6 +2502,7 @@ pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u6
     let idx = Db.visit(mut db, k, now)
     if idx is .Some(i) {
         if db.entries[i].kind != .Str { fail WrongType {} }
+        materialize_pin(mut db, i)
         let klen = db.entries[i].klen.to_u64()
         let old = db.entries[i].blob.len() - klen
         if old > max_len || v.len() > max_len - old { fail TooLong {} }
@@ -2231,15 +2521,17 @@ pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u6
 /// Writes `v` at byte `offset`, zero-filling any gap, and returns the new length.
 pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_len: u64) -> u64 fails { WrongType, TooLong } {
     let idx = Db.visit(mut db, k, now)
+    if idx is .Some(i) {
+        if db.entries[i].kind != .Str { fail WrongType {} }
+        materialize_pin(mut db, i)
+    }
     if v.len() == 0 {
         if idx is .Some(i) {
-            if db.entries[i].kind != .Str { fail WrongType {} }
             return db.entries[i].blob.len() - db.entries[i].klen.to_u64()
         }
         return 0
     }
     if idx is .Some(i) {
-        if db.entries[i].kind != .Str { fail WrongType {} }
         if offset > max_len || v.len() > max_len - offset { fail TooLong {} }
         let need = offset + v.len()
         let klen = db.entries[i].klen.to_u64()
@@ -2291,6 +2583,7 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
     }
     let i = idx ?? 0u64
     if db.entries[i].kind != .Str { fail WrongType {} }
+    materialize_pin(mut db, i)
     let klen = db.entries[i].klen.to_u64()
     let old_len = db.entries[i].blob.len() - klen
     let old: u8 = if byte < old_len {

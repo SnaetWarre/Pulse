@@ -21,7 +21,7 @@ Pulse is a small in-memory data store that speaks the Redis protocol. It is writ
 - **TLS 1.2 and 1.3 when asked.** `tls-port` beside the plain port, with Redis's `tls-*` settings, certificate verification and client certificates, through the system's OpenSSL 3 loaded only when TLS is configured.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart.** Pulse saves snapshots like Redis does, and reads the `dump.rdb` of a Redis server. `--aof <path>` also writes every change to an append-only file.
-- **Bounded input.** A request can't be larger than 64 MiB or carry more than 1,048,576 arguments, and before a client logs in no more than 10 of 16 KiB. A malformed request gets an error and that connection closes.
+- **Bounded input.** One argument can be up to `proto-max-bulk-len` (512 MiB by default), one client's unparsed input plus `MULTI` queue up to `client-query-buffer-limit` (1 GiB by default), and a request can carry up to 2,147,483,647 arguments. Before a client logs in it may send no more than 10 arguments of 16 KiB each. A malformed request gets an error and that connection closes; a client that overflows its query buffer, or whose input buffer would reach 4 GiB, is closed without a reply.
 - **Any bytes.** Keys and values can hold any byte, including zero bytes and newlines.
 
 ## Get started
@@ -217,8 +217,8 @@ Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, 
 - Without `maxmemory` Pulse keeps accepting keys until the machine runs out of memory. With it, Pulse evicts keys or refuses writes, as `maxmemory-policy` says. It goes by its own total of what keys and client buffers take, which was 1% to 33% below what the system counted in our tests.
 - Collections take more memory than in Redis. Measured by `used_memory` after loading 50,000 collections of three short elements each, small lists took 13 MB instead of 4 MB, hashes 8 MB instead of 5 MB, sets 7 MB instead of 4 MB and sorted sets 7 MB instead of 4 MB. Strings of 100 bytes took 12 MB instead of 8 MB, and 200,000 fields in one hash took 20 MB instead of 9 MB.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
-- A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
-- The commands queued by `MULTI` can take up to `client-query-buffer-limit`, 1 GiB unless you set it.
+- A client that sends commands without reading the replies can buffer commands up to `client-query-buffer-limit` (1 GiB by default); Pulse then stops reading from it until it catches up. A large SET reserves the room its declared value needs, and only the pages its bytes fill take memory; the buffer is given back after the request runs. A large SET value is received straight into its stored blob, and a large GET value is sent in pieces from a snapshot of the value, so another client can change or delete the key while it is sent. Snapshots, log rewrites and backups stream large strings without copying them in the parent, and a forked writer does not copy large request buffers into its private memory.
+- The bytes of a `MULTI` queue count toward `client-query-buffer-limit`, as do bytes of a request still arriving, and a client over the limit is closed without a reply.
 - A subscriber that falls more than 32 MiB behind, or more than 8 MiB for a minute, is disconnected, as `client-output-buffer-limit` says. So is a client with `MONITOR` after 32 MiB.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.

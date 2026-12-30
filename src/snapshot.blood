@@ -44,6 +44,8 @@ const IDLE: u8 = 248
 const SLOT: u8 = 244
 
 const CHUNK: u64 = 1_048_576
+/// Strings longer than this go straight from the keyspace to the file, without compression or a copy.
+const STREAM_STRING: u64 = 1_048_576
 /// How much may wait for the disk. More at once would hold up others who sync a file.
 const SYNC_EVERY: u64 = 8_388_608
 const TELL_NS: u64 = 500_000_000
@@ -77,6 +79,24 @@ fn Sink.flush(mut s: Sink, fd: std.os.Fd, style: Style) needs { std.sys.Fs } fai
     if s.at - s.synced >= SYNC_EVERY {
         std.sys.Fs.sync(fd, .Ordered)?
         s.synced = s.at
+    }
+}
+
+/// Writes a large string's bytes straight to the file in pieces, without holding a copy.
+fn Sink.stream(mut s: Sink, fd: std.os.Fd, style: Style, data: [u8]) needs { std.sys.Fs, pulse.process.Sys } fails { std.sys.IoError } {
+    let at: u64 = 0
+    let total = data.len()
+    while at < total {
+        let n = pulse.cmd.least(CHUNK, total - at)
+        let part = data[at..at + n]
+        if style.sum { s.crc = pulse.crc.crc64_more(s.crc, part) }
+        s.at += std.sys.Fs.write_at(fd, s.at, part)?
+        at += n
+        if s.at - s.synced >= SYNC_EVERY {
+            std.sys.Fs.sync(fd, .Ordered)?
+            s.synced = s.at
+        }
+        stay(style)?
     }
 }
 
@@ -168,10 +188,19 @@ pub fn write(mut ctx: pulse.ctx.Ctx, fd: std.os.Fd, style: Style) -> u64 needs {
                 s.out.push_byte(access)
                 if access == FREQ { s.out.push_byte(ctx.db.entry_access(i).to_u8()) } else { pulse.rdb.push_len(mut s.out, ctx.db.entry_access(i)) }
             }
+            let kind = ctx.db.entry_kind(i)
             s.out.push_byte(pulse.cmd_dump.type_of(ctx.db, i))
             pulse.rdb.write_string(mut s.out, ctx.db.entry_key(i), style.pack)
-            // Without its value the key would make the file unreadable.
-            if !pulse.cmd_dump.write_value(ctx.db, i, mut s.out, style.pack) { fail std.sys.io(std.sys.IoKind.Invalid, "a value that can't be written") }
+            // A very long string goes straight to the file, without a copy or compression.
+            if kind == .Str && ctx.db.entry_text(i).len() > STREAM_STRING {
+                let text = ctx.db.entry_text(i)
+                pulse.rdb.push_len(mut s.out, text.len())
+                s.flush(fd, style)?
+                s.stream(fd, style, text)?
+            } else {
+                // Without its value the key would make the file unreadable.
+                if !pulse.cmd_dump.write_value(ctx.db, i, mut s.out, style.pack) { fail std.sys.io(std.sys.IoKind.Invalid, "a value that can't be written") }
+            }
             keys += 1
             if s.out.len() < CHUNK { continue }
             s.flush(fd, style)?

@@ -55,8 +55,10 @@ priv fn serve_uring(
     let stopped = false
 
     while !stopped {
+        lim.input = ctx.bounds.query
         let folding = ctx.db.folding()
-        let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() || folding || ctx.save.adding() || ctx.scripts.busy { 0 } else { 1 }
+        let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() || folding || ctx.save.adding() || ctx.scripts.busy
+            || ctx.stream_slots.len() > 0 && streams_pumpable(ctx, conns) { 0 } else { 1 }
         if !timer_set {
             let base = next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.db.will_fold() || ctx.save.busy(ctx.dirty) || pulse.backup.busy(ctx) { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on() || ctx.tls.handshakes > 0, next_sweep, next_sync, std.sys.Clock.now())
             let capped = if ctx.next_wake() != 0 {
@@ -161,6 +163,8 @@ priv fn serve_uring(
             }
         }
 
+        if ctx.io_failed { fail std.sys.io(std.sys.IoKind.Other { code: 28 }, "append-only file") }
+        if ctx.stream_slots.len() > 0 { pump_streams(mut ctx, mut conns, mut touched, now_ms, lim) }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
         if pulse.repl.any_work(ctx) {
             pulse.repl.pump_journal(mut ctx)
@@ -293,7 +297,7 @@ priv fn tls_fail_uring(mut ctx: pulse.ctx.Ctx, mut r: Conn) needs { pulse.tls.Op
     }
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops, pulse.tls.Outgoing, pulse.net.Channels, pulse.repl.Spawn, pulse.process.Sys } {
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops, pulse.tls.Outgoing, pulse.net.Channels, pulse.repl.Spawn, pulse.process.Sys, std.os.Libc } {
     if !more {
         r.receiving = false
         r.cancelling = false
@@ -301,14 +305,21 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     if (done.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
         let buf = (done.flags >> 16).to_u16()
         if done.res > 0 && !r.closing {
+            if !pulse.resp.buffer_fits(r.inbox.len(), 1u64) {
+                ring.recycle_buf(buf)
+                ctx.bounds.cut_query += 1
+                drop_client(mut ctx, mut r)
+                return
+            }
             if r.tls != 0 {
                 let rx = pulse.tls.Ops.take_rx(mut ctx, r.tls)
                 ring.copy_buf_into(buf, done.res.to_u32(), mut rx)
                 let before = r.inbox.len()
-                let io = pulse.tls.Ops.feed_and_pump(mut ctx, r.tls, rx.view_of(), mut r.inbox, 1_000_000_000)
+                let room = pulse.resp.MAX_BUFFER - 1u64 - r.inbox.len()
+                let io = pulse.tls.Ops.feed_and_pump(mut ctx, r.tls, rx.view_of(), mut r.inbox, room)
                 pulse.tls.Ops.put_rx(mut ctx, r.tls, move rx)
                 let added = r.inbox.len() - before
-                if added > 0 { count_read(mut r, added) } else { r.session.traffic.reads += 1 }
+                if added > 0 { count_read(mut r, added); if r.inbox.len() > ctx.bounds.query { check_over_query(mut ctx, mut r) } } else { r.session.traffic.reads += 1 }
                 ring.recycle_buf(buf)
                 if pulse.tls.Ops.take_protected(mut ctx, r.tls) {
                     r.outbox.push_str(PROTECTED)
@@ -338,8 +349,16 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
                     },
                 }
             }
-            ring.copy_buf_into(buf, done.res.to_u32(), mut r.inbox)
-            count_read(mut r, done.res.to_u64())
+            let take = pulse.resp.clip_read(r.inbox.len(), done.res.to_u64(), pulse.resp.MAX_BUFFER)
+            if take > 0u64 { ring.copy_buf_into(buf, take.to_u32(), mut r.inbox) }
+            count_read(mut r, take)
+            if take < done.res.to_u64() {
+                ring.recycle_buf(buf)
+                ctx.bounds.cut_query += 1
+                drop_client(mut ctx, mut r)
+                return
+            }
+            if r.inbox.len() > ctx.bounds.query { check_over_query(mut ctx, mut r) }
         }
         ring.recycle_buf(buf)
     }
@@ -433,6 +452,7 @@ priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) n
         if pulse.tls.Ops.tx_pending(ctx, r.tls) > 0 { return }
     }
     if r.session.blocked && r.inbox.len() >= lim.input {
+        ctx.bounds.cut_query += 1
         drop_client(mut ctx, mut r)
         return
     }

@@ -26,7 +26,7 @@ const CHUNK: u64 = 1_048_576
 const JOURNAL_CAP: u64 = 1_048_576
 /// Most bytes and arguments of one request in the log, as far as the parser can count. What a client
 /// sends can get much longer: APPEND makes values larger than any request, and popping them logs them.
-const MAX_LOGGED: u64 = 4_294_967_295
+const MAX_LOGGED: u64 = 9_223_372_036_854_775_807
 
 priv fn named(e: std.sys.IoError, path: str) -> std.sys.IoError {
     e.with_path(path)
@@ -138,7 +138,7 @@ priv fn replay(fd: std.os.Fd, path: str, mut db: pulse.db.Db, settings: Vec<(str
 
 /// Replays the requests of a transaction in `bytes`, which only complete ones receive.
 fn replay_tx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, bytes: [u8], at: u64) fails { Corrupt } {
-    let parser = pulse.resp.Parser { max: MAX_LOGGED, max_args: MAX_LOGGED }
+    let parser = pulse.resp.Parser { max_bulk: MAX_LOGGED, max_args: MAX_LOGGED }
     let sink = std.bytes.Bytes.new()
     loop {
         match parser.next(bytes) {
@@ -160,7 +160,7 @@ fn replay_tx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, bytes: [u8], at
 priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, pulse.snapshot.Broken } {
     let ses = pulse.ctx.Session.new()
     let sink = std.bytes.Bytes.new()
-    let parser = pulse.resp.Parser { max: MAX_LOGGED, max_args: MAX_LOGGED }
+    let parser = pulse.resp.Parser { max_bulk: MAX_LOGGED, max_args: MAX_LOGGED }
     let buf = std.bytes.Bytes.with_capacity(CHUNK)
     // A transaction that a crash cut short is not applied at all.
     let tx = std.bytes.Bytes.new()
@@ -368,7 +368,8 @@ priv fn Aof.copy_part(mut a: Aof, fd: std.os.Fd, from: u64, to: u64) -> (u64, u6
     if from < a.end {
         // More than came in the meantime, or it would never end.
         let part = std.bytes.Bytes.new()
-        done += read_at_raw(a.fd, from, pulse.cmd.least(a.end - from, CHUNK + a.fresh * 2), mut part)?
+        // A bounded step: a big change must not be read into memory whole just to copy it.
+        done += read_at_raw(a.fd, from, pulse.cmd.least(a.end - from, CHUNK * 4u64), mut part)?
         at += std.sys.Fs.write_at(fd, at, part.view_of())?
     }
     a.fresh = 0
