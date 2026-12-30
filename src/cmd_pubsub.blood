@@ -67,6 +67,7 @@ fn unsubscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 
 fn publish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, shard: bool) -> pulse.cmd.Action {
     let n = ctx.publish(p.arg(buf, 1), p.arg(buf, 2), shard)
+    if ctx.cluster.on { pulse.cluster_io.broadcast_publish(mut ctx, shard, p.arg(buf, 1), p.arg(buf, 2), ctx.now_ms) }
     pulse.resp.integer(mut out, n.to_i64())
     .Continue
 }

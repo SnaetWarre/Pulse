@@ -8657,7 +8657,7 @@ def cluster_stage1_routing(ctx):
         args = [
             "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf",
             "--cluster-announce-ip", "127.0.0.1", "--cluster-port", str(bports[i]),
-            "--cluster-node-timeout", "3000",
+            "--cluster-node-timeout", "3000", "--cluster-bus-port-protected-mode", "no",
         ]
         if i == 0:
             args += ["--cluster-slot-stats-enabled", "yes"]
@@ -8806,6 +8806,491 @@ def args_of(srv):
     # Extra args after the fixed --save "" prefix that ServerProc builds.
     fixed = [PULSE_BIN, "--host", srv.host, "--port", str(srv.port), "--save", ""]
     return srv.extra_args
+
+
+
+# ---------------------------------------------------------------------------
+# Cluster bus and membership helpers
+
+def _cluster2_text(raw):
+    if raw[:1] in (b"$", b"="):
+        body = raw.split(b"\r\n", 1)[1]
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+        return body
+    return raw
+
+
+def _cluster2_myid(conn):
+    raw, _ = conn.command("CLUSTER", "MYID")
+    return _cluster2_text(raw).decode("ascii")
+
+
+def _cluster2_view(conn):
+    raw, _ = conn.command("CLUSTER", "NODES")
+    text = _cluster2_text(raw).decode("utf-8", "replace")
+    out = {}
+    for line in text.splitlines():
+        p = line.split()
+        if len(p) >= 8:
+            out[p[0]] = {
+                "addr": p[1], "flags": p[2].split(","), "master": p[3],
+                "link": p[7], "slots": " ".join(p[8:]),
+            }
+    return out
+
+
+def _cluster2_info(conn):
+    raw, _ = conn.command("CLUSTER", "INFO")
+    text = _cluster2_text(raw).decode("utf-8", "replace")
+    out = {}
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            if v.isdigit():
+                out[k] = int(v)
+            else:
+                out[k] = v
+    return out
+
+
+def _cluster2_wait(cond, timeout, what):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            v = cond()
+            if v:
+                return v
+            last = v
+        except Exception as e:
+            last = repr(e)
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {what}: {last!r}")
+
+
+def _cluster2_wait_known(conns, ids, timeout=8):
+    wanted = set(ids)
+    def ok():
+        for c in conns:
+            v = _cluster2_view(c)
+            if set(v) != wanted:
+                return False
+            for node in v.values():
+                if node["link"] != "connected":
+                    return False
+        return True
+    _cluster2_wait(ok, timeout, f"{len(ids)} connected nodes")
+
+
+def _cluster2_wait_state(conns, state="ok", timeout=8):
+    def ok():
+        for c in conns:
+            inf = _cluster2_info(c)
+            if inf.get("cluster_state") != state:
+                return False
+            if state == "ok" and (inf.get("cluster_slots_ok") != 16384 or inf.get("cluster_slots_assigned") != 16384):
+                return False
+        return True
+    _cluster2_wait(ok, timeout, f"cluster state {state}")
+
+
+def _cluster2_node_args(cport, bport, timeout_ms=1000, extra=()):
+    return [
+        "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf",
+        "--cluster-announce-ip", "127.0.0.1", "--cluster-port", str(bport),
+        "--cluster-node-timeout", str(timeout_ms),
+    ] + list(extra)
+
+
+def _cluster2_bus_args(cport, bport, timeout_ms=1000):
+    return _cluster2_node_args(cport, bport, timeout_ms, ["--cluster-bus-port-protected-mode", "no"])
+
+
+@test("cluster_bus_membership", checks=(
+    "protected", "meet", "gossip", "links", "topology", "replicate", "readonly", "publish",
+    "shard", "failure", "reports", "coverage", "recover", "address", "forget", "hostile", "memory",
+), pulse_only=True, timeout=75, alone=True)
+def cluster_bus_membership(ctx):
+    # cluster-bus-port-protected-mode defaults to refusing a plain cluster bus.
+    pd = os.path.join(ctx.tmpdir, "cluster-protected")
+    os.makedirs(pd, exist_ok=True)
+    p = subprocess.run(
+        [PULSE_BIN, "--port", str(free_port()), "--dir", pd, "--save", "",
+         "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5,
+    )
+    ctx.check("protected",
+              p.returncode != 0 and b"cluster-bus-port-protected-mode is enabled but tls-cluster is disabled" in p.stdout
+              and not os.path.exists(os.path.join(pd, "nodes.conf")),
+              (p.returncode, p.stdout[-300:]))
+
+    ports = _cluster_ports(10)
+    cports, bports = ports[:5], ports[5:]
+    dirs = []
+    args = []
+    srvs = []
+    for i in range(5):
+        d = os.path.join(ctx.tmpdir, f"cluster-bus-{i}")
+        os.makedirs(d, exist_ok=True)
+        dirs.append(d)
+        a = _cluster2_bus_args(cports[i], bports[i], 1000)
+        args.append(a)
+        s = ServerProc("pulse", cports[i], d, extra_args=a)
+        ctx.servers.append(s)
+        s.start()
+        srvs.append(s)
+    conns = [ctx.conn(s, timeout=3.0) for s in srvs]
+    try:
+        ids = [_cluster2_myid(c) for c in conns]
+        for j in (1, 2):
+            raw, _ = conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[j]), str(bports[j]))
+            assert raw == b"+OK\r\n", raw
+        _cluster2_wait_known(conns[:3], ids[:3])
+        inf0 = _cluster2_info(conns[0])
+        inf1 = _cluster2_info(conns[1])
+        ctx.check("meet", inf0.get("cluster_known_nodes") == 3 and inf1.get("cluster_known_nodes") == 3,
+                  (inf0, inf1))
+        ctx.check("gossip",
+                  inf0.get("cluster_stats_messages_meet_sent", 0) > 0
+                  and inf0.get("cluster_stats_messages_pong_received", 0) > 0
+                  and inf1.get("cluster_stats_messages_meet_received", 0) > 0
+                  and (inf1.get("cluster_stats_messages_ping_sent", 0) > 0
+                       or inf0.get("cluster_stats_messages_ping_sent", 0) > 0),
+                  (inf0, inf1))
+        raw, _ = conns[0].command("CLUSTER", "LINKS")
+        ctx.check("links", b"direction" in raw and b"send-buffer-used" in raw
+                  and ids[1].encode() in raw and ids[2].encode() in raw, raw[:500])
+
+        for i, (lo, hi) in enumerate(((0, 5460), (5461, 10922), (10923, 16383))):
+            raw, _ = conns[i].command("CLUSTER", "ADDSLOTSRANGE", str(lo), str(hi))
+            assert raw == b"+OK\r\n", raw
+        _cluster2_wait_state(conns[:3], "ok")
+
+        for a, b in ((0, 3), (1, 4)):
+            raw, _ = conns[a].command("CLUSTER", "MEET", "127.0.0.1", str(cports[b]), str(bports[b]))
+            assert raw == b"+OK\r\n", raw
+        _cluster2_wait_known(conns, ids)
+
+        for i, master in ((3, ids[0]), (4, ids[1])):
+            raw, _ = conns[i].command("CLUSTER", "REPLICATE", master)
+            assert raw == b"+OK\r\n", raw
+        def roles_ok():
+            for c in conns:
+                v = _cluster2_view(c)
+                if v[ids[3]]["master"] != ids[0] or "slave" not in v[ids[3]]["flags"]: return False
+                if v[ids[4]]["master"] != ids[1] or "slave" not in v[ids[4]]["flags"]: return False
+            for c in (conns[3], conns[4]):
+                raw, _ = c.command("INFO", "replication")
+                if b"master_link_status:up" not in raw: return False
+            return True
+        _cluster2_wait(roles_ok, 8, "replication links up")
+        _cluster2_wait_state(conns, "ok")
+        _, slots_val = conns[0].command("CLUSTER", "SLOTS")
+        slots_ok = slots_val[0] == b"*" and slots_val[1] is not None and len(slots_val[1]) == 3
+        if slots_ok:
+            for rng in slots_val[1]:
+                elems = rng[1]
+                if rng[0] != b"*" or len(elems) not in (3, 4):
+                    slots_ok = False
+                    break
+                for node in elems[2:]:
+                    if node[0] != b"*" or node[1] is None or len(node[1]) != 4:
+                        slots_ok = False
+                        break
+        _, shards_val = conns[0].command("CLUSTER", "SHARDS")
+        shards_ok = shards_val[0] == b"*" and shards_val[1] is not None and len(shards_val[1]) == 3
+        if shards_ok:
+            for shard in shards_val[1]:
+                elems = shard[1]
+                if shard[0] != b"*" or len(elems) != 4 or elems[0] != (b"$", b"slots") or elems[2] != (b"$", b"nodes"):
+                    shards_ok = False
+                    break
+                nodes = elems[3][1]
+                if elems[3][0] != b"*" or nodes is None or len(nodes) not in (1, 2):
+                    shards_ok = False
+                    break
+                for nd in nodes:
+                    fields = nd[1]
+                    keys = {fields[j][1] for j in range(0, len(fields), 2)}
+                    if nd[0] != b"*" or len(fields) != 14 or keys != {
+                        b"id", b"port", b"ip", b"endpoint", b"role", b"replication-offset", b"health"}:
+                        shards_ok = False
+                        break
+        ctx.check("topology", slots_ok and shards_ok, (slots_ok, shards_ok))
+        shard0 = _cluster2_text(conns[0].command("CLUSTER", "MYSHARDID")[0])
+        shard3 = _cluster2_text(conns[3].command("CLUSTER", "MYSHARDID")[0])
+        shard1 = _cluster2_text(conns[1].command("CLUSTER", "MYSHARDID")[0])
+        shard4 = _cluster2_text(conns[4].command("CLUSTER", "MYSHARDID")[0])
+        ctx.check("replicate", _cluster2_info(conns[0]).get("cluster_size") == 3
+                  and shard0 == shard3 and shard1 == shard4, (shard0, shard3, shard1, shard4))
+
+        assert conns[0].command("SET", "alpha", "v0")[0] == b"+OK\r\n"
+        assert conns[1].command("SET", "c", "v1")[0] == b"+OK\r\n"
+        assert conns[3].command("READONLY")[0] == b"+OK\r\n"
+        assert conns[4].command("READONLY")[0] == b"+OK\r\n"
+        _cluster2_wait(lambda: conns[3].command("GET", "alpha")[0] == reply_bulk(b"v0"), 5, "replica alpha")
+        _cluster2_wait(lambda: conns[4].command("GET", "c")[0] == reply_bulk(b"v1"), 5, "replica c")
+        moved_write, _ = conns[4].command("SET", "c", "x")
+        ctx.check("readonly", moved_write == f"-MOVED 7365 127.0.0.1:{cports[1]}\r\n".encode(), moved_write)
+
+        sub = ctx.conn(srvs[2], timeout=3.0)
+        try:
+            sub.command("SUBSCRIBE", "chan")
+            pub_reply, _ = conns[0].command("PUBLISH", "chan", "hi")
+            msg, _ = sub.read_reply_raw()
+            ctx.check("publish",
+                      pub_reply == b":0\r\n"
+                      and msg == b"*3\r\n$7\r\nmessage\r\n$4\r\nchan\r\n$2\r\nhi\r\n",
+                      (pub_reply, msg))
+        finally:
+            sub.close()
+
+        sub = ctx.conn(srvs[3], timeout=3.0)
+        try:
+            sub.command("SSUBSCRIBE", "alpha")
+            sm_reply, _ = conns[0].command("SPUBLISH", "alpha", "sm")
+            msg, _ = sub.read_reply_raw()
+            ctx.check("shard",
+                      sm_reply == b":0\r\n"
+                      and msg == b"*3\r\n$8\r\nsmessage\r\n$5\r\nalpha\r\n$2\r\nsm\r\n",
+                      (sm_reply, msg))
+        finally:
+            sub.close()
+
+        # Freeze two of the three masters: the remaining master sees PFAIL but no majority.
+        os.kill(srvs[1].proc.pid, signal.SIGSTOP)
+        os.kill(srvs[2].proc.pid, signal.SIGSTOP)
+        def pfail_ok():
+            v = _cluster2_view(conns[0])
+            for who in (ids[1], ids[2]):
+                fl = v[who]["flags"]
+                if "fail?" not in fl or "fail" in fl:
+                    return False
+            inf = _cluster2_info(conns[0])
+            return inf.get("cluster_state") == "fail" and inf.get("cluster_slots_pfail", 0) > 0
+        _cluster2_wait(pfail_ok, 6, "PFAIL on frozen masters")
+        rep, _ = conns[0].command("CLUSTER", "COUNT-FAILURE-REPORTS", ids[1])
+        ctx.check("reports", rep.startswith(b":") and int(rep[1:-2]) >= 1, rep)
+
+        # Resume one master: quorum reports the other frozen master as FAIL.
+        os.kill(srvs[2].proc.pid, signal.SIGCONT)
+        def failed_ok():
+            v = _cluster2_view(conns[0])
+            fl = v[ids[1]]["flags"]
+            inf = _cluster2_info(conns[0])
+            return "fail" in fl and inf.get("cluster_state") == "fail" and inf.get("cluster_slots_fail", 0) > 0
+        _cluster2_wait(failed_ok, 6, "FAIL of frozen master")
+        ctx.check("failure", True)
+
+        assert conns[0].command("CONFIG", "SET", "cluster-require-full-coverage", "no")[0] == b"+OK\r\n"
+        with_coverage_off = conns[0].command("GET", "alpha")[0] == reply_bulk(b"v0")
+        moved_failed = conns[0].command("GET", "c")[0] == f"-MOVED 7365 127.0.0.1:{cports[1]}\r\n".encode()
+        assert conns[0].command("CONFIG", "SET", "cluster-require-full-coverage", "yes")[0] == b"+OK\r\n"
+        down_alpha = conns[0].command("GET", "alpha")[0] == b"-CLUSTERDOWN The cluster is down\r\n"
+        down_replica = conns[4].command("GET", "c")[0] == b"-CLUSTERDOWN The cluster is down\r\n"
+        assert conns[4].command("CONFIG", "SET", "cluster-allow-reads-when-down", "yes")[0] == b"+OK\r\n"
+        stale_read = conns[4].command("GET", "c")[0] == reply_bulk(b"v1")
+        down_write = conns[4].command("SET", "c", "x")[0] == b"-CLUSTERDOWN The cluster is down and only accepts read commands\r\n"
+        ctx.check("coverage", with_coverage_off and moved_failed and down_alpha and down_replica
+                  and stale_read and down_write,
+                  (with_coverage_off, moved_failed, down_alpha, down_replica, stale_read, down_write))
+
+        os.kill(srvs[1].proc.pid, signal.SIGCONT)
+        _cluster2_wait_known(conns, ids, 8)
+        _cluster2_wait_state(conns, "ok", 8)
+        rec_alpha = conns[1].command("GET", "c")[0] == reply_bulk(b"v1")
+
+        # Kill and restart a master at new client and bus ports with its saved nodes.conf.
+        conns[2].close()
+        srvs[2].kill_now()
+        _cluster2_wait(lambda: "fail" in _cluster2_view(conns[0])[ids[2]]["flags"], 5, "FAIL after kill")
+        new_cp, new_bp = _cluster_ports(2)
+        new_args = _cluster2_bus_args(new_cp, new_bp, 1000)
+        new_srv = ServerProc("pulse", new_cp, dirs[2], extra_args=new_args)
+        ctx.servers.append(new_srv)
+        new_srv.start()
+        srvs[2] = new_srv
+        cports[2], bports[2], args[2] = new_cp, new_bp, new_args
+        conns[2] = ctx.conn(new_srv, timeout=3.0)
+        _cluster2_wait_known(conns, ids, 8)
+        _cluster2_wait_state(conns, "ok", 8)
+        new_addr = f"127.0.0.1:{new_cp}@{new_bp}"
+        def address_ok():
+            for c in conns:
+                v = _cluster2_view(c)
+                if v[ids[2]]["addr"] != new_addr: return False
+            return True
+        _cluster2_wait(address_ok, 6, "changed node address")
+        v2 = _cluster2_view(conns[0])
+        rec = rec_alpha and _cluster2_myid(conns[2]) == ids[2] and "10923-16383" in v2[ids[2]]["slots"]
+        ctx.check("recover", rec, (rec_alpha, _cluster2_myid(conns[2]), v2[ids[2]]))
+        ctx.check("address", v2[ids[2]]["addr"] == new_addr, v2[ids[2]]["addr"])
+
+        # FORGET removes a replica from every remaining node.
+        for i in (0, 1, 2, 4):
+            raw, _ = conns[i].command("CLUSTER", "FORGET", ids[3])
+            assert raw == b"+OK\r\n", raw
+        conns[3].close()
+        conns[3] = None
+        srvs[3].kill_now()
+        keep = [0, 1, 2, 4]
+        def forgot_ok():
+            for i in keep:
+                v = _cluster2_view(conns[i])
+                if len(v) != 4 or ids[3] in v: return False
+            return _cluster2_info(conns[0]).get("cluster_state") == "ok"
+        _cluster2_wait(forgot_ok, 6, "FORGET convergence")
+        ctx.check("forget", True)
+
+        # Hostile bytes and many idle bus connections must not crash or grow memory.
+        rss_before = read_rss_bytes(srvs[0].proc.pid)
+        socks = []
+        for _ in range(260):
+            try:
+                socks.append(socket.create_connection(("127.0.0.1", bports[0]), timeout=0.3))
+            except OSError:
+                break
+        hdr = b"RCmb" + struct.pack(">I", 2256) + struct.pack(">HHHH", 1, 0, 0, 1200) + b"\x00" * (2256 - 12)
+        bad_frames = [
+            os.urandom(257),
+            b"RCmb" + struct.pack(">I", 0xffffffff),
+            b"RCmb" + struct.pack(">I", 262145) + b"x" * 8,
+            hdr,
+            b"RCmb" + struct.pack(">I", 2256) + b"\x00" * (2256 - 8),
+        ]
+        for i, s in enumerate(socks):
+            try:
+                if i < 12:
+                    s.sendall(b"RCmb" + struct.pack(">I", 262144) + b"\x00" * 199900)
+                elif i < 60:
+                    s.sendall(bad_frames[i % len(bad_frames)])
+                elif i < 65:
+                    s.sendall(b"R")
+            except OSError:
+                pass
+        time.sleep(0.15)
+        for s in socks:
+            try: s.close()
+            except OSError: pass
+        time.sleep(1.6)
+        ping_ok_now = conns[0].command("PING")[0] == b"+PONG\r\n"
+        stable = _cluster2_view(conns[0]) if _cluster2_info(conns[0]).get("cluster_state") == "ok" else {}
+        rss_after = read_rss_bytes(srvs[0].proc.pid)
+        ctx.check("hostile", ping_ok_now and len(stable) == 4, (ping_ok_now, list(stable)))
+        ctx.check("memory", rss_after - rss_before < RSS_MARGIN, (rss_before, rss_after))
+    finally:
+        for c in conns:
+            if c is not None:
+                try: c.close()
+                except OSError: pass
+
+
+@test("cluster_bus_tls", checks=(
+    "meet", "links", "replicate", "readonly", "publish", "shard", "wrong_ca", "plain",
+), pulse_only=True, timeout=50, alone=True)
+def cluster_bus_tls(ctx):
+    files = tls_files(ctx)
+    ports = _cluster_ports(8)
+    cports, bports = ports[:4], ports[4:]
+    def tls_args(i, ca):
+        return [
+            "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf",
+            "--cluster-announce-ip", "127.0.0.1", "--cluster-port", str(bports[i]),
+            "--cluster-node-timeout", "3000", "--tls-cluster", "yes",
+            "--tls-cert-file", files["server.pem"], "--tls-key-file", files["server.key"],
+            "--tls-ca-cert-file", ca,
+            "--tls-client-cert-file", files["client.pem"], "--tls-client-key-file", files["client.key"],
+            "--tls-auth-clients", "yes",
+        ]
+    dirs = []
+    srvs = []
+    for i in range(4):
+        d = os.path.join(ctx.tmpdir, f"cluster-tls-{i}")
+        os.makedirs(d, exist_ok=True)
+        dirs.append(d)
+        ca = files["root.pem"] if i < 3 else files["other.pem"]
+        s = ServerProc("pulse", cports[i], d, extra_args=tls_args(i, ca))
+        ctx.servers.append(s)
+        s.start()
+        srvs.append(s)
+    conns = [ctx.conn(s, timeout=3.0) for s in srvs]
+    try:
+        ids = [_cluster2_myid(c) for c in conns]
+        for j in (1, 2):
+            raw, _ = conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[j]), str(bports[j]))
+            assert raw == b"+OK\r\n", raw
+        _cluster2_wait_known(conns[:3], ids[:3], 10)
+        ctx.check("meet", all(_cluster2_info(c).get("cluster_known_nodes") == 3 for c in conns[:3]))
+
+        assert conns[0].command("CLUSTER", "ADDSLOTSRANGE", "0", "8191")[0] == b"+OK\r\n"
+        assert conns[1].command("CLUSTER", "ADDSLOTSRANGE", "8192", "16383")[0] == b"+OK\r\n"
+        _cluster2_wait_state(conns[:3], "ok", 10)
+        assert conns[2].command("CLUSTER", "REPLICATE", ids[0])[0] == b"+OK\r\n"
+        def tls_roles():
+            for c in conns[:3]:
+                v = _cluster2_view(c)
+                if v[ids[2]]["master"] != ids[0] or "slave" not in v[ids[2]]["flags"]: return False
+            raw, _ = conns[2].command("INFO", "replication")
+            return b"master_link_status:up" in raw
+        _cluster2_wait(tls_roles, 10, "TLS cluster replication")
+        _cluster2_wait_state(conns[:3], "ok", 10)
+        raw, _ = conns[0].command("CLUSTER", "LINKS")
+        ctx.check("links", b"send-buffer-used" in raw and ids[1].encode() in raw and ids[2].encode() in raw, raw[:500])
+
+        assert conns[0].command("SET", "alpha", "v0")[0] == b"+OK\r\n"
+        assert conns[2].command("READONLY")[0] == b"+OK\r\n"
+        _cluster2_wait(lambda: conns[2].command("GET", "alpha")[0] == reply_bulk(b"v0"), 6, "TLS replica read")
+        ctx.check("replicate", True)
+        ctx.check("readonly", True)
+
+        sub = ctx.conn(srvs[1], timeout=3.0)
+        try:
+            sub.command("SUBSCRIBE", "chan")
+            pub_reply, _ = conns[0].command("PUBLISH", "chan", "hi")
+            msg, _ = sub.read_reply_raw()
+            ctx.check("publish",
+                      pub_reply == b":0\r\n"
+                      and msg == b"*3\r\n$7\r\nmessage\r\n$4\r\nchan\r\n$2\r\nhi\r\n",
+                      (pub_reply, msg))
+        finally:
+            sub.close()
+
+        sub = ctx.conn(srvs[2], timeout=3.0)
+        try:
+            sub.command("SSUBSCRIBE", "alpha")
+            sm_reply, _ = conns[0].command("SPUBLISH", "alpha", "sm")
+            msg, _ = sub.read_reply_raw()
+            ctx.check("shard",
+                      sm_reply == b":0\r\n"
+                      and msg == b"*3\r\n$8\r\nsmessage\r\n$5\r\nalpha\r\n$2\r\nsm\r\n",
+                      (sm_reply, msg))
+        finally:
+            sub.close()
+
+        # A node whose CA does not trust the cluster cannot join over the TLS bus.
+        wrong_id = ids[3]
+        raw, _ = conns[3].command("CLUSTER", "MEET", "127.0.0.1", str(cports[0]), str(bports[0]))
+        assert raw == b"+OK\r\n", raw
+        time.sleep(1.0)
+        v0 = _cluster2_view(conns[0])
+        ctx.check("wrong_ca", wrong_id not in v0 and len(v0) == 3 and conns[3].command("PING")[0] == b"+PONG\r\n",
+                  (wrong_id, list(v0), len(v0)))
+
+        s = socket.create_connection(("127.0.0.1", bports[0]), timeout=1.0)
+        try:
+            s.sendall(b"RCmb" + struct.pack(">I", 2256) + b"\x00" * 2248)
+        except OSError:
+            pass
+        finally:
+            s.close()
+        time.sleep(0.2)
+        ctx.check("plain", conns[0].command("PING")[0] == b"+PONG\r\n"
+                  and _cluster2_info(conns[0]).get("cluster_state") == "ok")
+    finally:
+        for c in conns:
+            try: c.close()
+            except OSError: pass
 
 
 def main():

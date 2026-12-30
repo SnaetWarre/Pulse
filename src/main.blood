@@ -39,6 +39,9 @@ fn settle(move s: pulse.config.Start, lines: [u8]) -> pulse.config.Start needs {
     if file.len > 0 { pulse.config.read_file(file, mut start, 0)? }
     if start.input { pulse.config.read_file("/dev/stdin", mut start, 0)? }
     pulse.config.read_lines(lines, mut start, 0)?
+    if pulse.config.validate(start) is .Some(why) {
+        fail pulse.config.Fault { text: "\n*** FATAL CONFIG FILE ERROR (Redis 8.12.2) ***\n$why" }
+    }
     start
 }
 

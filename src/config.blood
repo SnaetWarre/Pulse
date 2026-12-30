@@ -904,6 +904,22 @@ priv const IN_USE: [str; 144] = [
     "cluster-slave-no-failover", "cluster-slot-stats-enabled", "cluster-link-sendbuf-limit", "cluster-bus-port-protected-mode",
 ]
 
+fn value_of(s: Start, name: str, fallback: str) -> str {
+    for (k, v) in s.values { if k == name { return v.clone() } }
+    fallback.clone()
+}
+
+/// Settings that are valid one at a time but cannot start together.
+pub fn validate(s: Start) -> Option<str> {
+    let cluster = value_of(s, "cluster-enabled", "no") == "yes"
+    let tls_cluster = value_of(s, "tls-cluster", "no") == "yes"
+    let bus_protected = value_of(s, "cluster-bus-port-protected-mode", "yes") == "yes"
+    if cluster && bus_protected && !tls_cluster {
+        return .Some("cluster-bus-port-protected-mode is enabled but tls-cluster is disabled, which leaves the cluster bus port of this node unauthenticated: any host able to reach the port can join the cluster and speak the cluster protocol, and threaten the whole cluster. Either set 'tls-cluster yes', which makes every cluster bus peer present a certificate verified against your CA, or set 'cluster-bus-port-protected-mode no' to acknowledge that the cluster bus port is reachable by trusted hosts only, for instance because a firewall blocks it.")
+    }
+    .None
+}
+
 /// The settings that differ from what Pulse does, and that it can't follow.
 pub fn idle(s: Start) -> str {
     let r: Vec<str> = []

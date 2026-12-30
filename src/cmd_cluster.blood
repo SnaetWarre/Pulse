@@ -233,7 +233,7 @@ fn add_slots(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: s
         slots.push(s)
     }
     for s in slots { ctx.cluster.owners[s.to_u64()] = 0u16 }
-    saved(mut ctx)
+    pulse.cluster_io.slots_changed(mut ctx, 0, ctx.now_ms)
     reply_ok(mut out)
 }
 
@@ -265,7 +265,7 @@ fn add_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut 
         let s = a
         while s <= b { ctx.cluster.owners[s.to_u64()] = 0u16; s += 1 }
     }
-    saved(mut ctx)
+    pulse.cluster_io.slots_changed(mut ctx, 0, ctx.now_ms)
     reply_ok(mut out)
 }
 
@@ -279,13 +279,17 @@ fn del_slots(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: s
         for seen in slots { if seen == s { return reply_err(mut out, "ERR Slot $s specified multiple times") } }
         slots.push(s)
     }
+    let old_owners: Vec<u16> = []
     for s in slots {
         let j = s.to_u64()
+        let o = ctx.cluster.owners[j]
+        if !old_owners.contains(o) { old_owners.push(o) }
         ctx.cluster.owners[j] = pulse.cluster.NONE
         ctx.cluster.migrating[j] = pulse.cluster.NONE
         ctx.cluster.importing[j] = pulse.cluster.NONE
     }
     saved(mut ctx)
+    for o in old_owners { if o != pulse.cluster.NONE { pulse.cluster_io.broadcast_update(mut ctx, o.to_u64(), ctx.now_ms) } }
     reply_ok(mut out)
 }
 
@@ -311,10 +315,13 @@ fn del_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut 
             s += 1
         }
     }
+    let old_owners: Vec<u16> = []
     for (a, b) in pairs {
         let s = a
         while s <= b {
             let j = s.to_u64()
+            let o = ctx.cluster.owners[j]
+            if !old_owners.contains(o) { old_owners.push(o) }
             ctx.cluster.owners[j] = pulse.cluster.NONE
             ctx.cluster.migrating[j] = pulse.cluster.NONE
             ctx.cluster.importing[j] = pulse.cluster.NONE
@@ -322,6 +329,7 @@ fn del_slots_range(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut 
         }
     }
     saved(mut ctx)
+    for o in old_owners { if o != pulse.cluster.NONE { pulse.cluster_io.broadcast_update(mut ctx, o.to_u64(), ctx.now_ms) } }
     reply_ok(mut out)
 }
 
@@ -333,7 +341,7 @@ fn flush_slots(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Ac
             ctx.cluster.importing[s] = pulse.cluster.NONE
         }
     }
-    saved(mut ctx)
+    pulse.cluster_io.slots_changed(mut ctx, 0, ctx.now_ms)
     reply_ok(mut out)
 }
 
@@ -359,10 +367,13 @@ fn set_slot(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: st
             b.push_bytes(id)
             return reply_err_bytes(mut out, b.view_of())
         }
+        let prev = ctx.cluster.owners[slot.to_u64()]
         ctx.cluster.owners[slot.to_u64()] = ni.to_u16()
         ctx.cluster.migrating[slot.to_u64()] = pulse.cluster.NONE
         ctx.cluster.importing[slot.to_u64()] = pulse.cluster.NONE
         saved(mut ctx)
+        pulse.cluster_io.broadcast_update(mut ctx, ni, ctx.now_ms)
+        if prev != pulse.cluster.NONE && prev != ni.to_u16() { pulse.cluster_io.broadcast_update(mut ctx, prev.to_u64(), ctx.now_ms) }
         return reply_ok(mut out)
     }
     if pulse.cmd.name_is(action, "MIGRATING") {
@@ -409,6 +420,7 @@ fn set_config_epoch(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut
     ctx.cluster.nodes[0].config_epoch = n.to_u64()
     if n.to_u64() > ctx.cluster.current_epoch { ctx.cluster.current_epoch = n.to_u64() }
     saved(mut ctx)
+    pulse.cluster_io.broadcast_update(mut ctx, 0, ctx.now_ms)
     reply_ok(mut out)
 }
 
@@ -424,6 +436,7 @@ fn bump_epoch(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Act
     ctx.cluster.current_epoch = cur + 1
     ctx.cluster.nodes[0].config_epoch = ctx.cluster.current_epoch
     saved(mut ctx)
+    pulse.cluster_io.broadcast_update(mut ctx, 0, ctx.now_ms)
     let b = std.bytes.Bytes.new()
     b.push_str("BUMPED ${ctx.cluster.current_epoch}")
     pulse.resp.simple(mut out, b.view_of())
@@ -462,6 +475,7 @@ fn reset_cluster(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i
     }
     ctx.cluster.nodes = [self_node]
     ctx.cluster.clear_slots()
+    pulse.cluster_io.reset_links(mut ctx)
     saved(mut ctx)
     let _ = now
     reply_ok(mut out)
@@ -527,7 +541,9 @@ fn forget(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.
         b.push_bytes(id)
         return reply_err_bytes(mut out, b.view_of())
     }
+    let gone_id = ctx.cluster.nodes[ni].id.clone()
     ctx.cluster.remove_node(ni)
+    pulse.cluster_io.forget(mut ctx, gone_id, ctx.now_ms)
     saved(mut ctx)
     reply_ok(mut out)
 }
@@ -557,10 +573,11 @@ fn replicate(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, 
     ctx.cluster.nodes[0].flags = (ctx.cluster.nodes[0].flags & ~pulse.cluster.MASTER) | pulse.cluster.SLAVE
     ctx.cluster.nodes[0].master_id = target.id.clone()
     ctx.cluster.nodes[0].shard_id = target.shard_id.clone()
+    ctx.cluster.nodes[0].config_epoch = target.config_epoch
     if target.port > 0 {
         pulse.repl.set_replica(mut ctx, target.ip, target.port, now, true)
     }
-    saved(mut ctx)
+    pulse.cluster_io.self_changed(mut ctx, ctx.now_ms)
     reply_ok(mut out)
 }
 
@@ -629,16 +646,16 @@ fn cluster_slots(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> 
     }
     pulse.resp.array(mut out, ranges.len())
     for (a, b, oi) in ranges {
-        pulse.resp.array(mut out, 3)
+        let master_id = st.nodes[oi.to_u64()].id.clone()
+        let replicas: Vec<u64> = []
+        for j in 0..st.nodes.len() {
+            if j != oi.to_u64() && st.nodes[j].is_slave() && st.nodes[j].master_id == master_id { replicas.push(j) }
+        }
+        pulse.resp.array(mut out, 3u64 + replicas.len())
         pulse.resp.integer(mut out, a.to_i64())
         pulse.resp.integer(mut out, b.to_i64())
         slot_node_info(mut out, st, oi.to_u64(), resp)
-        let master_id = st.nodes[oi.to_u64()].id.clone()
-        for j in 0..st.nodes.len() {
-            if j != oi.to_u64() && st.nodes[j].is_slave() && st.nodes[j].master_id == master_id {
-                slot_node_info(mut out, st, j, resp)
-            }
-        }
+        for j in replicas { slot_node_info(mut out, st, j, resp) }
     }
     .Continue
 }

@@ -53,6 +53,9 @@ pub struct Node {
     /// Number of other masters currently reporting this node as failed.
     pub fail_reports: u64 = 0
     pub repl_offset: i64 = 0
+    pub last_frame_ms: i64 = 0
+    pub created_ms: i64 = 0
+    pub reports: Vec<(str, i64)> = []
 }
 
 pub struct State {
@@ -96,6 +99,7 @@ pub struct State {
     pub stats_mode: u8 = 0
     pub routed_has: bool = false
     pub routed_slot: u16 = 0
+    pub secret: str = ""
 }
 
 pub fn new_state() -> State {
@@ -210,6 +214,7 @@ pub fn State.refresh_state(mut st: State, now_ms: i64) {
     let fail: u64 = 0
     let masters: u64 = 0
     let has_slots = Vec.filled(st.nodes.len(), false)
+    for i in 0..st.nodes.len() { st.nodes[i].fail_reports = st.nodes[i].reports.len() }
     for s in 0..SLOTS {
         let o = st.owners[s]
         if o == NONE { continue }
@@ -246,7 +251,7 @@ pub fn flag_names(n: Node) -> str {
     if n.flags & MYSELF != 0 { add_flag(mut b, "myself") }
     if n.flags & MASTER != 0 { add_flag(mut b, "master") }
     else if n.flags & SLAVE != 0 { add_flag(mut b, "slave") }
-    if n.flags & PFAIL != 0 { add_flag(mut b, "pfail") }
+    if n.flags & PFAIL != 0 { add_flag(mut b, "fail?") }
     if n.flags & FAIL != 0 { add_flag(mut b, "fail") }
     if n.flags & HANDSHAKE != 0 { add_flag(mut b, "handshake") }
     if n.flags & NOADDR != 0 { add_flag(mut b, "noaddr") }
@@ -321,7 +326,7 @@ pub fn State.node_line(st: State, idx: u64, for_replica_list: bool) -> str {
     }
     b.push_str(flags)
     b.push_byte(' ')
-    if n.is_master() { b.push_byte('-') } else { b.push_str(n.master_id) }
+    if n.is_slave() { b.push_str(n.master_id) } else { b.push_byte('-') }
     b.push_str(" ${n.ping_sent} ${n.pong_recv} ${n.config_epoch} ${if n.link_state != 0 { "connected" } else { "disconnected" }}")
     if !for_replica_list {
         let slots = std.bytes.Bytes.new()
@@ -367,6 +372,7 @@ pub fn State.config_text(st: State) -> str {
     let b = std.bytes.Bytes.new()
     for i in 0..st.nodes.len() {
         let n = st.nodes[i]
+        if n.flags & HANDSHAKE != 0 { continue }
         b.push_str(n.id)
         b.push_byte(' ')
         b.push_str(addr_of(n, true))
@@ -375,7 +381,7 @@ pub fn State.config_text(st: State) -> str {
         if copy.flags & MYSELF != 0 { copy.flags = copy.flags | MYSELF }
         b.push_str(flag_names(copy))
         b.push_byte(' ')
-        if n.is_master() { b.push_byte('-') } else { b.push_str(n.master_id) }
+        if n.is_slave() { b.push_str(n.master_id) } else { b.push_byte('-') }
         b.push_str(" ${if n.is_self() { 0 } else { n.ping_sent }} ${if n.is_self() { 0 } else { n.pong_recv }} ${n.config_epoch} ${if n.link_state != 0 { "connected" } else { "disconnected" }}")
         let slots = std.bytes.Bytes.new()
         st.ranges_of(i, mut slots)
@@ -675,6 +681,8 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     if (ctx.config_get(b"cluster-enabled") ?? "no") != "yes" { return }
     let st = pulse.cluster.new_state()
     st.on = true
+    ctx.mix_rand(ctx.process.id.to_u64() ^ now.to_u64())
+    st.secret = ctx.new_run_id()
     st.init_slots()
     let name = ctx.config_get(b"cluster-config-file") ?? "nodes.conf"
     st.config_file = name.clone()
@@ -746,5 +754,5 @@ pub fn config_changed(mut ctx: pulse.ctx.Ctx, name: [u8], value: str) {
         || pulse.ctx.eq_ci(name, "cluster-announce-human-nodename") || pulse.ctx.eq_ci(name, "cluster-announce-port")
         || pulse.ctx.eq_ci(name, "cluster-announce-bus-port") || pulse.ctx.eq_ci(name, "cluster-announce-tls-port")
         || pulse.ctx.eq_ci(name, "cluster-replica-no-failover")
-    if address_changed { ctx.cluster.dirty = true }
+    if address_changed { pulse.cluster_io.self_changed(mut ctx, ctx.now_ms) }
 }

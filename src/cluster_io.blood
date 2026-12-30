@@ -1,13 +1,1687 @@
-/// Cluster bus connections. Stage 1 has no bus yet; stage 2 fills these in.
+/// The cluster bus: listeners, peer links, gossip, failure detection and membership.
 namespace pulse.cluster_io
 
-pub fn meet(mut ctx: pulse.ctx.Ctx, host: [u8], port: u16, bus: u16, now: i64) {
-    let _ = (host, port, bus, now)
-    let _ = ctx.cluster.on
+pub const TOKEN_BUS_LISTENER: u64 = 1_152_921_504_606_846_976
+pub const TOKEN_BUS_LINK: u64 = 2_305_843_009_213_693_952
+pub const URING_OP_BUS_POLL: u64 = 6
+pub const URING_OP_BUS_ACCEPT: u64 = 7
+
+pub const MAX_NODES: u64 = 128
+pub const MAX_LINKS: u64 = 256
+pub const MAX_OUT: u64 = 1_048_576
+pub const MAX_INBOX: u64 = 524_288
+pub const HEARTBEAT_MIN: i64 = 100
+pub const HEARTBEAT_MAX: i64 = 500
+
+pub struct Link {
+    pub fd: i32 = -1
+    pub inbound: bool = false
+    pub peer: str = ""
+    pub ip: str = ""
+    pub port: u16 = 0
+    pub connecting: bool = false
+    pub connect_ms: i64 = 0
+    pub retry_at: i64 = 0
+    pub create_ms: i64 = 0
+    pub inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub out_at: u64 = 0
+    pub poll_mode: u8 = 0
+    pub poll_armed: bool = false
+    pub sent_meet: bool = false
+    pub meet_peer: bool = false
+    pub remove: bool = false
+    pub last_io_ms: i64 = 0
+    pub tls_in: u32 = 0
+    pub tls_hs: bool = false
+    pub tls_client: Option<pulse.tls.Client> = .None
+    pub tls_send: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub tls_send_at: u64 = 0
 }
 
+pub struct Listener {
+    pub fd: i32 = -1
+    pub polled: bool = false
+    pub armed: bool = false
+}
+
+pub struct State {
+    pub listeners: Vec<Listener> = []
+    pub links: Vec<Link> = []
+    pub last_beat_ms: i64 = 0
+    /// Forgotten node ids and the time until which gossip and frames mentioning them are ignored.
+    pub banned: Vec<(str, i64)> = []
+    pub listen_port: u16 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+fn trim_nul_bytes(s: [u8]) -> str {
+    let n = std.bytes.find_byte(s, 0, s.len(), 0)
+    pulse.ctx.bytes_to_str(s[0..n])
+}
+
+fn source_ip(addr: str) -> str {
+    let a = std.bytes.of_str(addr)
+    let alen = a.len()
+    if alen == 0 { return "" }
+    if a[0] == '[' {
+        let close = std.bytes.find_byte(a, 0, alen, ']')
+        if close < alen { return pulse.ctx.bytes_to_str(a[1..close]) }
+    }
+    let mut_colon: u64 = 0
+    let i: u64 = 0
+    while i < alen { if a[i] == ':' { mut_colon = i }; i += 1 }
+    if mut_colon > 0 { return pulse.ctx.bytes_to_str(a[0..mut_colon]) }
+    addr.clone()
+}
+
+fn clean_flags(f: u16) -> u16 {
+    f & (pulse.cluster.MASTER | pulse.cluster.SLAVE | pulse.cluster.NOFAILOVER | pulse.cluster.NOADDR)
+}
+
+fn ext_of(f: pulse.cluster_bus.Frame, kind: u16) -> Option<pulse.cluster_bus.Extension> {
+    for e in f.extensions { if e.kind == kind { return .Some(e.clone()) } }
+    .None
+}
+
+fn ext_text(f: pulse.cluster_bus.Frame, kind: u16) -> Option<str> {
+    let .Some(e) = ext_of(f, kind) else { return .None }
+    let limit: u64 = if kind == 0u16 { 16u64 } else if kind == 1u16 { 8u64 } else if kind == 3u16 { 40u64 } else if kind == 4u16 { 40u64 } else { 64u64 }
+    let raw = e.data.view_of()
+    let n = pulse.cmd.least(raw.len(), limit)
+    .Some(trim_nul_bytes(raw[0..n]))
+}
+
+fn is_banned(st: pulse.cluster.State, io: State, id: str, now: i64) -> bool {
+    let _ = st
+    for (who, until) in io.banned { if who == id && until > now { return true } }
+    false
+}
+
+fn banned_clean(mut io: State, now: i64) {
+    let kept: Vec<(str, i64)> = []
+    for (who, until) in io.banned { if until > now { kept.push((who.clone(), until)) } }
+    io.banned = kept
+}
+
+fn report_add(mut n: pulse.cluster.Node, who: str, now: i64) {
+    for i in 0..n.reports.len() {
+        if n.reports[i].0 == who { n.reports[i].1 = now; return }
+    }
+    if n.reports.len() >= 128 { let _ = n.reports.try_remove(0) }
+    n.reports.push((who.clone(), now))
+}
+
+fn report_remove(mut n: pulse.cluster.Node, who: str) {
+    let kept: Vec<(str, i64)> = []
+    for (r, t) in n.reports { if r != who { kept.push((r.clone(), t)) } }
+    n.reports = kept
+}
+
+fn master_count(st: pulse.cluster.State) -> u64 {
+    let n: u64 = 0
+    for nd in st.nodes { if nd.is_master() { n += 1 } }
+    n
+}
+
+fn timeout_ms(ctx: pulse.ctx.Ctx) -> i64 {
+    let t = ctx.config_u64(b"cluster-node-timeout").to_i64()
+    if t <= 0 { 15000 } else { t }
+}
+
+fn tls_cluster_on(ctx: pulse.ctx.Ctx) -> bool {
+    (ctx.config_get(b"tls-cluster") ?? "no") == "yes"
+}
+
+fn heartbeat_interval(ctx: pulse.ctx.Ctx) -> i64 {
+    let t = timeout_ms(ctx) / 5
+    if t < HEARTBEAT_MIN { return HEARTBEAT_MIN }
+    if t > HEARTBEAT_MAX { return HEARTBEAT_MAX }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Startup and shutdown
+
+/// Opens the bus listeners. Returns an error text if one cannot be bound.
+pub fn start(mut ctx: pulse.ctx.Ctx, now: i64) -> Option<str> needs { pulse.ears.Sockets } {
+    if !ctx.cluster.on { return .None }
+    let same = ctx.cluster_io.listen_port
+    let cp = ctx.config_u64(b"cluster-port")
+    let port_u: u64 = if cp > 0 { cp } else { ctx.port.to_u64() + 10_000u64 }
+    if port_u == 0 || port_u > 65535 { return .Some("Invalid cluster bus port") }
+    let port = port_u.to_u16()
+    if ctx.cluster_io.listeners.len() > 0 && same == port { return .None }
+    ctx.cluster_io.listen_port = port
+    let words = ctx.hosts.clone()
+    if words.len() == 0 { return .None }
+    for word in words {
+        let .Some(ip) = pulse.ears.address(word) else { continue }
+        let made = try { pulse.ears.Sockets.tcp(ip, port, pulse.ears.backlog(ctx))? } catch { std.sys.IoError { kind, .. } => return .Some("Could not listen on cluster bus port $port: $kind") }
+        let (fd, _got) = made
+        ctx.cluster_io.listeners.push(Listener { fd, polled: false, armed: false })
+    }
+    for i in 1..ctx.cluster.nodes.len() {
+        if ctx.cluster.nodes[i].last_frame_ms == 0 { ctx.cluster.nodes[i].last_frame_ms = now }
+    }
+    .None
+}
+
+pub fn shutdown(mut ctx: pulse.ctx.Ctx) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    if !ctx.cluster.on { return }
+    for i in 0..ctx.cluster_io.links.len() {
+        let fd = ctx.cluster_io.links[i].fd
+        if fd >= 0 { pulse.net.Channels.close(fd); ctx.cluster_io.links[i].fd = -1 }
+        let ti = ctx.cluster_io.links[i].tls_in
+        if ti != 0 { pulse.tls.Ops.drop_conn(mut ctx, ti); ctx.cluster_io.links[i].tls_in = 0 }
+        let taken = std.mem.replace(mut ctx.cluster_io.links[i].tls_client, .None)
+        if taken is .Some(client) { pulse.tls.Outgoing.free(mut ctx, mut client) }
+    }
+    for i in 0..ctx.cluster_io.listeners.len() {
+        let fd = ctx.cluster_io.listeners[i].fd
+        if fd >= 0 { pulse.net.Channels.close(fd); ctx.cluster_io.listeners[i].fd = -1 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame construction and queueing
+
+fn self_bitmap(ctx: pulse.ctx.Ctx) -> Vec<u8> {
+    let bits = pulse.cluster_bus.empty_bitmap()
+    let target: u16 = if ctx.cluster.nodes[0].is_slave() {
+        let mid = ctx.cluster.nodes[0].master_id.clone()
+        let idx = ctx.cluster.node_by_id(mid) ?? 99999
+        if idx == 99999 { pulse.cluster.NONE } else { idx.to_u16() }
+    } else { 0u16 }
+    if target != pulse.cluster.NONE {
+        for s in 0..pulse.cluster.SLOTS {
+            if ctx.cluster.owners[s] == target { pulse.cluster_bus.bitmap_set(mut bits, s.to_u16()) }
+        }
+    }
+    bits
+}
+
+fn self_extensions(ctx: pulse.ctx.Ctx) -> Vec<pulse.cluster_bus.Extension> {
+    let r: Vec<pulse.cluster_bus.Extension> = []
+    let n = ctx.cluster.nodes[0]
+    if n.hostname.len > 0 {
+        let d = Vec.filled(16u64, 0u8)
+        let h = std.bytes.of_str(n.hostname)
+        let c = pulse.cmd.least(h.len(), 16u64)
+        for i in 0..c { d[i] = h[i] }
+        r.push(pulse.cluster_bus.Extension { kind: 0u16, data: move d })
+    }
+    if n.nodename.len > 0 {
+        let d = Vec.filled(8u64, 0u8)
+        let h = std.bytes.of_str(n.nodename)
+        let c = pulse.cmd.least(h.len(), 8u64)
+        for i in 0..c { d[i] = h[i] }
+        r.push(pulse.cluster_bus.Extension { kind: 1u16, data: move d })
+    }
+    let shard = if n.shard_id.len == 40 { n.shard_id.clone() } else { n.id.clone() }
+    let sd = Vec.with_capacity(40u64)
+    let sb = std.bytes.of_str(shard)
+    let sc = pulse.cmd.least(sb.len(), 40u64)
+    for i in 0..sc { sd.push(sb[i]) }
+    while sd.len() < 40 { sd.push(0u8) }
+    r.push(pulse.cluster_bus.Extension { kind: 3u16, data: move sd })
+    let sec = if ctx.cluster.secret.len == 40 { ctx.cluster.secret.clone() } else { n.id.clone() }
+    let fd = Vec.with_capacity(40u64)
+    let fb = std.bytes.of_str(sec)
+    let fc = pulse.cmd.least(fb.len(), 40u64)
+    for i in 0..fc { fd.push(fb[i]) }
+    while fd.len() < 40 { fd.push(0u8) }
+    r.push(pulse.cluster_bus.Extension { kind: 4u16, data: move fd })
+    r
+}
+
+fn self_gossip(ctx: pulse.ctx.Ctx) -> Vec<pulse.cluster_bus.GossipEntry> {
+    let r: Vec<pulse.cluster_bus.GossipEntry> = []
+    let self_id = ctx.cluster.nodes[0].id.clone()
+    for i in 1..ctx.cluster.nodes.len() {
+        if r.len() >= 64 { break }
+        let n = ctx.cluster.nodes[i].clone()
+        if n.id == self_id || n.id.len != 40 || (n.flags & pulse.cluster.HANDSHAKE) != 0 { continue }
+        let ping_s = if n.ping_sent > 0 { (n.ping_sent / 1000).to_u32() } else { 0u32 }
+        let pong_s = if n.pong_recv > 0 { (n.pong_recv / 1000).to_u32() } else { 0u32 }
+        let fl = n.flags & (pulse.cluster.MASTER | pulse.cluster.SLAVE | pulse.cluster.PFAIL | pulse.cluster.FAIL)
+        r.push(pulse.cluster_bus.GossipEntry {
+            id: n.id.clone(), ping_sent: ping_s, pong_recv: pong_s, ip: n.ip.clone(),
+            port: n.port, bus_port: n.bus_port, flags: fl,
+        })
+    }
+    r
+}
+
+fn make_frame(ctx: pulse.ctx.Ctx, kind: u16, with_gossip: bool, with_ext: bool, payload: Vec<u8>) -> pulse.cluster_bus.Frame {
+    let n = ctx.cluster.nodes[0]
+    let f = pulse.cluster_bus.Frame {
+        kind, port: n.port, current_epoch: ctx.cluster.current_epoch,
+        config_epoch: n.config_epoch, offset: if ctx.repl.offset > 0 { ctx.repl.offset.to_u64() } else { 0u64 },
+        sender: n.id.clone(), slots: self_bitmap(ctx), slaveof: if n.is_slave() { n.master_id.clone() } else { "" },
+        ip: n.ip.clone(), extensions: if with_ext { self_extensions(ctx) } else { [] },
+        bus_port: n.bus_port, flags: n.flags,
+        flags2: if kind == 0u16 || kind == 1u16 || kind == 2u16 { 0x0104u16 } else { 0x0004u16 },
+        gossip: if with_gossip { self_gossip(ctx) } else { [] }, payload: payload.clone(),
+    }
+    f
+}
+
+fn frame_bytes(ctx: pulse.ctx.Ctx, kind: u16, with_gossip: bool, with_ext: bool, payload: Vec<u8>) -> Vec<u8> {
+    let f = make_frame(ctx, kind, with_gossip, with_ext, payload)
+    pulse.cluster_bus.encode(f)
+}
+
+fn stats_sent(mut ctx: pulse.ctx.Ctx, kind: u16) {
+    let k = kind.to_u64()
+    if k < pulse.cluster.STAT_KINDS { ctx.cluster.stats_sent[k] += 1 }
+}
+
+fn stats_recv(mut ctx: pulse.ctx.Ctx, kind: u16) {
+    let k = kind.to_u64()
+    if k < pulse.cluster.STAT_KINDS { ctx.cluster.stats_recv[k] += 1 }
+}
+
+fn queue_link(mut ctx: pulse.ctx.Ctx, idx: u64, data: [u8], kind: u16) -> bool {
+    if idx >= ctx.cluster_io.links.len() { return false }
+    if ctx.cluster_io.links[idx].remove || ctx.cluster_io.links[idx].fd < 0 { return false }
+    let pending = ctx.cluster_io.links[idx].outbox.len() - ctx.cluster_io.links[idx].out_at
+    if pending + data.len > MAX_OUT {
+        ctx.cluster_io.links[idx].remove = true
+        return false
+    }
+    ctx.cluster_io.links[idx].outbox.push_bytes(data)
+    stats_sent(mut ctx, kind)
+    true
+}
+
+fn queue_peer(mut ctx: pulse.ctx.Ctx, peer: str, data: [u8], kind: u16) -> bool {
+    // Prefer an outgoing link, then any live one.
+    let first: i64 = -1
+    let second: i64 = -1
+    for i in 0..ctx.cluster_io.links.len() {
+        let l = ctx.cluster_io.links[i]
+        if l.fd < 0 || l.connecting || l.remove || l.peer != peer { continue }
+        if !l.inbound && first < 0 { first = i.to_i64() }
+        else if second < 0 { second = i.to_i64() }
+    }
+    if first >= 0 { return queue_link(mut ctx, first.to_u64(), data, kind) }
+    if second >= 0 { return queue_link(mut ctx, second.to_u64(), data, kind) }
+    false
+}
+
+/// Queues a cluster-wide PUBLISH (or a replica-directed PUBLISH_SHARD) frame.
+pub fn broadcast_publish(mut ctx: pulse.ctx.Ctx, shard: bool, channel: [u8], message: [u8], now: i64) {
+    let _ = now
+    if !ctx.cluster.on { return }
+    let kind: u16 = if shard { 10u16 } else { 4u16 }
+    let payload = std.bytes.Bytes.with_capacity(8u64 + channel.len + message.len)
+    payload.push_u32_be(channel.len.to_u32())
+    payload.push_u32_be(message.len.to_u32())
+    payload.push_bytes(channel)
+    payload.push_bytes(message)
+    let data = frame_bytes(ctx, kind, false, false, payload.into_vec())
+    let self_id = ctx.cluster.nodes[0].id.clone()
+    if shard {
+        for i in 1..ctx.cluster.nodes.len() {
+            let n = ctx.cluster.nodes[i].clone()
+            if n.is_slave() && n.master_id == self_id {
+                let _ = queue_peer(mut ctx, n.id.clone(), data, kind)
+            }
+        }
+    } else {
+        for i in 1..ctx.cluster.nodes.len() {
+            let n = ctx.cluster.nodes[i].clone()
+            if n.id == self_id || (n.flags & pulse.cluster.HANDSHAKE) != 0 { continue }
+            let _ = queue_peer(mut ctx, n.id.clone(), data, kind)
+        }
+    }
+}
+
+/// Sends an UPDATE message with node `idx`'s slots and config epoch to peers.
+pub fn broadcast_update(mut ctx: pulse.ctx.Ctx, idx: u64, now: i64) {
+    let _ = now
+    if !ctx.cluster.on || idx >= ctx.cluster.nodes.len() { return }
+    let node = ctx.cluster.nodes[idx]
+    let payload = std.bytes.Bytes.with_capacity(2096u64)
+    payload.push_u64_be(node.config_epoch)
+    let idb = std.bytes.of_str(node.id)
+    let c = pulse.cmd.least(idb.len(), 40u64)
+    for i in 0..c { payload.push_byte(idb[i]) }
+    while payload.len() < 48 { payload.push_byte(0u8) }
+    let bits = pulse.cluster_bus.empty_bitmap()
+    for s in 0..pulse.cluster.SLOTS {
+        if ctx.cluster.owners[s] == idx.to_u16() { pulse.cluster_bus.bitmap_set(mut bits, s.to_u16()) }
+    }
+    payload.push_bytes(bits)
+    let data = frame_bytes(ctx, 7u16, false, false, payload.into_vec())
+    let self_id = ctx.cluster.nodes[0].id.clone()
+    for i in 1..ctx.cluster.nodes.len() {
+        let n = ctx.cluster.nodes[i].clone()
+        if n.id == self_id || (n.flags & pulse.cluster.HANDSHAKE) != 0 { continue }
+        let _ = queue_peer(mut ctx, n.id.clone(), data, 7u16)
+    }
+}
+
+pub fn broadcast_fail(mut ctx: pulse.ctx.Ctx, target_id: str, now: i64) {
+    let _ = now
+    if !ctx.cluster.on { return }
+    let payload = std.bytes.Bytes.with_capacity(40u64)
+    let b = std.bytes.of_str(target_id)
+    let c = pulse.cmd.least(b.len(), 40u64)
+    for i in 0..c { payload.push_byte(b[i]) }
+    while payload.len() < 40 { payload.push_byte(0u8) }
+    let data = frame_bytes(ctx, 3u16, false, false, payload.into_vec())
+    let self_id = ctx.cluster.nodes[0].id.clone()
+    for i in 1..ctx.cluster.nodes.len() {
+        let n = ctx.cluster.nodes[i].clone()
+        if n.id == self_id || (n.flags & pulse.cluster.HANDSHAKE) != 0 { continue }
+        let _ = queue_peer(mut ctx, n.id.clone(), data, 3u16)
+    }
+}
+
+/// Sends a PING with our current state now, so a role or address change spreads quickly.
+pub fn notify_self(mut ctx: pulse.ctx.Ctx, now: i64) {
+    if !ctx.cluster.on { return }
+    let data = frame_bytes(ctx, 0u16, true, true, [])
+    let self_id = ctx.cluster.nodes[0].id.clone()
+    let i: u64 = 1
+    while i < ctx.cluster.nodes.len() {
+        let n = ctx.cluster.nodes[i].clone()
+        if n.id == self_id || (n.flags & pulse.cluster.HANDSHAKE) != 0 { i += 1; continue }
+        if queue_peer(mut ctx, n.id.clone(), data, 0u16) { ctx.cluster.nodes[i].ping_sent = now }
+        i += 1
+    }
+}
+
+fn owned_by_self(ctx: pulse.ctx.Ctx) -> u64 {
+    let n: u64 = 0
+    for s in 0..pulse.cluster.SLOTS { if ctx.cluster.owners[s] == 0u16 { n += 1 } }
+    n
+}
+
+fn bump_self_epoch(mut ctx: pulse.ctx.Ctx, floor: u64) -> u64 {
+    let base = if ctx.cluster.current_epoch > floor { ctx.cluster.current_epoch } else { floor }
+    let next = base + 1
+    ctx.cluster.current_epoch = next
+    ctx.cluster.nodes[0].config_epoch = next
+    ctx.cluster.dirty = true
+    next
+}
+
+fn bitmap_overlaps_self(ctx: pulse.ctx.Ctx, bits: [u8]) -> bool {
+    if ctx.cluster.owners.len() != pulse.cluster.SLOTS { return false }
+    for s in 0..pulse.cluster.SLOTS {
+        if ctx.cluster.owners[s] == 0u16 && pulse.cluster_bus.bitmap_get(bits, s.to_u16()) { return true }
+    }
+    false
+}
+
+/// CLUSTER MEET: records a handshake node; the event loop connects and sends MEET.
+pub fn meet(mut ctx: pulse.ctx.Ctx, host: [u8], port: u16, bus: u16, now: i64) {
+    if !ctx.cluster.on { return }
+    if ctx.cluster.nodes[0].is_master() && ctx.cluster.nodes[0].config_epoch == 0 && ctx.cluster.nodes.len() > 1 {
+        let _ = bump_self_epoch(mut ctx, 0);
+    }
+    let ip_text = pulse.ctx.bytes_to_str(host)
+    let ip = if ip_text == "localhost" { "127.0.0.1" } else { ip_text }
+    for i in 1..ctx.cluster.nodes.len() {
+        let n = ctx.cluster.nodes[i].clone()
+        if n.port == port && n.ip == ip {
+            if (n.flags & pulse.cluster.HANDSHAKE) != 0 && bus > 0 { ctx.cluster.nodes[i].bus_port = bus }
+            return
+        }
+    }
+    if ctx.cluster.nodes.len() >= MAX_NODES { return }
+    let id = ctx.new_run_id()
+    let node = pulse.cluster.Node {
+        id: id.clone(), shard_id: "", ip, port, bus_port: bus,
+        flags: pulse.cluster.HANDSHAKE, created_ms: now, last_frame_ms: now, link_state: 0,
+    }
+    let _ = ctx.cluster.add_node(node)
+    ctx.cluster.dirty = true
+}
+
+/// Records a local slot change so peers learn it now. `idx` is the owner node.
+pub fn slots_changed(mut ctx: pulse.ctx.Ctx, idx: u64, now: i64) {
+    ctx.cluster.refresh_state(now)
+    ctx.cluster.dirty = true
+    broadcast_update(mut ctx, idx, now)
+}
+
+pub fn self_changed(mut ctx: pulse.ctx.Ctx, now: i64) {
+    ctx.cluster.refresh_state(now)
+    ctx.cluster.dirty = true
+    notify_self(mut ctx, now)
+}
+
+// ---------------------------------------------------------------------------
+// Links and I/O
+
+fn link_index(ctx: pulse.ctx.Ctx, fd: i32) -> i64 {
+    for i in 0..ctx.cluster_io.links.len() {
+        if ctx.cluster_io.links[i].fd == fd { return i.to_i64() }
+    }
+    -1
+}
+
+fn close_fd(mut ctx: pulse.ctx.Ctx, idx: u64, now: i64, retry: bool) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    let fd = ctx.cluster_io.links[idx].fd
+    if fd >= 0 { pulse.net.Channels.close(fd) }
+    ctx.cluster_io.links[idx].fd = -1
+    ctx.cluster_io.links[idx].poll_mode = 0
+    ctx.cluster_io.links[idx].poll_armed = false
+    ctx.cluster_io.links[idx].connecting = false
+    ctx.cluster_io.links[idx].outbox.clear()
+    ctx.cluster_io.links[idx].out_at = 0
+    ctx.cluster_io.links[idx].inbox.clear()
+    ctx.cluster_io.links[idx].tls_send.clear()
+    ctx.cluster_io.links[idx].tls_send_at = 0
+    ctx.cluster_io.links[idx].tls_hs = false
+    let ti = ctx.cluster_io.links[idx].tls_in
+    if ti != 0 { pulse.tls.Ops.drop_conn(mut ctx, ti); ctx.cluster_io.links[idx].tls_in = 0 }
+    let taken = std.mem.replace(mut ctx.cluster_io.links[idx].tls_client, .None)
+    if taken is .Some(client) { pulse.tls.Outgoing.free(mut ctx, mut client) }
+    if retry && !ctx.cluster_io.links[idx].inbound && !ctx.cluster_io.links[idx].remove {
+        ctx.cluster_io.links[idx].retry_at = now + 300
+    } else {
+        ctx.cluster_io.links[idx].remove = true
+    }
+}
+
+fn compact_links(mut ctx: pulse.ctx.Ctx) {
+    let kept: Vec<Link> = []
+    for l in ctx.cluster_io.links { if !l.remove { kept.push(l.clone()) } }
+    ctx.cluster_io.links = kept
+}
+
+fn add_incoming(mut ctx: pulse.ctx.Ctx, fd: i32, now: i64) needs { pulse.net.Channels, pulse.tls.Ops } {
+    if !ctx.cluster.on || ctx.cluster_io.links.len() >= MAX_LINKS {
+        pulse.net.Channels.close(fd)
+        return
+    }
+    let tls_idx: u32 = 0
+    if tls_cluster_on(ctx) {
+        match pulse.tls.Ops.alloc_server(mut ctx, now) {
+            .Ok(i) => tls_idx = i,
+            .Err(_) => { pulse.net.Channels.close(fd); return },
+        }
+    }
+    ctx.cluster_io.links.push(Link {
+        fd, inbound: true, create_ms: now, last_io_ms: now, ip: "", port: 0, tls_in: tls_idx,
+    })
+}
+
+/// Accepts pending connections on bus listener `idx`. Returns how many were accepted.
+pub fn accept_pending(mut ctx: pulse.ctx.Ctx, idx: u64, now: i64) needs { std.sys.Net, pulse.net.Channels, pulse.tls.Ops } {
+    if idx >= ctx.cluster_io.listeners.len() { return }
+    let lfd = ctx.cluster_io.listeners[idx].fd
+    if lfd < 0 { return }
+    let loop_guard: u64 = 0
+    while loop_guard < 64 {
+        let l = std.os.from_raw(lfd)
+        let got: i32 = try {
+            let fd = std.sys.Net.accept_nonblocking(l)?
+            std.os.into_raw(move fd)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { -1 } else { -2 }
+            }
+        }
+        let _ = std.os.into_raw(move l)
+        if got < 0 { break }
+        add_incoming(mut ctx, got, now)
+    }
+}
+
+/// Handles a poll event for a bus link `fd`.
+pub fn on_poll_event(mut ctx: pulse.ctx.Ctx, fd: i32, readable: bool, writable: bool, hangup: bool, error: bool, now: i64) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    let idx = link_index(ctx, fd)
+    if idx < 0 { return }
+    let li = idx.to_u64()
+    if error || (hangup && !readable) {
+        close_fd(mut ctx, li, now, true)
+        return
+    }
+    if readable {
+        if !read_link(mut ctx, li, now) { close_fd(mut ctx, li, now, true); return }
+    }
+    if writable { let _ = flush_link(mut ctx, li, now); }
+}
+
+fn read_link(mut ctx: pulse.ctx.Ctx, li: u64, now: i64) -> bool needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    if li >= ctx.cluster_io.links.len() { return false }
+    let fd = ctx.cluster_io.links[li].fd
+    if fd < 0 { return false }
+    let sip = source_ip(pulse.net.Channels.peer(fd))
+    // Accepted connection doing the server side of TLS.
+    if ctx.cluster_io.links[li].tls_in != 0 {
+        let tidx = ctx.cluster_io.links[li].tls_in
+        let rounds: u64 = 0
+        while rounds < 16 {
+            let inbox = std.mem.replace(mut ctx.cluster_io.links[li].inbox, std.bytes.Bytes.new())
+            let io = pulse.tls.Ops.recv_epoll(mut ctx, tidx, fd, mut inbox, MAX_INBOX, 1_000_000_000)
+            ctx.cluster_io.links[li].inbox = inbox
+            if io is .Failed || io is .Closed { return false }
+            if ctx.cluster_io.links[li].inbox.len() > MAX_INBOX { return false }
+            if io is .Data {
+                if !feed(mut ctx, li, sip, now) { return false }
+                rounds += 1
+                continue
+            }
+            break
+        }
+        return true
+    }
+    // Outgoing connection doing the client side of TLS.
+    let is_out_tls = ctx.cluster_io.links[li].tls_client is .Some(_)
+    if ctx.cluster_io.links[li].tls_hs || is_out_tls {
+        let taken = std.mem.replace(mut ctx.cluster_io.links[li].tls_client, .None)
+        let .Some(client) = taken else { return false }
+        let c = client
+        let raw = std.bytes.Bytes.with_capacity(16_384)
+        let r = pulse.net.Channels.recv(fd, mut raw, 16_384)
+        if r < 0 {
+            if r == -1 {
+                ctx.cluster_io.links[li].tls_client = .Some(move c)
+                return true
+            }
+            pulse.tls.Outgoing.free(mut ctx, mut c)
+            return false
+        }
+        if r == 0 {
+            pulse.tls.Outgoing.free(mut ctx, mut c)
+            return false
+        }
+        ctx.cluster_io.links[li].last_io_ms = now
+        let hs = pulse.tls.Outgoing.handshake_feed(mut ctx, mut c, raw.view_of())
+        if hs < 0 || pulse.tls.Outgoing.is_fatal(c) {
+            pulse.tls.Outgoing.free(mut ctx, mut c)
+            return false
+        }
+        let newly = ctx.cluster_io.links[li].tls_hs && pulse.tls.Outgoing.handshake_done(c)
+        if newly {
+            ctx.cluster_io.links[li].tls_hs = false
+            on_connected(mut ctx, li, now)
+        }
+        let plain = std.bytes.Bytes.new()
+        let closed = false
+        let fatal = false
+        if pulse.tls.Outgoing.handshake_done(c) {
+            let buf: [u8; 16_384] = [0; 16_384]
+            let rounds: u64 = 0
+            while rounds < 16 {
+                let n = pulse.tls.Outgoing.read_plain(mut ctx, mut c, mut buf)
+                if n > 0 {
+                    plain.push_bytes(buf[0..n.to_u64()])
+                    rounds += 1
+                    continue
+                }
+                if n == -1 { break }
+                if n == 0 { closed = true; break }
+                fatal = true
+                break
+            }
+        }
+        if fatal || pulse.tls.Outgoing.is_fatal(c) {
+            pulse.tls.Outgoing.free(mut ctx, mut c)
+            return false
+        }
+        ctx.cluster_io.links[li].tls_client = .Some(move c)
+        if plain.len() > 0 {
+            ctx.cluster_io.links[li].inbox.push_bytes(plain.view_of())
+            if ctx.cluster_io.links[li].inbox.len() > MAX_INBOX { return false }
+            if !feed(mut ctx, li, sip, now) { return false }
+        }
+        return !closed
+    }
+    // Plain TCP.
+    let rounds: u64 = 0
+    while rounds < 16 {
+        let r = pulse.net.Channels.recv(fd, mut ctx.cluster_io.links[li].inbox, 65_536u64)
+        if r > 0 {
+            ctx.cluster_io.links[li].last_io_ms = now
+            if ctx.cluster_io.links[li].inbox.len() > MAX_INBOX { return false }
+            if !feed(mut ctx, li, sip, now) { return false }
+            continue
+        }
+        if r == 0 { return false }
+        if r == -1 { return true }
+        return false
+    }
+    true
+}
+
+/// Feeds complete frames in a link's inbox to the membership logic.
+fn feed(mut ctx: pulse.ctx.Ctx, li: u64, source: str, now: i64) -> bool {
+    if li >= ctx.cluster_io.links.len() { return false }
+    let rounds: u64 = 0
+    while rounds < 512 {
+        if ctx.cluster_io.links[li].inbox.len() == 0 { return true }
+        let decoded = pulse.cluster_bus.decode(ctx.cluster_io.links[li].inbox.view_of())
+        match decoded {
+            .Need => return true,
+            .Bad => return false,
+            .Frame { frame, used } => {
+                if used == 0 { return false }
+                let keep = process_frame(mut ctx, li, frame, source, now)
+                if !keep { return false }
+                let total = ctx.cluster_io.links[li].inbox.len()
+                if used >= total { ctx.cluster_io.links[li].inbox.clear() }
+                else { ctx.cluster_io.links[li].inbox.consume(used) }
+            },
+        }
+        rounds += 1
+    }
+    // Too many tiny frames in one batch: let the loop take a breath but keep the connection.
+    true
+}
+
+fn flush_link(mut ctx: pulse.ctx.Ctx, li: u64, now: i64) -> bool needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    if li >= ctx.cluster_io.links.len() { return false }
+    if ctx.cluster_io.links[li].remove { return false }
+    let fd = ctx.cluster_io.links[li].fd
+    if fd < 0 { return false }
+    if ctx.cluster_io.links[li].connecting { return true }
+    // Accepted TLS connection.
+    if ctx.cluster_io.links[li].tls_in != 0 {
+        let tidx = ctx.cluster_io.links[li].tls_in
+        let out_at = ctx.cluster_io.links[li].out_at
+        let outbox = std.mem.replace(mut ctx.cluster_io.links[li].outbox, std.bytes.Bytes.new())
+        let res = pulse.tls.Ops.flush_epoll(mut ctx, tidx, fd, mut outbox, out_at, 65_536u64, false, false)
+        ctx.cluster_io.links[li].outbox = outbox
+        ctx.cluster_io.links[li].out_at = res.out_at
+        ctx.cluster_io.links[li].last_io_ms = now
+        return res.kind != .Failed
+    }
+    // Outgoing TLS connection.
+    let is_out_tls = ctx.cluster_io.links[li].tls_client is .Some(_)
+    if ctx.cluster_io.links[li].tls_hs || is_out_tls {
+        let taken = std.mem.replace(mut ctx.cluster_io.links[li].tls_client, .None)
+        let .Some(client) = taken else { return false }
+        let c = client
+        if ctx.cluster_io.links[li].tls_hs {
+            let hs = pulse.tls.Outgoing.handshake_feed(mut ctx, mut c, [])
+            if hs < 0 || pulse.tls.Outgoing.is_fatal(c) {
+                pulse.tls.Outgoing.free(mut ctx, mut c)
+                return false
+            }
+            if pulse.tls.Outgoing.handshake_done(c) {
+                ctx.cluster_io.links[li].tls_hs = false
+                on_connected(mut ctx, li, now)
+            }
+        }
+        let failed = false
+        let buf: [u8; 16_384] = [0; 16_384]
+        // Move any fresh ciphertext into our send buffer.
+        let drain_rounds: u64 = 0
+        while drain_rounds < 32 {
+            if pulse.tls.Outgoing.pending_out(c) == 0 { break }
+            let n = pulse.tls.Outgoing.take_out(mut c, mut buf)
+            if n <= 0 { break }
+            ctx.cluster_io.links[li].tls_send.push_bytes(buf[0..n.to_u64()])
+            drain_rounds += 1
+        }
+        // Send what is already sealed.
+        if ctx.cluster_io.links[li].tls_send.len() > ctx.cluster_io.links[li].tls_send_at {
+            let at = ctx.cluster_io.links[li].tls_send_at
+            let n = pulse.net.Channels.send(fd, ctx.cluster_io.links[li].tls_send, at)
+            if n > 0 {
+                ctx.cluster_io.links[li].tls_send_at += n.to_u64()
+                ctx.cluster_io.links[li].last_io_ms = now
+                if ctx.cluster_io.links[li].tls_send_at >= ctx.cluster_io.links[li].tls_send.len() {
+                    ctx.cluster_io.links[li].tls_send.clear()
+                    ctx.cluster_io.links[li].tls_send_at = 0
+                    if ctx.cluster_io.links[li].tls_send.cap() > 65_536u64 { ctx.cluster_io.links[li].tls_send = std.bytes.Bytes.new() }
+                }
+            } else if n == -2 {
+                failed = true
+            }
+        }
+        let blocked = ctx.cluster_io.links[li].tls_send.len() > ctx.cluster_io.links[li].tls_send_at
+        // Encrypt queued plaintext once the handshake is done.
+        if !failed && !blocked && pulse.tls.Outgoing.handshake_done(c) && ctx.cluster_io.links[li].outbox.len() > ctx.cluster_io.links[li].out_at {
+            let out_at = ctx.cluster_io.links[li].out_at
+            let plain = std.mem.replace(mut ctx.cluster_io.links[li].outbox, std.bytes.Bytes.new())
+            let data = plain.view_of()
+            let total = data.len()
+            let off = out_at
+            while off < total && !failed {
+                let take = pulse.cmd.least(16_384u64, total - off)
+                let w = pulse.tls.Outgoing.write_plain(mut ctx, mut c, data[off..off + take])
+                if w <= 0 {
+                    failed = true
+                    break
+                }
+                off += w.to_u64()
+                let rounds: u64 = 0
+                while rounds < 32 {
+                    if pulse.tls.Outgoing.pending_out(c) == 0 { break }
+                    let n = pulse.tls.Outgoing.take_out(mut c, mut buf)
+                    if n <= 0 { break }
+                    ctx.cluster_io.links[li].tls_send.push_bytes(buf[0..n.to_u64()])
+                    rounds += 1
+                }
+            }
+            if off < total {
+                let rem = std.bytes.Bytes.with_capacity(total - off)
+                rem.push_bytes(data[off..total])
+                rem.push_bytes(ctx.cluster_io.links[li].outbox.view_of())
+                ctx.cluster_io.links[li].outbox = rem
+                ctx.cluster_io.links[li].out_at = 0
+            } else {
+                ctx.cluster_io.links[li].outbox = std.bytes.Bytes.new()
+                ctx.cluster_io.links[li].out_at = 0
+            }
+            // Try to send the ciphertext just produced.
+            if !failed && ctx.cluster_io.links[li].tls_send.len() > ctx.cluster_io.links[li].tls_send_at {
+                let at = ctx.cluster_io.links[li].tls_send_at
+                let n = pulse.net.Channels.send(fd, ctx.cluster_io.links[li].tls_send, at)
+                if n > 0 {
+                    ctx.cluster_io.links[li].tls_send_at += n.to_u64()
+                    ctx.cluster_io.links[li].last_io_ms = now
+                    if ctx.cluster_io.links[li].tls_send_at >= ctx.cluster_io.links[li].tls_send.len() {
+                        ctx.cluster_io.links[li].tls_send.clear()
+                        ctx.cluster_io.links[li].tls_send_at = 0
+                    }
+                } else if n == -2 {
+                    failed = true
+                }
+            }
+        }
+        if failed || pulse.tls.Outgoing.is_fatal(c) {
+            pulse.tls.Outgoing.free(mut ctx, mut c)
+            return false
+        }
+        ctx.cluster_io.links[li].tls_client = .Some(move c)
+        return true
+    }
+    // Plain TCP.
+    let rounds: u64 = 0
+    while rounds < 32 {
+        let at = ctx.cluster_io.links[li].out_at
+        let total = ctx.cluster_io.links[li].outbox.len()
+        if at >= total { break }
+        let n = pulse.net.Channels.send(fd, ctx.cluster_io.links[li].outbox, at)
+        if n > 0 {
+            ctx.cluster_io.links[li].out_at = at + n.to_u64()
+            ctx.cluster_io.links[li].last_io_ms = now
+            rounds += 1
+            continue
+        }
+        if n == -1 { return true }
+        return false
+    }
+    let at = ctx.cluster_io.links[li].out_at
+    let total = ctx.cluster_io.links[li].outbox.len()
+    if at >= total {
+        ctx.cluster_io.links[li].outbox.clear()
+        ctx.cluster_io.links[li].out_at = 0
+        if ctx.cluster_io.links[li].outbox.cap() > 65_536u64 { ctx.cluster_io.links[li].outbox = std.bytes.Bytes.new() }
+    } else if at > total / 2 {
+        ctx.cluster_io.links[li].outbox.consume(at)
+        ctx.cluster_io.links[li].out_at = 0
+    }
+    true
+}
+
+/// Flushes all pending bus frames without blocking.
+pub fn flush(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    if !ctx.cluster.on { return }
+    let i: u64 = 0
+    while i < ctx.cluster_io.links.len() {
+        let fd = ctx.cluster_io.links[i].fd
+        if fd >= 0 && !ctx.cluster_io.links[i].connecting && !ctx.cluster_io.links[i].remove {
+            if link_wants_write(ctx, i) {
+                if !flush_link(mut ctx, i, now) { close_fd(mut ctx, i, now, true) }
+            }
+        }
+        if ctx.cluster_io.links[i].remove && ctx.cluster_io.links[i].fd >= 0 {
+            close_fd(mut ctx, i, now, false)
+        }
+        i += 1
+    }
+    compact_links(mut ctx)
+}
+
+pub fn has_pending(ctx: pulse.ctx.Ctx) -> bool {
+    if !ctx.cluster.on { return false }
+    for l in ctx.cluster_io.links {
+        if l.fd >= 0 && (l.outbox.len() > l.out_at || l.connecting || l.tls_send.len() > l.tls_send_at || l.tls_hs) { return true }
+    }
+    for l in ctx.cluster_io.listeners { if l.fd >= 0 && !l.armed && !l.polled { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Poll and io_uring registration
+
+pub fn sync_poll(mut poll: std.sys.Poller, mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Poll, pulse.tls.Ops, pulse.tls.Outgoing } {
+    let _ = now
+    if !ctx.cluster.on { return }
+    for i in 0..ctx.cluster_io.listeners.len() {
+        let fd = ctx.cluster_io.listeners[i].fd
+        if fd < 0 || ctx.cluster_io.listeners[i].polled { continue }
+        let ok = try {
+            std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: TOKEN_BUS_LISTENER + i }, std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok { ctx.cluster_io.listeners[i].polled = true }
+    }
+    for i in 0..ctx.cluster_io.links.len() {
+        let l = ctx.cluster_io.links[i]
+        if l.fd < 0 || l.connecting || l.remove { continue }
+        let want: u8 = if link_wants_write(ctx, i) { 2u8 } else { 1u8 }
+        let fd = l.fd
+        let token = std.sys.Token { raw: TOKEN_BUS_LINK + fd.to_u64() }
+        let changed = ctx.cluster_io.links[i].poll_mode != want
+        if !changed { continue }
+        let ok = try {
+            if ctx.cluster_io.links[i].poll_mode == 0 {
+                if want == 2u8 {
+                    std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable).with(.Writable))?
+                } else {
+                    std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))?
+                }
+            } else {
+                if want == 2u8 {
+                    std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Readable).with(.Writable))?
+                } else {
+                    std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Readable))?
+                }
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok { ctx.cluster_io.links[i].poll_mode = want }
+    }
+}
+
+pub fn arm_uring(mut ring: std.sys.Uring, mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Net } {
+    let _ = now
+    if !ctx.cluster.on { return }
+    for i in 0..ctx.cluster_io.listeners.len() {
+        if ctx.cluster_io.listeners[i].fd < 0 || ctx.cluster_io.listeners[i].armed { continue }
+        let lfd = ctx.cluster_io.listeners[i].fd
+        let f = std.os.from_raw(lfd)
+        let ok = if std.sys.Net.native_fd(f) is .Some(nat) {
+            ring.push_accept(nat, op_data(URING_OP_BUS_ACCEPT, i.to_i32()))
+        } else { false }
+        let _ = std.os.into_raw(move f)
+        if ok { ctx.cluster_io.listeners[i].armed = true }
+    }
+    for i in 0..ctx.cluster_io.links.len() {
+        let l = ctx.cluster_io.links[i]
+        if l.fd < 0 || l.connecting || l.remove || l.poll_armed { continue }
+        let f = std.os.from_raw(l.fd)
+        let ok = if std.sys.Net.native_fd(f) is .Some(nat) {
+            ring.push_poll_mshot(nat, op_data(URING_OP_BUS_POLL, l.fd))
+        } else { false }
+        let _ = std.os.into_raw(move f)
+        if ok { ctx.cluster_io.links[i].poll_armed = true }
+    }
+}
+
+fn op_data(op: u64, fd: i32) -> u64 { (op << 32) | fd.to_u64() }
+
+pub fn mark_unarmed(mut ctx: pulse.ctx.Ctx, fd: i32) {
+    let i = link_index(ctx, fd)
+    if i >= 0 { ctx.cluster_io.links[i.to_u64()].poll_armed = false }
+}
+
+pub fn mark_listener_unarmed(mut ctx: pulse.ctx.Ctx, idx: u32) {
+    if idx.to_u64() < ctx.cluster_io.listeners.len() { ctx.cluster_io.listeners[idx.to_u64()].armed = false }
+}
+
+pub fn uring_poll_event(mut ctx: pulse.ctx.Ctx, fd: i32, now: i64) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    let i = link_index(ctx, fd)
+    if i < 0 {
+        // The poll watch outlived its link; close the descriptor if it is ours.
+        return
+    }
+    let li = i.to_u64()
+    if !read_link(mut ctx, li, now) {
+        close_fd(mut ctx, li, now, true)
+        return
+    }
+    if link_wants_write(ctx, li) {
+        let _ = flush_link(mut ctx, li, now)
+    }
+}
+
+pub fn uring_accepted(mut ctx: pulse.ctx.Ctx, listener_idx: u32, fd: i32, now: i64) needs { pulse.net.Channels, pulse.tls.Ops } {
+    if listener_idx.to_u64() < ctx.cluster_io.listeners.len() {
+        ctx.cluster_io.listeners[listener_idx.to_u64()].armed = false
+    }
+    if fd < 0 { return }
+    add_incoming(mut ctx, fd, now)
+}
+
+// ---------------------------------------------------------------------------
+// Membership
+
+fn find_placeholder(ctx: pulse.ctx.Ctx, ip: str, port: u16) -> i64 {
+    for i in 1..ctx.cluster.nodes.len() {
+        let n = ctx.cluster.nodes[i].clone()
+        if (n.flags & pulse.cluster.HANDSHAKE) == 0 { continue }
+        let default_bus = port.to_u64() + 10_000u64
+        if n.port == port && (n.ip == ip || n.bus_port.to_u64() == default_bus) { return i.to_i64() }
+    }
+    -1
+}
+
+fn set_owners_for_new_node(mut ctx: pulse.ctx.Ctx, removed_idx: u64, new_idx: u64) {
+    // add_node appended at the end, so the new node's index is new_idx. remove_node remapped old ones.
+    let _ = (removed_idx, new_idx)
+}
+
+fn new_node_from_frame(ctx: pulse.ctx.Ctx, frame: pulse.cluster_bus.Frame, ip: str, now: i64) -> Option<pulse.cluster.Node> {
+    let flags = clean_flags(frame.flags)
+    let master_id = if flags & pulse.cluster.SLAVE != 0 { frame.slaveof.clone() } else { "" }
+    let shard = ext_text(frame, 3u16) ?? frame.sender.clone()
+    let hostname = ext_text(frame, 0u16) ?? ""
+    let nodename = ext_text(frame, 1u16) ?? ""
+    let off = if frame.offset <= std.i64.MAX.to_u64() { frame.offset.to_i64() } else { std.i64.MAX }
+    .Some(pulse.cluster.Node {
+        id: frame.sender.clone(), shard_id: if shard.len > 0 { shard } else { frame.sender.clone() },
+        ip: ip.clone(), port: frame.port, bus_port: frame.bus_port,
+        hostname, nodename, flags: (if flags & (pulse.cluster.MASTER | pulse.cluster.SLAVE) == 0 { pulse.cluster.MASTER } else { flags }),
+        master_id, ping_sent: 0, pong_recv: now, config_epoch: frame.config_epoch,
+        link_state: 1, fail_reports: 0, repl_offset: off, last_frame_ms: now, created_ms: now, reports: [],
+    })
+}
+
+/// Updates a known node from a frame. Returns whether persisted fields changed.
+fn update_node(mut ctx: pulse.ctx.Ctx, idx: u64, frame: pulse.cluster_bus.Frame, source_ip: str, now: i64) -> bool {
+    let changed = false
+    let old = ctx.cluster.nodes[idx]
+    let old_flags = old.flags
+    let old_master = old.master_id.clone()
+    let old_ip = old.ip.clone()
+    let old_port = old.port
+    let old_bus = old.bus_port
+    let old_host = old.hostname.clone()
+    let old_nodename = old.nodename.clone()
+    let old_shard = old.shard_id.clone()
+    let old_epoch = old.config_epoch
+    let ip = if frame.ip.len > 0 { frame.ip.clone() } else { source_ip.clone() }
+    let fl = clean_flags(frame.flags)
+    let role: u16 = if fl & pulse.cluster.SLAVE != 0 { pulse.cluster.SLAVE } else { pulse.cluster.MASTER }
+    let master_id = if role == pulse.cluster.SLAVE { frame.slaveof.clone() } else { "" }
+    let base_flags = role | (fl & pulse.cluster.NOFAILOVER)
+    if ip.len > 0 && old_ip != ip { ctx.cluster.nodes[idx].ip = ip; changed = true }
+    if frame.port > 0 && old_port != frame.port { ctx.cluster.nodes[idx].port = frame.port; changed = true }
+    if frame.bus_port > 0 && old_bus != frame.bus_port { ctx.cluster.nodes[idx].bus_port = frame.bus_port; changed = true }
+    if old_master != master_id { ctx.cluster.nodes[idx].master_id = master_id; changed = true }
+    if (old_flags & (pulse.cluster.MASTER | pulse.cluster.SLAVE)) != role {
+        ctx.cluster.nodes[idx].flags = (old_flags & ~(pulse.cluster.MASTER | pulse.cluster.SLAVE)) | base_flags
+        changed = true
+        if role == pulse.cluster.SLAVE {
+            // A node that became a replica owns no slots.
+            for s in 0..pulse.cluster.SLOTS {
+                if ctx.cluster.owners[s] == idx.to_u16() { ctx.cluster.owners[s] = pulse.cluster.NONE; changed = true }
+            }
+        }
+    } else if (old_flags & pulse.cluster.NOFAILOVER) != (base_flags & pulse.cluster.NOFAILOVER) {
+        ctx.cluster.nodes[idx].flags = (ctx.cluster.nodes[idx].flags & ~pulse.cluster.NOFAILOVER) | (base_flags & pulse.cluster.NOFAILOVER)
+    }
+    if frame.extensions.len() > 0 {
+        let host = ext_text(frame, 0u16) ?? ""
+        let node = ext_text(frame, 1u16) ?? ""
+        let shard = ext_text(frame, 3u16) ?? ""
+        if old_host != host { ctx.cluster.nodes[idx].hostname = host; changed = true }
+        if old_nodename != node { ctx.cluster.nodes[idx].nodename = node; changed = true }
+        if shard.len > 0 && old_shard != shard { ctx.cluster.nodes[idx].shard_id = shard; changed = true }
+    }
+    if role == pulse.cluster.SLAVE {
+        if frame.config_epoch != old_epoch { ctx.cluster.nodes[idx].config_epoch = frame.config_epoch; changed = true }
+    } else if frame.config_epoch > old_epoch {
+        ctx.cluster.nodes[idx].config_epoch = frame.config_epoch
+        changed = true
+    }
+    if frame.current_epoch > ctx.cluster.current_epoch {
+        ctx.cluster.current_epoch = frame.current_epoch
+        changed = true
+    }
+    let off = if frame.offset <= std.i64.MAX.to_u64() { frame.offset.to_i64() } else { std.i64.MAX }
+    if off > ctx.cluster.nodes[idx].repl_offset { ctx.cluster.nodes[idx].repl_offset = off }
+    ctx.cluster.nodes[idx].last_frame_ms = now
+    ctx.cluster.nodes[idx].pong_recv = now
+    ctx.cluster.nodes[idx].ping_sent = 0
+    ctx.cluster.nodes[idx].link_state = 1
+    if (ctx.cluster.nodes[idx].flags & (pulse.cluster.PFAIL | pulse.cluster.FAIL)) != 0 {
+        ctx.cluster.nodes[idx].flags = ctx.cluster.nodes[idx].flags & ~(pulse.cluster.PFAIL | pulse.cluster.FAIL)
+        ctx.cluster.nodes[idx].reports = []
+        ctx.cluster.nodes[idx].fail_reports = 0
+        changed = true
+    }
+    changed
+}
+
+fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch_in: u64, now: i64) -> bool {
+    let _ = now
+    if idx >= ctx.cluster.nodes.len() { return false }
+    let changed = false
+    if !ctx.cluster.nodes[idx].is_master() { return false }
+    let sender_epoch = if ctx.cluster.nodes[idx].config_epoch > epoch_in { ctx.cluster.nodes[idx].config_epoch } else { epoch_in }
+    let sender_id = ctx.cluster.nodes[idx].id.clone()
+    // Equal config epochs claiming the same slot: bump the winner's epoch so the
+    // conflict resolves the way Redis does instead of looping forever.
+    if sender_epoch > 0 {
+        for s in 0..pulse.cluster.SLOTS {
+            if !pulse.cluster_bus.bitmap_get(bits, s.to_u16()) { continue }
+            let raw = ctx.cluster.owners[s]
+            if raw == pulse.cluster.NONE || raw.to_u64() == idx { continue }
+            let oi = raw.to_u64()
+            if oi >= ctx.cluster.nodes.len() { continue }
+            if ctx.cluster.nodes[oi].config_epoch == sender_epoch {
+                let ne = (if ctx.cluster.current_epoch > sender_epoch { ctx.cluster.current_epoch } else { sender_epoch }) + 1
+                ctx.cluster.current_epoch = ne
+                if sender_id < ctx.cluster.nodes[oi].id {
+                    ctx.cluster.nodes[idx].config_epoch = ne
+                } else {
+                    ctx.cluster.nodes[oi].config_epoch = ne
+                }
+                changed = true
+                break
+            }
+        }
+    }
+    let sender_epoch = if ctx.cluster.nodes[idx].config_epoch > epoch_in { ctx.cluster.nodes[idx].config_epoch } else { epoch_in }
+    for s in 0..pulse.cluster.SLOTS {
+        let set = pulse.cluster_bus.bitmap_get(bits, s.to_u16())
+        let raw = ctx.cluster.owners[s]
+        if set {
+            let take = if raw == pulse.cluster.NONE { true }
+                else if raw.to_u64() == idx { false }
+                else {
+                    let oi = raw.to_u64()
+                    let oe = if oi < ctx.cluster.nodes.len() { ctx.cluster.nodes[oi].config_epoch } else { 0 }
+                    if sender_epoch > oe { true }
+                    else if sender_epoch < oe { false }
+                    else { sender_id < ctx.cluster.nodes[oi].id }
+                }
+            if take {
+                ctx.cluster.owners[s] = idx.to_u16()
+                ctx.cluster.migrating[s] = pulse.cluster.NONE
+                ctx.cluster.importing[s] = pulse.cluster.NONE
+                changed = true
+            }
+        } else if raw.to_u64() == idx && raw != pulse.cluster.NONE {
+            ctx.cluster.owners[s] = pulse.cluster.NONE
+            ctx.cluster.migrating[s] = pulse.cluster.NONE
+            ctx.cluster.importing[s] = pulse.cluster.NONE
+            changed = true
+        }
+    }
+    changed
+}
+
+fn apply_update(mut ctx: pulse.ctx.Ctx, msg: pulse.cluster_bus.Payload, now: i64) -> bool {
+    match msg {
+        .Update { epoch, id, slots } => {
+            let .Some(idx) = ctx.cluster.node_by_id(id) else { return false }
+            let changed = false
+            if epoch > ctx.cluster.nodes[idx].config_epoch {
+                ctx.cluster.nodes[idx].config_epoch = epoch
+                changed = true
+            }
+            if epoch > ctx.cluster.current_epoch { ctx.cluster.current_epoch = epoch; changed = true }
+            if apply_slots(mut ctx, idx, slots, epoch, now) { changed = true }
+            changed
+        },
+        _ => false,
+    }
+}
+
+fn mark_fail(mut ctx: pulse.ctx.Ctx, idx: u64, broadcast: bool, now: i64) -> bool {
+    if idx == 0 || idx >= ctx.cluster.nodes.len() { return false }
+    if (ctx.cluster.nodes[idx].flags & pulse.cluster.FAIL) != 0 { return false }
+    ctx.cluster.nodes[idx].flags = (ctx.cluster.nodes[idx].flags & ~pulse.cluster.PFAIL) | pulse.cluster.FAIL
+    ctx.cluster.dirty = true
+    if broadcast {
+        let id = ctx.cluster.nodes[idx].id.clone()
+        broadcast_fail(mut ctx, id, now)
+    }
+    true
+}
+
+fn check_fail(mut ctx: pulse.ctx.Ctx, idx: u64, now: i64) -> bool {
+    if idx == 0 || idx >= ctx.cluster.nodes.len() { return false }
+    if (ctx.cluster.nodes[idx].flags & pulse.cluster.PFAIL) == 0 { return false }
+    if (ctx.cluster.nodes[idx].flags & pulse.cluster.FAIL) != 0 { return false }
+    let timeout = timeout_ms(ctx)
+    let cutoff = now - timeout * 2
+    let seen: Vec<str> = []
+    for (who, at) in ctx.cluster.nodes[idx].reports {
+        if at < cutoff { continue }
+        if who == ctx.cluster.nodes[idx].id { continue }
+        if interp_has(seen, who) { continue }
+        let .Some(ri) = ctx.cluster.node_by_id(who) else { continue }
+        if !ctx.cluster.nodes[ri].is_master() { continue }
+        seen.push(who.clone())
+    }
+    let masters = master_count(ctx.cluster)
+    let majority = masters / 2 + 1
+    if seen.len() >= majority {
+        return mark_fail(mut ctx, idx, true, now)
+    }
+    false
+}
+
+fn interp_has(list: Vec<str>, s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+fn add_report_for(mut ctx: pulse.ctx.Ctx, target: u64, reporter: str, now: i64) {
+    if target == 0 || target >= ctx.cluster.nodes.len() { return }
+    let .Some(ri) = ctx.cluster.node_by_id(reporter) else { return }
+    if !ctx.cluster.nodes[ri].is_master() { return }
+    let mut_n = ctx.cluster.nodes[target].clone()
+    report_add(mut mut_n, reporter, now)
+    ctx.cluster.nodes[target].reports = mut_n.reports
+    ctx.cluster.nodes[target].fail_reports = ctx.cluster.nodes[target].reports.len()
+}
+
+fn remove_report_for(mut ctx: pulse.ctx.Ctx, target: u64, reporter: str) {
+    if target == 0 || target >= ctx.cluster.nodes.len() { return }
+    let mut_n = ctx.cluster.nodes[target].clone()
+    report_remove(mut mut_n, reporter)
+    ctx.cluster.nodes[target].reports = mut_n.reports
+    ctx.cluster.nodes[target].fail_reports = ctx.cluster.nodes[target].reports.len()
+}
+
+fn process_gossip(mut ctx: pulse.ctx.Ctx, sender_idx: u64, frame: pulse.cluster_bus.Frame, now: i64) -> bool {
+    let changed = false
+    let sender_master = sender_idx < ctx.cluster.nodes.len() && ctx.cluster.nodes[sender_idx].is_master()
+    let sender_id = if sender_idx < ctx.cluster.nodes.len() { ctx.cluster.nodes[sender_idx].id.clone() } else { "" }
+    for g in frame.gossip {
+        if g.id.len != 40 { continue }
+        if g.id == ctx.cluster.nodes[0].id {
+            if ctx.cluster.nodes[0].ip.len == 0 && g.ip.len > 0 { ctx.cluster.nodes[0].ip = g.ip.clone(); changed = true }
+            continue
+        }
+        if is_banned(ctx.cluster, ctx.cluster_io, g.id.clone(), now) { continue }
+        let found_g = ctx.cluster.node_by_id(g.id.clone())
+        if found_g is .None {
+            if ctx.cluster.nodes.len() >= MAX_NODES || g.ip.len == 0 || g.port == 0 || g.bus_port == 0 { continue }
+            let fl = if g.flags & 2u16 != 0 { pulse.cluster.SLAVE } else { pulse.cluster.MASTER }
+            let node = pulse.cluster.Node {
+                id: g.id.clone(), shard_id: g.id.clone(), ip: g.ip.clone(), port: g.port, bus_port: g.bus_port,
+                flags: fl, master_id: "", config_epoch: 0, link_state: 0, last_frame_ms: now, created_ms: now,
+            }
+            let _ = ctx.cluster.add_node(node)
+            changed = true
+            continue
+        }
+        let ti = found_g ?? 0
+        if g.ip.len > 0 && ctx.cluster.nodes[ti].ip != g.ip { ctx.cluster.nodes[ti].ip = g.ip.clone(); changed = true }
+        if g.port > 0 && ctx.cluster.nodes[ti].port != g.port { ctx.cluster.nodes[ti].port = g.port; changed = true }
+        if g.bus_port > 0 && ctx.cluster.nodes[ti].bus_port != g.bus_port { ctx.cluster.nodes[ti].bus_port = g.bus_port; changed = true }
+        let fail_bits = g.flags & (pulse.cluster.PFAIL | pulse.cluster.FAIL)
+        if sender_master && sender_id != g.id {
+            if fail_bits != 0 {
+                add_report_for(mut ctx, ti, sender_id, now)
+                if (g.flags & pulse.cluster.FAIL) != 0 {
+                    if mark_fail(mut ctx, ti, true, now) { changed = true }
+                } else {
+                    if check_fail(mut ctx, ti, now) { changed = true }
+                }
+            } else {
+                remove_report_for(mut ctx, ti, sender_id)
+            }
+        }
+    }
+    changed
+}
+
+fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame, source: str, now: i64) -> bool {
+    if li >= ctx.cluster_io.links.len() { return false }
+    stats_recv(mut ctx, frame.kind)
+    if frame.sender == ctx.cluster.nodes[0].id { return true }
+    if is_banned(ctx.cluster, ctx.cluster_io, frame.sender.clone(), now) { return true }
+    let ip_hint = if frame.ip.len > 0 { frame.ip.clone() } else { source.clone() }
+    let found = ctx.cluster.node_by_id(frame.sender.clone())
+    let changed = false
+    let idx: u64 = 0
+    let only_self = ctx.cluster.nodes.len() == 1
+    if found is .Some(known) {
+        idx = known
+        if update_node(mut ctx, idx, frame, source.clone(), now) { changed = true }
+    } else {
+        if ctx.cluster.nodes.len() >= MAX_NODES { return true }
+        // Replace a handshake placeholder at the same address.
+        let ph = find_placeholder(ctx, ip_hint.clone(), frame.port)
+        let ph_id = if ph >= 0 { ctx.cluster.nodes[ph.to_u64()].id.clone() } else { "" }
+        if ph >= 0 { ctx.cluster.remove_node(ph.to_u64()) }
+        let .Some(nn) = new_node_from_frame(ctx, frame, ip_hint.clone(), now) else { return true }
+        idx = ctx.cluster.add_node(nn)
+        // Point links that were talking to the placeholder at the real node id.
+        if ph_id.len > 0 {
+            for i in 0..ctx.cluster_io.links.len() {
+                if ctx.cluster_io.links[i].peer == ph_id { ctx.cluster_io.links[i].peer = frame.sender.clone() }
+            }
+        }
+        // A fresh node that receives the first MEET starts with a fresh config epoch.
+        if frame.kind == 2u16 && only_self && ctx.cluster.nodes[0].config_epoch == 0 && frame.current_epoch == 0 {
+            let _ = bump_self_epoch(mut ctx, 0);
+        }
+        changed = true
+    }
+    // A link learns which peer it is talking to on its first frame.
+    if ctx.cluster_io.links[li].peer.len == 0 || ctx.cluster_io.links[li].peer != frame.sender {
+        let oldp = ctx.cluster_io.links[li].peer.clone()
+        if oldp.len == 0 || ctx.cluster.node_by_id(oldp) is .None || ctx.cluster_io.links[li].inbound {
+            ctx.cluster_io.links[li].peer = frame.sender.clone()
+        }
+    }
+    // Clear failure state of the sender on any frame from it.
+    if (ctx.cluster.nodes[idx].flags & (pulse.cluster.PFAIL | pulse.cluster.FAIL)) != 0 {
+        ctx.cluster.nodes[idx].flags = ctx.cluster.nodes[idx].flags & ~(pulse.cluster.PFAIL | pulse.cluster.FAIL)
+        ctx.cluster.nodes[idx].reports = []
+        ctx.cluster.nodes[idx].fail_reports = 0
+        changed = true
+    }
+    if frame.current_epoch > ctx.cluster.current_epoch { ctx.cluster.current_epoch = frame.current_epoch; changed = true }
+    // Two masters with the same non-zero config epoch and overlapping slots: bump ours and
+    // let the next heartbeat carry the higher epoch, as Redis resolves the collision.
+    if frame.kind != 2u16 && idx != 0 && ctx.cluster.nodes[0].is_master() && ctx.cluster.nodes[idx].is_master()
+        && frame.config_epoch > 0 && frame.config_epoch == ctx.cluster.nodes[0].config_epoch
+        && owned_by_self(ctx) > 0 && bitmap_overlaps_self(ctx, frame.slots) {
+        let _ = bump_self_epoch(mut ctx, frame.current_epoch);
+        changed = true
+    }
+    if ctx.cluster.nodes[0].is_slave() && idx != 0 && ctx.cluster.nodes[0].master_id == frame.sender {
+        if frame.config_epoch != ctx.cluster.nodes[0].config_epoch {
+            ctx.cluster.nodes[0].config_epoch = frame.config_epoch
+            changed = true
+        }
+        let ms = ctx.cluster.nodes[idx].shard_id.clone()
+        if ms.len > 0 && ms != ctx.cluster.nodes[0].shard_id {
+            ctx.cluster.nodes[0].shard_id = ms
+            changed = true
+        }
+    }
+    if idx != 0 && ctx.cluster.nodes[idx].is_slave() && ctx.cluster.nodes[idx].master_id == ctx.cluster.nodes[0].id
+        && frame.config_epoch > ctx.cluster.nodes[0].config_epoch {
+        ctx.cluster.nodes[0].config_epoch = frame.config_epoch
+        changed = true
+    }
+    if ctx.cluster.nodes[idx].is_master() {
+        let before = owned_by_self(ctx)
+        if apply_slots(mut ctx, idx, frame.slots, frame.config_epoch, now) { changed = true }
+        let after = owned_by_self(ctx)
+        if ctx.cluster.nodes[0].is_master() && before > 0 && after == 0 {
+            // Losing our last slot to another master turns us into its replica.
+            let sender = ctx.cluster.nodes[idx].clone()
+            ctx.cluster.nodes[0].flags = (ctx.cluster.nodes[0].flags & ~pulse.cluster.MASTER) | pulse.cluster.SLAVE
+            ctx.cluster.nodes[0].master_id = sender.id.clone()
+            if sender.shard_id.len > 0 { ctx.cluster.nodes[0].shard_id = sender.shard_id.clone() }
+            ctx.cluster.nodes[0].config_epoch = sender.config_epoch
+            if sender.port > 0 { pulse.repl.set_replica(mut ctx, sender.ip, sender.port, now, true) }
+            ctx.cluster.dirty = true
+            changed = true
+        }
+    }
+    // Payloads.
+    if frame.kind == 4u16 || frame.kind == 10u16 {
+        match pulse.cluster_bus.publish_payload(frame.payload) {
+            .Publish { channel, message } => { let _ = ctx.publish(channel, message, frame.kind == 10u16) },
+            _ => return false,
+        }
+    } else if frame.kind == 3u16 {
+        match pulse.cluster_bus.fail_payload(frame.payload) {
+            .Fail { id } => {
+                if ctx.cluster.node_by_id(id.clone()) is .Some(ti) {
+                    if mark_fail(mut ctx, ti, false, now) { changed = true }
+                }
+            },
+            _ => return false,
+        }
+    } else if frame.kind == 7u16 {
+        let msg = pulse.cluster_bus.update_payload(frame.payload)
+        if apply_update(mut ctx, msg, now) { changed = true }
+    } else if frame.kind == 0u16 || frame.kind == 2u16 {
+        // Answer PING and MEET with PONG on the same link.
+        let pong = frame_bytes(ctx, 1u16, true, true, [])
+        let _ = queue_link(mut ctx, li, pong, 1u16);
+    }
+    if process_gossip(mut ctx, idx, frame, now) { changed = true }
+    if changed {
+        ctx.cluster.dirty = true
+        ctx.cluster.refresh_state(now)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Timers, connections and failure detection
+
+fn start_connect(mut ctx: pulse.ctx.Ctx, li: u64, now: i64) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    let ip = ctx.cluster_io.links[li].ip.clone()
+    let port = ctx.cluster_io.links[li].port
+    if ip.len == 0 || port == 0 { ctx.cluster_io.links[li].retry_at = now + 1000; return }
+    let opened = pulse.net.Channels.connect(ip, port)
+    ctx.cluster_io.links[li].connect_ms = now
+    ctx.cluster_io.links[li].retry_at = now + 500
+    ctx.cluster_io.links[li].sent_meet = false
+    if opened.status == .Connected {
+        ctx.cluster_io.links[li].fd = opened.fd
+        ctx.cluster_io.links[li].connecting = false
+        ctx.cluster_io.links[li].last_io_ms = now
+        if tls_cluster_on(ctx) {
+            if !begin_out_tls(mut ctx, li, now) { close_fd(mut ctx, li, now, true) }
+        } else {
+            on_connected(mut ctx, li, now)
+        }
+    } else if opened.status == .Connecting {
+        ctx.cluster_io.links[li].fd = opened.fd
+        ctx.cluster_io.links[li].connecting = true
+    } else {
+        ctx.cluster_io.links[li].fd = -1
+        ctx.cluster_io.links[li].connecting = false
+        ctx.cluster_io.links[li].retry_at = now + (if opened.status == .BadAddress { 2000 } else { 500 })
+    }
+}
+
+fn on_connected(mut ctx: pulse.ctx.Ctx, li: u64, now: i64) {
+    let peer = ctx.cluster_io.links[li].peer.clone()
+    let is_meet = false
+    if ctx.cluster.node_by_id(peer.clone()) is .Some(ni) {
+        if (ctx.cluster.nodes[ni].flags & pulse.cluster.HANDSHAKE) != 0 { is_meet = true }
+    }
+    if is_meet {
+        let data = frame_bytes(ctx, 2u16, false, false, [])
+        if queue_link(mut ctx, li, data, 2u16) {
+            ctx.cluster_io.links[li].sent_meet = true
+            ctx.cluster_io.links[li].last_io_ms = now
+        }
+    } else {
+        let data = frame_bytes(ctx, 0u16, true, true, [])
+        if queue_link(mut ctx, li, data, 0u16) {
+            ctx.cluster_io.links[li].last_io_ms = now
+            if ctx.cluster.node_by_id(peer) is .Some(ni) { ctx.cluster.nodes[ni].ping_sent = now }
+        }
+    }
+}
+
+fn begin_out_tls(mut ctx: pulse.ctx.Ctx, li: u64, now: i64) -> bool needs { pulse.tls.Outgoing } {
+    let ip = ctx.cluster_io.links[li].ip.clone()
+    let fd = ctx.cluster_io.links[li].fd
+    match pulse.tls.Outgoing.new(mut ctx, ip) {
+        .Err(_) => false,
+        .Ok(client) => {
+            let c = client
+            pulse.tls.Outgoing.set_fd(mut c, fd)
+            let r = pulse.tls.Outgoing.handshake_feed(mut ctx, mut c, [])
+            if r < 0 || pulse.tls.Outgoing.is_fatal(c) {
+                pulse.tls.Outgoing.free(mut ctx, mut c)
+                return false
+            }
+            let done = pulse.tls.Outgoing.handshake_done(c)
+            ctx.cluster_io.links[li].tls_client = .Some(move c)
+            ctx.cluster_io.links[li].tls_hs = !done
+            if done { on_connected(mut ctx, li, now) }
+            true
+        },
+    }
+}
+
+fn link_wants_write(ctx: pulse.ctx.Ctx, li: u64) -> bool needs { pulse.tls.Ops, pulse.tls.Outgoing } {
+    if li >= ctx.cluster_io.links.len() { return false }
+    let l = ctx.cluster_io.links[li]
+    if l.fd < 0 || l.connecting || l.remove { return false }
+    if l.tls_send.len() > l.tls_send_at { return true }
+    if l.outbox.len() > l.out_at { return true }
+    if l.tls_in != 0 && pulse.tls.Ops.tx_pending(ctx, l.tls_in) > 0 { return true }
+    if l.tls_client is .Some(c) {
+        if pulse.tls.Outgoing.pending_out(c) > 0 { return true }
+    }
+    false
+}
+
+fn reconcile_links(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    // Retire links whose peer is gone or banned.
+    for i in 0..ctx.cluster_io.links.len() {
+        let l = ctx.cluster_io.links[i]
+        if l.remove || l.peer.len == 0 { continue }
+        if is_banned(ctx.cluster, ctx.cluster_io, l.peer.clone(), now) || ctx.cluster.node_by_id(l.peer.clone()) is .None {
+            if l.fd >= 0 { pulse.net.Channels.close(l.fd) }
+            ctx.cluster_io.links[i].fd = -1
+            ctx.cluster_io.links[i].remove = true
+        }
+    }
+    compact_links(mut ctx)
+    // Keep one outgoing link per known node, with its current address.
+    for ni in 1..ctx.cluster.nodes.len() {
+        let n = ctx.cluster.nodes[ni]
+        if n.ip.len == 0 || n.bus_port == 0 { continue }
+        if is_banned(ctx.cluster, ctx.cluster_io, n.id.clone(), now) { continue }
+        let out_i: i64 = -1
+        for i in 0..ctx.cluster_io.links.len() {
+            let l = ctx.cluster_io.links[i]
+            if l.inbound || l.peer != n.id { continue }
+            if l.ip != n.ip || l.port != n.bus_port {
+                if l.fd >= 0 { pulse.net.Channels.close(l.fd) }
+                ctx.cluster_io.links[i].fd = -1
+                ctx.cluster_io.links[i].remove = true
+                continue
+            }
+            if out_i < 0 { out_i = i.to_i64() }
+            else {
+                if ctx.cluster_io.links[i].fd >= 0 { pulse.net.Channels.close(ctx.cluster_io.links[i].fd) }
+                ctx.cluster_io.links[i].fd = -1
+                ctx.cluster_io.links[i].remove = true
+            }
+        }
+        let oi = out_i
+        if oi < 0 {
+            if ctx.cluster_io.links.len() >= MAX_LINKS { continue }
+            ctx.cluster_io.links.push(Link {
+                fd: -1, inbound: false, peer: n.id.clone(), ip: n.ip.clone(), port: n.bus_port,
+                create_ms: now, retry_at: now, last_io_ms: 0,
+                meet_peer: (n.flags & pulse.cluster.HANDSHAKE) != 0,
+            })
+        } else {
+            let li = oi.to_u64()
+            let l = ctx.cluster_io.links[li]
+            if l.fd >= 0 && !l.connecting { continue }
+            if l.connecting && l.fd >= 0 {
+                let r = pulse.net.Channels.finish(l.fd)
+                if r == 2 {
+                    ctx.cluster_io.links[li].connecting = false
+                    ctx.cluster_io.links[li].last_io_ms = now
+                    if tls_cluster_on(ctx) {
+                        if !begin_out_tls(mut ctx, li, now) { close_fd(mut ctx, li, now, true) }
+                    } else {
+                        on_connected(mut ctx, li, now)
+                    }
+                } else if r == 0 {
+                    close_fd(mut ctx, li, now, true)
+                }
+            } else if l.fd < 0 && now >= l.retry_at {
+                start_connect(mut ctx, li, now)
+            }
+        }
+    }
+    compact_links(mut ctx)
+}
+
+/// Checks timers: connecting, failure detection, heartbeats and handshake timeouts.
+pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.tls.Ops, pulse.tls.Outgoing } {
+    if !ctx.cluster.on { return }
+    banned_clean(mut ctx.cluster_io, now)
+    let timeout = timeout_ms(ctx)
+    for i in 1..ctx.cluster.nodes.len() {
+        if ctx.cluster.nodes[i].last_frame_ms == 0 { ctx.cluster.nodes[i].last_frame_ms = now }
+    }
+    // Remove stale handshake nodes and close their links.
+    let hi: u64 = 1
+    while hi < ctx.cluster.nodes.len() {
+        if (ctx.cluster.nodes[hi].flags & pulse.cluster.HANDSHAKE) != 0 && now - ctx.cluster.nodes[hi].created_ms > timeout {
+            let id = ctx.cluster.nodes[hi].id.clone()
+            for i in 0..ctx.cluster_io.links.len() {
+                if ctx.cluster_io.links[i].peer == id && ctx.cluster_io.links[i].fd >= 0 {
+                    pulse.net.Channels.close(ctx.cluster_io.links[i].fd)
+                    ctx.cluster_io.links[i].fd = -1
+                }
+                if ctx.cluster_io.links[i].peer == id { ctx.cluster_io.links[i].remove = true }
+            }
+            ctx.cluster.remove_node(hi)
+            ctx.cluster.dirty = true
+            continue
+        }
+        hi += 1
+    }
+    // Retire connections that never identified themselves, stalled handshakes,
+    // or went silent for two timeouts. This keeps hostile connections bounded.
+    let li_scan: u64 = 0
+    while li_scan < ctx.cluster_io.links.len() {
+        let l = ctx.cluster_io.links[li_scan]
+        if l.fd >= 0 && !l.remove {
+            let idle = now - l.last_io_ms
+            let stale_unknown = l.peer.len == 0 && now - l.create_ms > timeout
+            let stale_connecting = l.connecting && now - l.connect_ms > timeout
+            let stale_silent = !l.connecting && l.peer.len > 0 && idle > timeout * 2
+            if stale_unknown || stale_connecting || stale_silent {
+                let retry = !l.inbound && stale_connecting
+                close_fd(mut ctx, li_scan, now, retry)
+            }
+        }
+        li_scan += 1
+    }
+    compact_links(mut ctx)
+    // Local failure detection.
+    let force_beat = false
+    for i in 1..ctx.cluster.nodes.len() {
+        let n = ctx.cluster.nodes[i].clone()
+        if (n.flags & pulse.cluster.HANDSHAKE) != 0 || n.id.len != 40 { continue }
+        if (n.flags & pulse.cluster.FAIL) != 0 { continue }
+        let idle = now - n.last_frame_ms
+        if (n.flags & pulse.cluster.PFAIL) == 0 {
+            if idle > timeout {
+                ctx.cluster.nodes[i].flags = ctx.cluster.nodes[i].flags | pulse.cluster.PFAIL
+                if ctx.cluster.nodes[0].is_master() {
+                    let id = ctx.cluster.nodes[0].id.clone()
+                    let mut_n = ctx.cluster.nodes[i].clone()
+                    report_add(mut mut_n, id, now)
+                    ctx.cluster.nodes[i].reports = mut_n.reports
+                }
+                ctx.cluster.dirty = true
+                force_beat = true
+            }
+        } else if check_fail(mut ctx, i, now) {
+            force_beat = true
+        }
+        if (n.flags & pulse.cluster.PFAIL) != 0 { if check_fail(mut ctx, i, now) { force_beat = true } }
+    }
+    // Failure reports older than two timeouts no longer count.
+    let report_cutoff = now - timeout * 2
+    for i in 1..ctx.cluster.nodes.len() {
+        if ctx.cluster.nodes[i].reports.len() > 0 {
+            let kept: Vec<(str, i64)> = []
+            for (who, at) in ctx.cluster.nodes[i].reports {
+                if at >= report_cutoff { kept.push((who.clone(), at)) }
+            }
+            if kept.len() != ctx.cluster.nodes[i].reports.len() { ctx.cluster.nodes[i].reports = kept }
+        }
+        if ctx.cluster.nodes[i].fail_reports != ctx.cluster.nodes[i].reports.len() {
+            ctx.cluster.nodes[i].fail_reports = ctx.cluster.nodes[i].reports.len()
+        }
+    }
+    if ctx.cluster.dirty { ctx.cluster.refresh_state(now) }
+    // Heartbeat.
+    let interval = heartbeat_interval(ctx)
+    if force_beat || now - ctx.cluster_io.last_beat_ms >= interval {
+        ctx.cluster_io.last_beat_ms = now
+        let data = frame_bytes(ctx, 0u16, true, true, [])
+        let self_id = ctx.cluster.nodes[0].id.clone()
+        let i: u64 = 1
+        while i < ctx.cluster.nodes.len() {
+            let n = ctx.cluster.nodes[i].clone()
+            if n.id == self_id || (n.flags & pulse.cluster.HANDSHAKE) != 0 || is_banned(ctx.cluster, ctx.cluster_io, n.id.clone(), now) {
+                i += 1; continue
+            }
+            let sent = false
+            for j in 0..ctx.cluster_io.links.len() {
+                let l = ctx.cluster_io.links[j]
+                if l.fd >= 0 && !l.connecting && !l.remove && !l.inbound && l.peer == n.id && l.outbox.len() == l.out_at {
+                    if queue_link(mut ctx, j, data, 0u16) { sent = true; break }
+                }
+            }
+            if sent { ctx.cluster.nodes[i].ping_sent = now }
+            i += 1
+        }
+    }
+    reconcile_links(mut ctx, now)
+    flush(mut ctx, now)
+    // Link state follows whether any live bus link reaches the node.
+    for ni in 1..ctx.cluster.nodes.len() {
+        if (ctx.cluster.nodes[ni].flags & pulse.cluster.HANDSHAKE) != 0 { continue }
+        let id = ctx.cluster.nodes[ni].id.clone()
+        let up = false
+        for li in 0..ctx.cluster_io.links.len() {
+            let l = ctx.cluster_io.links[li]
+            if l.fd >= 0 && !l.connecting && !l.remove && l.peer == id { up = true; break }
+        }
+        let state: u8 = if up { 1 } else { 0 }
+        if ctx.cluster.nodes[ni].link_state != state {
+            ctx.cluster.nodes[ni].link_state = state
+            ctx.cluster.dirty = true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replies and queries
+
+/// The CLUSTER LINKS reply.
 pub fn reply_links(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> pulse.cmd.Action {
-    let _ = (resp, ctx.cluster.on)
-    pulse.resp.array(mut out, 0)
+    let shown: Vec<u64> = []
+    for i in 0..ctx.cluster_io.links.len() {
+        let l = ctx.cluster_io.links[i]
+        if l.fd >= 0 && l.peer.len == 40 && !l.remove && !l.connecting { shown.push(i) }
+    }
+    pulse.resp.array(mut out, shown.len())
+    for i in shown {
+        let l = ctx.cluster_io.links[i]
+        pulse.resp.map(mut out, resp, 6)
+        pulse.resp.bulk(mut out, b"direction")
+        pulse.resp.bulk_str(mut out, if l.inbound { "from" } else { "to" })
+        pulse.resp.bulk(mut out, b"node")
+        pulse.resp.bulk_str(mut out, l.peer)
+        pulse.resp.bulk(mut out, b"create-time")
+        pulse.resp.integer(mut out, l.create_ms)
+        pulse.resp.bulk(mut out, b"events")
+        pulse.resp.bulk_str(mut out, if l.outbox.len() > l.out_at { "rw" } else { "r" })
+        pulse.resp.bulk(mut out, b"send-buffer-allocated")
+        let pending = if l.outbox.len() > l.out_at { l.outbox.len() - l.out_at } else { 0 }
+        pulse.resp.integer(mut out, 48i64 + pending.to_i64())
+        pulse.resp.bulk(mut out, b"send-buffer-used")
+        pulse.resp.integer(mut out, 48i64 + pending.to_i64())
+    }
     .Continue
+}
+
+fn add_ban(mut ctx: pulse.ctx.Ctx, id: str, now: i64) {
+    for i in 0..ctx.cluster_io.banned.len() {
+        if ctx.cluster_io.banned[i].0 == id { ctx.cluster_io.banned[i].1 = now + 60_000; return }
+    }
+    ctx.cluster_io.banned.push((id.clone(), now + 60_000))
+}
+
+/// Called when a node is forgotten: bans its id and asks the loop to drop its links.
+pub fn forget(mut ctx: pulse.ctx.Ctx, id: str, now: i64) {
+    add_ban(mut ctx, id, now)
+    for i in 0..ctx.cluster_io.links.len() {
+        if ctx.cluster_io.links[i].peer == id { ctx.cluster_io.links[i].remove = true }
+    }
+}
+
+/// Called on CLUSTER RESET: drops every bus link and clears the ban list.
+pub fn reset_links(mut ctx: pulse.ctx.Ctx) {
+    for i in 0..ctx.cluster_io.links.len() { ctx.cluster_io.links[i].remove = true }
+    ctx.cluster_io.banned = []
 }

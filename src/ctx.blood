@@ -471,6 +471,8 @@ pub struct Ctx {
     pub link_tls: Option<pulse.tls.Client> = .None
     /// Cluster layout and the slot statistics, empty when cluster mode is off.
     pub cluster: pulse.cluster.State = pulse.cluster.State {}
+    /// Cluster bus listeners, links and their buffers.
+    pub cluster_io: pulse.cluster_io.State = pulse.cluster_io.State {}
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
@@ -494,6 +496,13 @@ pub fn Ctx.new_run_id(mut ctx: Ctx) -> str {
 
 /// A pseudo-random number, for commands that pick random elements.
 pub fn Ctx.rand(mut ctx: Ctx) -> u64 { mix(mut ctx.rng) }
+
+/// Mixes extra entropy into the generator, so two processes started in the same millisecond
+/// still get different run and cluster node ids.
+pub fn Ctx.mix_rand(mut ctx: Ctx, x: u64) {
+    let cur = ctx.rng ^ x
+    ctx.rng = mix(mut cur)
+}
 
 /// The next number of a sequence (splitmix64).
 pub fn mix(mut state: u64) -> u64 {

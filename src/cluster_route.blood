@@ -117,9 +117,11 @@ pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     if importing && (asking || pulse.table.FLAGS[id] & pulse.table.FLAG_ASKING != 0) {
         return allow(mut ctx, slot)
     }
-    // A replica serves reads of its master's slots when the client said READONLY.
+    // A replica serves reads of its master's slots when the client said READONLY, and always
+    // handles sharded pub/sub for those slots.
     if st.nodes[0].is_slave() && st.nodes[owner].id == st.nodes[0].master_id {
-        if ses.readonly && !write { return allow(mut ctx, slot) }
+        let shard_pubsub = id == pulse.table.C_SSUBSCRIBE || id == pulse.table.C_SPUBLISH
+        if shard_pubsub || (ses.readonly && !write) { return allow(mut ctx, slot) }
         return reply_moved(mut out, "MOVED", slot, ctx, owner)
     }
     if importing || !self_is_master { return reply_moved(mut out, "MOVED", slot, ctx, owner) }

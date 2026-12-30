@@ -1,0 +1,270 @@
+/// Cluster bus frame codec: the binary header, gossip entries, extensions and payloads.
+namespace pulse.cluster_bus
+
+pub const HEADER: u64 = 2256
+pub const GOSSIP: u64 = 104
+pub const BITMAP: u64 = 2048
+pub const MAX_FRAME: u64 = 262_144
+
+pub struct GossipEntry {
+    pub id: str = ""
+    pub ping_sent: u32 = 0
+    pub pong_recv: u32 = 0
+    pub ip: str = ""
+    pub port: u16 = 0
+    pub bus_port: u16 = 0
+    pub flags: u16 = 0
+}
+
+pub struct Extension {
+    pub kind: u16 = 0
+    pub data: Vec<u8> = []
+}
+
+pub struct Frame {
+    pub kind: u16 = 0
+    pub port: u16 = 0
+    pub current_epoch: u64 = 0
+    pub config_epoch: u64 = 0
+    pub offset: u64 = 0
+    pub sender: str = ""
+    pub slots: Vec<u8> = []
+    pub slaveof: str = ""
+    pub ip: str = ""
+    pub extensions: Vec<Extension> = []
+    pub bus_port: u16 = 0
+    pub flags: u16 = 0
+    pub flags2: u16 = 0x0004
+    pub gossip: Vec<GossipEntry> = []
+    pub payload: Vec<u8> = []
+}
+
+pub enum Decoded {
+    Need,
+    Bad,
+    Frame { frame: Frame, used: u64 },
+}
+
+pub enum Payload {
+    Publish { channel: Vec<u8>, message: Vec<u8> },
+    Fail { id: str },
+    Update { epoch: u64, id: str, slots: Vec<u8> },
+    Empty,
+    Bad,
+}
+
+pub fn valid_id(s: [u8]) -> bool {
+    if s.len != 40 { return false }
+    for c in s {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+fn fixed_push(mut b: std.bytes.Bytes, s: [u8], width: u64) {
+    let n = if s.len < width { s.len } else { width }
+    b.push_bytes(s[0..n])
+    let pad = width - n
+    if pad > 0 {
+        let zero: Vec<u8> = Vec.filled(pad, 0u8)
+        b.push_bytes(zero)
+    }
+}
+
+fn fixed_read(data: [u8], at: u64, width: u64) -> Vec<u8> {
+    let r: Vec<u8> = []
+    let raw = data[at..at + width]
+    for c in raw { if c == 0u8 { break }; r.push(c) }
+    r
+}
+
+fn zero_id(s: [u8]) -> bool {
+    for c in s { if c != '0' && c != 0u8 { return false } }
+    true
+}
+
+/// Builds a frame in the layout captured from Redis 8.12.2.
+pub fn encode(f: Frame) -> Vec<u8> {
+    let glen = f.gossip.len() * GOSSIP
+    let elen: u64 = 0
+    for e in f.extensions { elen += 8u64 + e.data.len() }
+    let total = HEADER + glen + elen + f.payload.len()
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_bytes(b"RCmb")
+    b.push_u32_be(total.to_u32())
+    b.push_u16_be(1u16)
+    b.push_u16_be(f.port)
+    b.push_u16_be(f.kind)
+    b.push_u16_be(f.gossip.len().to_u16())
+    b.push_u64_be(f.current_epoch)
+    b.push_u64_be(f.config_epoch)
+    b.push_u64_be(f.offset)
+    fixed_push(mut b, std.bytes.of_str(f.sender), 40u64)
+    let mut_slots: [u8; 2048] = [0u8; 2048]
+    let n = if f.slots.len() < 2048 { f.slots.len() } else { 2048 }
+    for i in 0..n { mut_slots[i] = f.slots[i] }
+    b.push_bytes(mut_slots)
+    if f.slaveof.len == 0 {
+        let zeros: [u8; 40] = [0u8; 40]
+        b.push_bytes(zeros)
+    } else {
+        fixed_push(mut b, std.bytes.of_str(f.slaveof), 40u64)
+    }
+    fixed_push(mut b, std.bytes.of_str(f.ip), 46u64)
+    b.push_u16_be(f.extensions.len().to_u16())
+    let zeros32: [u8; 32] = [0u8; 32]
+    b.push_bytes(zeros32)
+    b.push_u16_be(f.bus_port)
+    b.push_u16_be(f.flags)
+    b.push_u16_be(f.flags2)
+    b.push_u16_be(0u16)
+    for g in f.gossip {
+        fixed_push(mut b, std.bytes.of_str(g.id), 40u64)
+        b.push_u32_be(g.ping_sent)
+        b.push_u32_be(g.pong_recv)
+        fixed_push(mut b, std.bytes.of_str(g.ip), 46u64)
+        b.push_u16_be(g.port)
+        b.push_u16_be(g.bus_port)
+        // The low byte carries the node flags in the captured frames; the high byte varies.
+        b.push_byte(4u8)
+        b.push_byte((g.flags & 0xffu16).to_u8())
+        b.push_u32_be(0u32)
+    }
+    for e in f.extensions {
+        let ln = 8u64 + e.data.len()
+        b.push_u32_be(ln.to_u32())
+        b.push_u16_be(e.kind)
+        b.push_u16_be(0u16)
+        b.push_bytes(e.data)
+    }
+    b.push_bytes(f.payload)
+    b.into_vec()
+}
+
+pub fn decode(data: [u8]) -> Decoded {
+    if data.len < 8 {
+        // Reject bytes that can no longer become the magic.
+        let n = if data.len < 4 { data.len } else { 4 }
+        for i in 0..n { if data[i] != b"RCmb"[i] { return .Bad } }
+        return .Need
+    }
+    if !data[0..4].eq(b"RCmb") { return .Bad }
+    let total = std.bytes.load_u32_be(data, 4).to_u64()
+    if total < HEADER || total > MAX_FRAME { return .Bad }
+    if data.len < total { return .Need }
+    let version = std.bytes.load_u16_be(data, 8)
+    if version != 1u16 { return .Bad }
+    let port = std.bytes.load_u16_be(data, 10)
+    let kind = std.bytes.load_u16_be(data, 12)
+    let gcount = std.bytes.load_u16_be(data, 14).to_u64()
+    let gend = HEADER + gcount * GOSSIP
+    if gcount > 1024u64 || gend > total { return .Bad }
+    let current_epoch = std.bytes.load_u64_be(data, 16)
+    let config_epoch = std.bytes.load_u64_be(data, 24)
+    let offset = std.bytes.load_u64_be(data, 32)
+    let sender_raw = fixed_read(data, 40, 40)
+    if !valid_id(sender_raw) { return .Bad }
+    let sender = pulse.ctx.bytes_to_str(sender_raw)
+    let slots = data[80..80 + 2048].to_vec()
+    let slave_raw = data[2128..2128 + 40]
+    let slaveof = if zero_id(slave_raw) { "" } else {
+        let s = pulse.ctx.bytes_to_str(fixed_read(data, 2128, 40))
+        if s.len == 0 || !valid_id(std.bytes.of_str(s)) { return .Bad }
+        s
+    }
+    let ip = pulse.ctx.bytes_to_str(fixed_read(data, 2168, 46))
+    let ext_count = std.bytes.load_u16_be(data, 2214).to_u64()
+    if ext_count > 64u64 { return .Bad }
+    let bus_port = std.bytes.load_u16_be(data, 2248)
+    let flags = std.bytes.load_u16_be(data, 2250)
+    let flags2 = std.bytes.load_u16_be(data, 2252)
+    let mut_pos = gend
+    let extensions: Vec<Extension> = []
+    let exts_limit = if kind == 4u16 || kind == 10u16 || kind == 3u16 || kind == 7u16 { 0u64 } else { ext_count }
+    for _ in 0..exts_limit {
+        if mut_pos + 8 > total { return .Bad }
+        let len = std.bytes.load_u32_be(data, mut_pos).to_u64()
+        if len < 8 || mut_pos + len > total { return .Bad }
+        let ek = std.bytes.load_u16_be(data, mut_pos + 4)
+        let ed = data[mut_pos + 8..mut_pos + len].to_vec()
+        extensions.push(Extension { kind: ek, data: move ed })
+        mut_pos += len
+    }
+    if exts_limit == 0 && ext_count != 0 && (kind == 4u16 || kind == 10u16 || kind == 3u16 || kind == 7u16) {
+        // These captured message types carried no extensions; skip them if present.
+        for _ in 0..ext_count {
+            if mut_pos + 8 > total { return .Bad }
+            let len = std.bytes.load_u32_be(data, mut_pos).to_u64()
+            if len < 8 || mut_pos + len > total { return .Bad }
+            mut_pos += len
+        }
+    }
+    let payload = data[mut_pos..total].to_vec()
+    let gossip: Vec<GossipEntry> = []
+    let i: u64 = 0
+    while i < gcount {
+        let at = HEADER + i * GOSSIP
+        let gid_raw = data[at..at + 40].to_vec()
+        if !valid_id(gid_raw) { return .Bad }
+        let gip = pulse.ctx.bytes_to_str(fixed_read(data, at + 48, 46))
+        let entry = GossipEntry {
+            id: pulse.ctx.bytes_to_str(gid_raw),
+            ping_sent: std.bytes.load_u32_be(data, at + 40),
+            pong_recv: std.bytes.load_u32_be(data, at + 44),
+            ip: gip,
+            port: std.bytes.load_u16_be(data, at + 94),
+            bus_port: std.bytes.load_u16_be(data, at + 96),
+            flags: data[at + 99].to_u16(),
+        }
+        gossip.push(entry)
+        i += 1
+    }
+    let frame = Frame {
+        kind, port, current_epoch, config_epoch, offset, sender, slots, slaveof, ip,
+        extensions, bus_port, flags, flags2, gossip, payload,
+    }
+    .Frame { frame, used: total }
+}
+
+/// Reads the payload of a PUBLISH or PUBLISH_SHARD frame.
+pub fn publish_payload(p: [u8]) -> Payload {
+    if p.len < 8 { return .Bad }
+    let cl = std.bytes.load_u32_be(p, 0).to_u64()
+    let ml = std.bytes.load_u32_be(p, 4).to_u64()
+    if cl > p.len - 8 || ml > p.len - 8 - cl { return .Bad }
+    let channel = p[8..8 + cl].to_vec()
+    let message = p[8 + cl..8 + cl + ml].to_vec()
+    .Publish { channel, message }
+}
+
+pub fn fail_payload(p: [u8]) -> Payload {
+    if p.len < 40 { return .Bad }
+    let raw = p[0..40]
+    if !valid_id(raw) { return .Bad }
+    .Fail { id: pulse.ctx.bytes_to_str(raw.to_vec()) }
+}
+
+pub fn update_payload(p: [u8]) -> Payload {
+    if p.len < 8 + 40 + 2048 { return .Bad }
+    let epoch = std.bytes.load_u64_be(p, 0)
+    let raw = p[8..48]
+    if !valid_id(raw) { return .Bad }
+    .Update { epoch, id: pulse.ctx.bytes_to_str(raw.to_vec()), slots: p[48..48 + 2048].to_vec() }
+}
+
+pub fn bitmap_get(bits: [u8], slot: u16) -> bool {
+    let s = slot.to_u64()
+    if s / 8 >= bits.len() { return false }
+    (bits[s / 8] & (1u8 << (s % 8).to_u8())) != 0u8
+}
+
+pub fn bitmap_set(mut bits: Vec<u8>, slot: u16) {
+    let s = slot.to_u64()
+    if s / 8 >= bits.len() { return }
+    bits[s / 8] = bits[s / 8] | (1u8 << (s % 8).to_u8())
+}
+
+pub fn empty_bitmap() -> Vec<u8> {
+    Vec.filled(BITMAP, 0u8)
+}
