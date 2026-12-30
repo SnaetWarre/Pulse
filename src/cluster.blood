@@ -13,6 +13,12 @@ pub const HANDSHAKE: u16 = 32
 pub const NOADDR: u16 = 64
 pub const NOFAILOVER: u16 = 128
 
+/// The flags of a node and their words in nodes.conf and CLUSTER NODES. The writer and the parser both use this list.
+const FLAG_WORDS: [(u16, str); 8] = [
+    (MYSELF, "myself"), (MASTER, "master"), (SLAVE, "slave"), (PFAIL, "fail?"),
+    (FAIL, "fail"), (HANDSHAKE, "handshake"), (NOADDR, "noaddr"), (NOFAILOVER, "nofailover"),
+]
+
 pub const STAT_KINDS: u64 = 11
 pub const MSG_PING: u64 = 0
 pub const MSG_PONG: u64 = 1
@@ -224,6 +230,7 @@ pub fn State.clear_slots(mut st: State) {
         st.slot_net_in[i] = 0
         st.slot_net_out[i] = 0
     }
+    st.recount_owners()
     st.dirty = true
 }
 
@@ -293,14 +300,7 @@ fn add_flag(mut b: std.bytes.Bytes, word: str) {
 
 pub fn flag_names(n: Node) -> str {
     let b = std.bytes.Bytes.new()
-    if n.flags & MYSELF != 0 { add_flag(mut b, "myself") }
-    if n.flags & MASTER != 0 { add_flag(mut b, "master") }
-    else if n.flags & SLAVE != 0 { add_flag(mut b, "slave") }
-    if n.flags & PFAIL != 0 { add_flag(mut b, "fail?") }
-    if n.flags & FAIL != 0 { add_flag(mut b, "fail") }
-    if n.flags & HANDSHAKE != 0 { add_flag(mut b, "handshake") }
-    if n.flags & NOADDR != 0 { add_flag(mut b, "noaddr") }
-    if n.flags & NOFAILOVER != 0 { add_flag(mut b, "nofailover") }
+    for (bit, word) in FLAG_WORDS { if n.flags & bit != 0 { add_flag(mut b, word) } }
     b.to_str() ?? ""
 }
 
@@ -422,9 +422,7 @@ pub fn State.config_text(st: State) -> str {
         b.push_byte(' ')
         b.push_str(addr_of(n, true))
         b.push_byte(' ')
-        let copy = n
-        if copy.flags & MYSELF != 0 { copy.flags = copy.flags | MYSELF }
-        b.push_str(flag_names(copy))
+        b.push_str(flag_names(n))
         b.push_byte(' ')
         if n.is_slave() && n.master_id.len == 40 { b.push_str(n.master_id) } else { b.push_byte('-') }
         b.push_str(" ${if n.is_self() { 0 } else { n.ping_sent }} ${if n.is_self() { 0 } else { n.pong_recv }} ${n.config_epoch} ${if n.link_state != 0 { "connected" } else { "disconnected" }}")
@@ -492,15 +490,6 @@ fn parse_u64_str(s: str) -> Option<u64> {
     parse_u64_bytes(std.bytes.of_str(s))
 }
 
-fn valid_hex_id(s: [u8]) -> bool {
-    if s.len != 40 { return false }
-    for c in s {
-        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-        if !ok { return false }
-    }
-    true
-}
-
 fn parse_port_str(s: str) -> Option<u16> {
     let .Some(n) = parse_u64_str(s) else { return .None }
     if n > 65535u64 { return .None }
@@ -513,7 +502,7 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
     if parts.len() < 8 { return .None }
     for p in parts { if p.len == 0 { return .None } }
     let id = parts[0].clone()
-    if !valid_hex_id(std.bytes.of_str(id)) { return .None }
+    if !pulse.cluster_bus.valid_id(std.bytes.of_str(id)) { return .None }
     for n in st.nodes { if n.id == id { return .None } }
     let addr = parts[1].clone()
     let flags_text = parts[2].clone()
@@ -526,22 +515,16 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
     // Flags must be a comma separated set of known flags with a valid role.
     let f: u16 = 0
     for word in flags_text.split(",") {
-        if word.len == 0 { return .None }
-        if word == "myself" { f = f | MYSELF }
-        else if word == "master" { f = f | MASTER }
-        else if word == "slave" || word == "replica" { f = f | SLAVE }
-        else if word == "pfail" { f = f | PFAIL }
-        else if word == "fail" { f = f | FAIL }
-        else if word == "handshake" { f = f | HANDSHAKE }
-        else if word == "noaddr" { f = f | NOADDR }
-        else if word == "nofailover" { f = f | NOFAILOVER }
-        else { return .None }
+        let bit: u16 = 0
+        for (known, name) in FLAG_WORDS { if name == word { bit = known } }
+        if bit == 0 { return .None }
+        f = f | bit
     }
     if (f & MASTER) != 0 && (f & SLAVE) != 0 { return .None }
     if (f & (MASTER | SLAVE | HANDSHAKE)) == 0 { return .None }
     if (f & SLAVE) != 0 {
         // A replica that we only know from gossip has no known master yet.
-        if master != "-" && !valid_hex_id(std.bytes.of_str(master)) { return .None }
+        if master != "-" && !pulse.cluster_bus.valid_id(std.bytes.of_str(master)) { return .None }
     } else if master != "-" {
         return .None
     }
@@ -571,6 +554,7 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
     } else {
         host_port[0..colon].clone()
     }
+    if !pulse.cluster_bus.valid_address(std.bytes.of_str(ip)) { return .None }
     let .Some(port) = parse_port_str(host_port[colon + 1..host_port.len]) else { return .None }
     let .Some(bus_port) = parse_port_str(bus_text) else { return .None }
     let hostname = ""
@@ -585,11 +569,12 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
                 tls_port = tp
             } else if part.starts_with("nodename=") {
                 nodename = part[9..part.len].clone()
+                if !pulse.cluster_bus.valid_nodename(std.bytes.of_str(nodename)) { return .None }
             } else if part.starts_with("shard-id=") {
                 shard_id = part[9..part.len].clone()
-                if shard_id.len > 0 && !valid_hex_id(std.bytes.of_str(shard_id)) { return .None }
+                if shard_id.len > 0 && !pulse.cluster_bus.valid_id(std.bytes.of_str(shard_id)) { return .None }
             } else if part.len > 0 {
-                if hostname.len > 0 { return .None }
+                if hostname.len > 0 || !pulse.cluster_bus.valid_hostname(std.bytes.of_str(part)) { return .None }
                 hostname = part.clone()
             }
         }
@@ -611,14 +596,14 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
                 if cut == 99999u64 { return .None }
                 let .Some(sl) = parse_u64_str(inner[0..cut]) else { return .None }
                 let target = inner[cut + 3..inner.len].clone()
-                if sl >= SLOTS || !valid_hex_id(std.bytes.of_str(target)) { return .None }
+                if sl >= SLOTS || !pulse.cluster_bus.valid_id(std.bytes.of_str(target)) { return .None }
                 brackets.push((sl.to_u16(), target, true))
             } else if inner.contains("-<-") {
                 let cut = inner.find("-<-") ?? 99999u64
                 if cut == 99999u64 { return .None }
                 let .Some(sl) = parse_u64_str(inner[0..cut]) else { return .None }
                 let source = inner[cut + 3..inner.len].clone()
-                if sl >= SLOTS || !valid_hex_id(std.bytes.of_str(source)) { return .None }
+                if sl >= SLOTS || !pulse.cluster_bus.valid_id(std.bytes.of_str(source)) { return .None }
                 brackets.push((sl.to_u16(), source, false))
             } else { return .None }
             continue
@@ -736,8 +721,9 @@ pub fn State.fix_self(mut st: State, port: u16, bus_port: u16, tls_port: u16, an
     st.nodes[0].tls_port = tp
     st.nodes[0].flags = st.nodes[0].flags | MYSELF
     if announce_ip.len > 0 { st.nodes[0].ip = announce_ip.clone() }
-    if hostname.len > 0 { st.nodes[0].hostname = hostname.clone() }
-    if nodename.len > 0 { st.nodes[0].nodename = nodename.clone() }
+    // The names come from the settings alone, so one that was taken away doesn't come back from nodes.conf.
+    st.nodes[0].hostname = hostname.clone()
+    st.nodes[0].nodename = nodename.clone()
     if !st.nodes[0].is_master() && !st.nodes[0].is_slave() { st.nodes[0].flags = st.nodes[0].flags | MASTER }
 }
 

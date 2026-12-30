@@ -98,10 +98,9 @@ pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     command_keys(p, buf, id, mut keys)
     let st = ctx.cluster
     let write = is_write(p, buf, id)
-    let serving_master = st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0
-    let majority = !serving_master || pulse.cluster_io.majority_healthy(ctx)
+    let majority = pulse.cluster_io.majority_healthy(ctx)
     if keys.len() == 0 {
-        if !majority && write {
+        if !majority && write && st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0 {
             if st.allow_reads_when_down {
                 return reply_error(mut out, "CLUSTERDOWN The cluster is down and only accepts read commands")
             }
@@ -201,8 +200,7 @@ pub fn exec_allowed(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std
         }
     }
     if held.total == 0 { return true }
-    let serving_master = ctx.cluster.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0
-    let majority = !serving_master || pulse.cluster_io.majority_healthy(ctx)
+    let majority = pulse.cluster_io.majority_healthy(ctx)
     route(mut ctx, ses, slot, held, write, ses.asking, false, majority, mut out)
 }
 
@@ -226,8 +224,7 @@ pub fn script_check(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], id:
         return .Some(b"ERR Script attempted to access a non local key in a cluster node".to_vec())
     }
     let write = is_write(p, buf, id)
-    let serving_master = st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0
-    if serving_master && !pulse.cluster_io.majority_healthy(ctx) {
+    if !pulse.cluster_io.majority_healthy(ctx) {
         if !(st.allow_reads_when_down && !write) {
             return .Some(b"ERR Script attempted to execute a command while the cluster is down".to_vec())
         }

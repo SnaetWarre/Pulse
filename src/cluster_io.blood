@@ -84,11 +84,6 @@ pub const FAILOVER_MANUAL_BIT: u16 = 0x8000
 // ---------------------------------------------------------------------------
 // Small helpers
 
-fn trim_nul_bytes(s: [u8]) -> str {
-    let n = std.bytes.find_byte(s, 0, s.len(), 0)
-    pulse.ctx.bytes_to_str(s[0..n])
-}
-
 fn source_ip(addr: str) -> str {
     let a = std.bytes.of_str(addr)
     let alen = a.len()
@@ -105,7 +100,7 @@ fn source_ip(addr: str) -> str {
 }
 
 fn clean_flags(f: u16) -> u16 {
-    f & (pulse.cluster.MASTER | pulse.cluster.SLAVE | pulse.cluster.NOFAILOVER | pulse.cluster.NOADDR)
+    f & (pulse.cluster.MASTER | pulse.cluster.SLAVE | pulse.cluster.NOFAILOVER)
 }
 
 fn ext_of(f: pulse.cluster_bus.Frame, kind: u16) -> Option<pulse.cluster_bus.Extension> {
@@ -115,10 +110,7 @@ fn ext_of(f: pulse.cluster_bus.Frame, kind: u16) -> Option<pulse.cluster_bus.Ext
 
 fn ext_text(f: pulse.cluster_bus.Frame, kind: u16) -> Option<str> {
     let .Some(e) = ext_of(f, kind) else { return .None }
-    let limit: u64 = if kind == 0u16 { 16u64 } else if kind == 1u16 { 8u64 } else if kind == 3u16 { 40u64 } else if kind == 4u16 { 40u64 } else { 64u64 }
-    let raw = e.data.view_of()
-    let n = pulse.cmd.least(raw.len(), limit)
-    .Some(trim_nul_bytes(raw[0..n]))
+    .Some(pulse.ctx.bytes_to_str(pulse.cluster_bus.text_of(e.data)))
 }
 
 fn is_banned(st: pulse.cluster.State, io: State, id: str, now: i64) -> bool {
@@ -147,15 +139,17 @@ fn report_remove(mut n: pulse.cluster.Node, who: str) {
     n.reports = kept
 }
 
-fn master_count(st: pulse.cluster.State) -> u64 {
+/// Whether node `idx` has a say: only masters with slots vote, report failures and count for the majority.
+fn has_vote(ctx: pulse.ctx.Ctx, idx: u64) -> bool {
+    idx < ctx.cluster.nodes.len() && ctx.cluster.nodes[idx].is_master()
+        && (ctx.cluster.nodes[idx].flags & pulse.cluster.HANDSHAKE) == 0 && owned_by_node(ctx, idx) > 0
+}
+
+/// How many votes make a majority.
+fn votes_needed(ctx: pulse.ctx.Ctx) -> u64 {
     let n: u64 = 0
-    for i in 0..st.nodes.len() {
-        if !st.nodes[i].is_master() { continue }
-        let has = false
-        for s in 0..pulse.cluster.SLOTS { if st.owners[s].to_u64() == i { has = true } }
-        if has { n += 1 }
-    }
-    n
+    for i in 0..ctx.cluster.nodes.len() { if has_vote(ctx, i) { n += 1 } }
+    n / 2 + 1
 }
 
 fn timeout_ms(ctx: pulse.ctx.Ctx) -> i64 {
@@ -237,19 +231,14 @@ fn self_bitmap(ctx: pulse.ctx.Ctx) -> Vec<u8> {
 fn self_extensions(ctx: pulse.ctx.Ctx) -> Vec<pulse.cluster_bus.Extension> {
     let r: Vec<pulse.cluster_bus.Extension> = []
     let n = ctx.cluster.nodes[0]
-    if n.hostname.len > 0 {
-        let d = Vec.filled(16u64, 0u8)
-        let h = std.bytes.of_str(n.hostname)
-        let c = pulse.cmd.least(h.len(), 16u64)
-        for i in 0..c { d[i] = h[i] }
-        r.push(pulse.cluster_bus.Extension { kind: 0u16, data: move d })
-    }
-    if n.nodename.len > 0 {
-        let d = Vec.filled(8u64, 0u8)
-        let h = std.bytes.of_str(n.nodename)
-        let c = pulse.cmd.least(h.len(), 8u64)
-        for i in 0..c { d[i] = h[i] }
-        r.push(pulse.cluster_bus.Extension { kind: 1u16, data: move d })
+    for (kind, text) in [(0u16, n.hostname.clone()), (1u16, n.nodename.clone())] {
+        if text.len == 0 { continue }
+        let d: Vec<u8> = []
+        for c in std.bytes.of_str(text) { d.push(c) }
+        // At least one zero byte ends the text, and the length is a multiple of 8.
+        d.push(0u8)
+        while d.len() % 8 != 0 { d.push(0u8) }
+        r.push(pulse.cluster_bus.Extension { kind, data: move d })
     }
     let shard = if n.shard_id.len == 40 { n.shard_id.clone() } else { n.id.clone() }
     let sd = Vec.with_capacity(40u64)
@@ -1089,6 +1078,7 @@ fn update_node(mut ctx: pulse.ctx.Ctx, idx: u64, frame: pulse.cluster_bus.Frame,
     let master_id = if role == pulse.cluster.SLAVE { frame.slaveof.clone() } else { "" }
     let base_flags = role | (fl & pulse.cluster.NOFAILOVER)
     if ip.len > 0 && old_ip != ip { ctx.cluster.nodes[idx].ip = ip; changed = true }
+    ctx.cluster.nodes[idx].flags = ctx.cluster.nodes[idx].flags & ~pulse.cluster.NOADDR
     if frame.port > 0 && old_port != frame.port { ctx.cluster.nodes[idx].port = frame.port; changed = true }
     if frame.bus_port > 0 && old_bus != frame.bus_port { ctx.cluster.nodes[idx].bus_port = frame.bus_port; changed = true }
     if old_master != master_id { ctx.cluster.nodes[idx].master_id = master_id; changed = true }
@@ -1101,7 +1091,7 @@ fn update_node(mut ctx: pulse.ctx.Ctx, idx: u64, frame: pulse.cluster_bus.Frame,
             }
         }
     } else if (old_flags & (pulse.cluster.MASTER | pulse.cluster.SLAVE)) != role {
-        ctx.cluster.nodes[idx].flags = (old_flags & ~(pulse.cluster.MASTER | pulse.cluster.SLAVE)) | base_flags
+        ctx.cluster.nodes[idx].flags = (old_flags & ~(pulse.cluster.MASTER | pulse.cluster.SLAVE | pulse.cluster.NOADDR)) | base_flags
         changed = true
         if role == pulse.cluster.SLAVE {
             // A node that became a replica owns no slots.
@@ -1173,30 +1163,6 @@ fn maybe_clear_failure(mut ctx: pulse.ctx.Ctx, idx: u64, now: i64) -> bool {
     true
 }
 
-fn drop_local_slot_keys(mut ctx: pulse.ctx.Ctx, slot: u16) {
-    let entries: Vec<u64> = []
-    ctx.db.slot_entries(slot, 1_000_000u64, mut entries)
-    let keys: Vec<Vec<u8>> = []
-    for idx in entries {
-        if ctx.db.entry_live(idx, ctx.now_ms) { keys.push(ctx.db.entry_key(idx).to_vec()) }
-    }
-    let deleted: Vec<Vec<u8>> = []
-    for k in keys {
-        if ctx.db.remove(k.view_of(), ctx.now_ms) {
-            ctx.dirty += 1
-            deleted.push(k.clone())
-        }
-    }
-    if deleted.len() > 0 && ctx.db.journaling && !ctx.replay {
-        ctx.db.journal_here()
-        let b = std.bytes.Bytes.with_capacity(32 + deleted.len() * 32)
-        pulse.resp.array(mut b, 1 + deleted.len())
-        pulse.resp.bulk(mut b, b"DEL")
-        for k in deleted { pulse.resp.bulk(mut b, k.view_of()) }
-        ctx.db.journal.push_bytes(b.view_of())
-    }
-}
-
 /// Gives node `idx` the slots in `bits` that nobody else holds with the same or a newer epoch. `epoch` comes from
 /// the frame itself: one that was under way for a while must not count with what we learned about its sender since.
 fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch: u64, now: i64) -> bool {
@@ -1216,9 +1182,7 @@ fn apply_slots(mut ctx: pulse.ctx.Ctx, idx: u64, bits: [u8], epoch: u64, now: i6
                     epoch > oe
                 }
             if take {
-                if raw == 0u16 && idx != 0 && ctx.cluster.nodes[0].is_master() {
-                    drop_local_slot_keys(mut ctx, s.to_u16())
-                }
+                // Our keys in a slot that we lose stay: a claim on the bus may be false.
                 ctx.cluster.set_owner(s, idx.to_u16())
                 ctx.cluster.migrating[s] = pulse.cluster.NONE
                 ctx.cluster.importing[s] = pulse.cluster.NONE
@@ -1270,15 +1234,15 @@ fn check_fail(mut ctx: pulse.ctx.Ctx, idx: u64, now: i64) -> bool {
     let seen: Vec<str> = []
     for (who, at) in ctx.cluster.nodes[idx].reports {
         if at < cutoff { continue }
-        if who == ctx.cluster.nodes[idx].id { continue }
+        if who == ctx.cluster.nodes[idx].id || who == ctx.cluster.nodes[0].id { continue }
         if interp_has(seen, who) { continue }
         let .Some(ri) = ctx.cluster.node_by_id(who) else { continue }
-        if !ctx.cluster.nodes[ri].is_master() { continue }
+        if !has_vote(ctx, ri) { continue }
         seen.push(who.clone())
     }
-    let masters = master_count(ctx.cluster)
-    let majority = masters / 2 + 1
-    if seen.len() >= majority {
+    // We suspect the node ourselves, however long ago that began.
+    let votes = seen.len() + (if has_vote(ctx, 0) { 1u64 } else { 0u64 })
+    if votes >= votes_needed(ctx) {
         return mark_fail(mut ctx, idx, true, now)
     }
     false
@@ -1292,7 +1256,7 @@ fn interp_has(list: Vec<str>, s: str) -> bool {
 fn add_report_for(mut ctx: pulse.ctx.Ctx, target: u64, reporter: str, now: i64) {
     if target == 0 || target >= ctx.cluster.nodes.len() { return }
     let .Some(ri) = ctx.cluster.node_by_id(reporter) else { return }
-    if !ctx.cluster.nodes[ri].is_master() { return }
+    if !has_vote(ctx, ri) { return }
     let mut_n = ctx.cluster.nodes[target].clone()
     report_add(mut mut_n, reporter, now)
     ctx.cluster.nodes[target].reports = mut_n.reports
@@ -1319,25 +1283,25 @@ fn record_self_report(mut ctx: pulse.ctx.Ctx, sender: str, healthy: bool, now: i
     ctx.cluster_io.self_reports.push((sender.clone(), healthy, now))
 }
 
-/// Whether a majority of masters have recently told us that we are healthy.
-/// A returning master refuses writes until this becomes true again.
+/// Whether we are on the side of the majority of the masters that vote.
+/// A master with slots only believes that when they recently told us that we are healthy, so one that returns refuses
+/// writes until then. The others look at which of them answer.
 pub fn majority_healthy(ctx: pulse.ctx.Ctx) -> bool {
-    if !ctx.cluster.nodes[0].is_master() { return true }
-    let now = ctx.now_ms
-    let timeout = timeout_ms(ctx)
-    let mut_total: u64 = 0
-    let mut_ok: u64 = 1
-    for i in 0..ctx.cluster.nodes.len() {
-        let n = ctx.cluster.nodes[i]
-        if !n.is_master() || (n.flags & pulse.cluster.HANDSHAKE) != 0 { continue }
-        if i == 0 { continue }
-        if owned_by_node(ctx, i) == 0 { continue }
-        mut_total += 1
+    let voter = has_vote(ctx, 0)
+    let size: u64 = if voter { 1 } else { 0 }
+    let good = size
+    for i in 1..ctx.cluster.nodes.len() {
+        if !has_vote(ctx, i) { continue }
+        size += 1
+        if !voter {
+            if !ctx.cluster.nodes[i].failed() { good += 1 }
+            continue
+        }
         for (who, healthy, at) in ctx.cluster_io.self_reports {
-            if who == n.id && healthy && now - at <= timeout { mut_ok += 1; break }
+            if who == ctx.cluster.nodes[i].id && healthy && ctx.now_ms - at <= timeout_ms(ctx) { good += 1; break }
         }
     }
-    mut_ok >= (mut_total + 1) / 2 + 1
+    size == 0 || good >= size / 2 + 1
 }
 
 /// Refreshes the cached fast local-slot bitset and global fast gate for the next requests.
@@ -1395,7 +1359,11 @@ fn process_gossip(mut ctx: pulse.ctx.Ctx, sender_idx: u64, frame: pulse.cluster_
             continue
         }
         let ti = found_g ?? 0
-        if g.ip.len > 0 && ctx.cluster.nodes[ti].ip != g.ip { ctx.cluster.nodes[ti].ip = g.ip.clone(); changed = true }
+        if g.ip.len > 0 && ctx.cluster.nodes[ti].ip != g.ip {
+            ctx.cluster.nodes[ti].ip = g.ip.clone()
+            ctx.cluster.nodes[ti].flags = ctx.cluster.nodes[ti].flags & ~pulse.cluster.NOADDR
+            changed = true
+        }
         if g.port > 0 && ctx.cluster.nodes[ti].port != g.port { ctx.cluster.nodes[ti].port = g.port; changed = true }
         if g.bus_port > 0 && ctx.cluster.nodes[ti].bus_port != g.bus_port { ctx.cluster.nodes[ti].bus_port = g.bus_port; changed = true }
         let fail_bits = g.flags & (pulse.cluster.PFAIL | pulse.cluster.FAIL)
@@ -1454,7 +1422,7 @@ fn start_voting(mut ctx: pulse.ctx.Ctx, manual_mode: u8, now: i64) -> bool needs
     let data = pulse.cluster_bus.encode(f)
     for i in 1..ctx.cluster.nodes.len() {
         let n = ctx.cluster.nodes[i]
-        if !n.is_master() || (n.flags & pulse.cluster.HANDSHAKE) != 0 { continue }
+        if !has_vote(ctx, i) { continue }
         let _ = queue_peer(mut ctx, n.id.clone(), data, 5u16)
     }
     true
@@ -1483,13 +1451,14 @@ fn promote_self(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     ctx.cluster.dirty = true
     ctx.cluster.refresh_state(now)
     ctx.cluster_io.beat_now = true
-    let _ = pulse.cluster.save(mut ctx)
+    // When this fails, `dirty` stays set and the loop saves again.
+    let _ = pulse.cluster.save_firm(mut ctx)
     clear_election(mut ctx)
     notify_self(mut ctx, now)
 }
 
 fn handle_vote_request(mut ctx: pulse.ctx.Ctx, li: u64, sender_idx: u64, frame: pulse.cluster_bus.Frame, now: i64) needs { std.sys.Fs } {
-    if !ctx.cluster.nodes[0].is_master() { return }
+    if !has_vote(ctx, 0) { return }
     let sender = ctx.cluster.nodes[sender_idx]
     if !sender.is_slave() { return }
     let master_id = sender.master_id.clone()
@@ -1527,12 +1496,11 @@ fn handle_vote_ack(mut ctx: pulse.ctx.Ctx, sender_idx: u64, frame: pulse.cluster
     if ctx.cluster_io.election != 3 { return }
     if !ctx.cluster.nodes[0].is_slave() { return }
     if frame.current_epoch != ctx.cluster_io.election_epoch { return }
-    if !ctx.cluster.nodes[sender_idx].is_master() { return }
+    if !has_vote(ctx, sender_idx) { return }
     let sid = ctx.cluster.nodes[sender_idx].id.clone()
     for v in ctx.cluster_io.election_votes { if v == sid { return } }
     ctx.cluster_io.election_votes.push(sid)
-    let majority = master_count(ctx.cluster) / 2 + 1
-    if ctx.cluster_io.election_votes.len() >= majority {
+    if ctx.cluster_io.election_votes.len() >= votes_needed(ctx) {
         promote_self(mut ctx, now)
     }
 }
@@ -1661,6 +1629,17 @@ pub fn demote_self(mut ctx: pulse.ctx.Ctx, master_idx: u64, now: i64) {
     notify_self(mut ctx, now)
 }
 
+fn is_our_replica(ctx: pulse.ctx.Ctx, idx: u64) -> bool {
+    let n = ctx.cluster.nodes[idx]
+    n.is_slave() && n.master_id == ctx.cluster.nodes[0].id || n.shard_id == ctx.cluster.nodes[0].shard_id
+}
+
+/// Losing our last slot to another master turns us into its replica. When it was our replica, that was a failover.
+/// `before` is how many slots we had.
+fn follow_new_owner(mut ctx: pulse.ctx.Ctx, before: u64, owner: u64, was_replica: bool, now: i64) {
+    if before > 0 && owned_by_self(ctx) == 0 && (migration_allowed(ctx) || was_replica) { demote_self(mut ctx, owner, now) }
+}
+
 fn replica_migration_step(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     if !ctx.cluster.nodes[0].is_slave() { return }
     if now < ctx.cluster_io.next_replica_migrate_ms { return }
@@ -1738,8 +1717,7 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
     let was_replica = false
     if found is .Some(known) {
         idx = known
-        was_replica = ctx.cluster.nodes[idx].is_slave() && ctx.cluster.nodes[idx].master_id == ctx.cluster.nodes[0].id
-            || ctx.cluster.nodes[idx].shard_id == ctx.cluster.nodes[0].shard_id
+        was_replica = is_our_replica(ctx, idx)
         // A node in handshake is trusted once it answers at the address where we called it.
         if (ctx.cluster.nodes[idx].flags & pulse.cluster.HANDSHAKE) != 0 && greeted.len == 0 {
             if kind == 0u16 || kind == 2u16 {
@@ -1831,12 +1809,7 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
         if ctx.cluster.nodes[idx].is_master() {
             let before = owned_by_self(ctx)
             if apply_slots(mut ctx, idx, frame.slots, frame.config_epoch, now) { changed = true }
-            let after = owned_by_self(ctx)
-            // Losing our last slot to another master turns us into its replica. When it was our replica, that was a failover.
-            if before > 0 && after == 0 && (migration_allowed(ctx) || was_replica) {
-                demote_self(mut ctx, idx, now)
-                changed = true
-            }
+            follow_new_owner(mut ctx, before, idx, was_replica, now)
         }
         if maybe_clear_failure(mut ctx, idx, now) { changed = true }
     }
@@ -1861,7 +1834,13 @@ fn process_frame(mut ctx: pulse.ctx.Ctx, li: u64, frame: pulse.cluster_bus.Frame
         }
     } else if kind == 7u16 {
         let msg = pulse.cluster_bus.update_payload(frame.payload)
-        if ctx.cluster.nodes[idx].is_master() && apply_update(mut ctx, msg, now) { changed = true }
+        if ctx.cluster.nodes[idx].is_master() {
+            let owner: Option<u64> = match msg { .Update { id, .. } => ctx.cluster.node_by_id(id), _ => .None }
+            let ours = if owner is .Some(oi) { is_our_replica(ctx, oi) } else { false }
+            let before = owned_by_self(ctx)
+            if apply_update(mut ctx, msg, now) { changed = true }
+            if owner is .Some(oi) { follow_new_owner(mut ctx, before, oi, ours, now) }
+        }
     } else if kind == 0u16 || kind == 2u16 {
         // Answer PING and MEET with PONG on the same link.
         let pong = frame_bytes_to(mut ctx, 1u16, true, true, [], frame.sender.clone())
@@ -2163,7 +2142,7 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
         if (n.flags & pulse.cluster.PFAIL) == 0 {
             if idle > timeout {
                 ctx.cluster.nodes[i].flags = ctx.cluster.nodes[i].flags | pulse.cluster.PFAIL
-                if ctx.cluster.nodes[0].is_master() {
+                if has_vote(ctx, 0) {
                     let id = ctx.cluster.nodes[0].id.clone()
                     let mut_n = ctx.cluster.nodes[i].clone()
                     report_add(mut mut_n, id, now)
@@ -2193,7 +2172,7 @@ pub fn tend(mut ctx: pulse.ctx.Ctx, now: i64) needs { pulse.net.Channels, pulse.
     }
     if ctx.cluster.dirty { ctx.cluster.refresh_state(now) }
     let down = !ctx.cluster.allow_reads_when_down && (ctx.cluster.require_full && !ctx.cluster.state_ok
-        || owned_by_node(ctx, 0) > 0 && !majority_healthy(ctx))
+        || !majority_healthy(ctx))
     if down != ctx.cluster_io.down { ctx.cluster_io.down = down; ctx.cluster_slot_change() }
     election_step(mut ctx, now)
     replica_migration_step(mut ctx, now)

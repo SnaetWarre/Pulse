@@ -191,3 +191,34 @@ test "cluster bus bitmaps count from slot zero up" {
     assert b2[0] == 0x01u8
     assert bitmap_get(bits, 16383u16) == false
 }
+
+priv fn accepted(f: Frame) -> bool { decode(encode(f)) is .Frame { .. } }
+
+test "cluster bus refuses text that nodes.conf can't hold" {
+    let base = Frame { sender: id_of("a"), ip: "10.0.0.1", port: 7000, bus_port: 17000 }
+    let peer = GossipEntry { id: id_of("b"), ip: "10.0.0.2", port: 7001, bus_port: 17001, flags: 1 }
+    assert accepted(base.clone())
+    for ip in ["", "::1", "2001:db8::ff00:42:8329", "node-1.example.com", "x".repeat(45)] {
+        assert accepted(Frame { ip: ip.clone(), ..base.clone() })
+        assert accepted(Frame { gossip: [GossipEntry { ip: ip.clone(), ..peer.clone() }], ..base.clone() })
+    }
+    for ip in ["10.0.0.1 x", "10.0.0.1\nx", "a,b", "a@b", "a=b", "[::1]", "x:y", "a\tb", "é", "x".repeat(46)] {
+        assert !accepted(Frame { ip: ip.clone(), ..base.clone() })
+        assert !accepted(Frame { gossip: [GossipEntry { ip: ip.clone(), ..peer.clone() }], ..base.clone() })
+    }
+    // Every byte in every kind of text.
+    for c in 1..256u64 {
+        let one: Vec<u8> = [97u8, c.to_u8(), 97u8, 0u8]
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46
+        assert accepted(Frame { extensions: [Extension { kind: 0u16, data: one.clone() }], ..base.clone() }) == plain
+        let name = plain || c == 47 || c == 95 || c == 96 || c >= 128
+        assert accepted(Frame { extensions: [Extension { kind: 1u16, data: one.clone() }], ..base.clone() }) == name
+        let id = Vec.filled(40u64, 97u8)
+        id[7] = c.to_u8()
+        let hex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+        assert accepted(Frame { extensions: [Extension { kind: 3u16, data: id }], ..base.clone() }) == hex
+    }
+    for (kind, len, good) in [(0u16, 255u64, true), (0u16, 256u64, false), (1u16, 1024u64, true), (1u16, 1025u64, false), (3u16, 39u64, false), (3u16, 41u64, false)] {
+        assert accepted(Frame { extensions: [Extension { kind, data: Vec.filled(len, 97u8) }], ..base.clone() }) == good
+    }
+}

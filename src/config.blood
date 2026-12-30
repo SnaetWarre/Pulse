@@ -301,6 +301,19 @@ pub fn check(name: [u8], val: [u8]) -> Option<str> {
         if val.len() == 0 { return .Some("$of can't be empty") }
         if holds(val, '/') { return .Some("$of can't be $what") }
     }
+    // These end up in nodes.conf and in the frames to other nodes.
+    if pulse.ctx.eq_ci(name, "cluster-announce-ip") {
+        if val.len() > 45 { return .Some("Hostnames for cluster-announce-ip must be less than 46 characters") }
+        if !pulse.cluster_bus.valid_address(val) { return .Some("Hostnames may only contain alphanumeric characters, hyphens or dots") }
+    }
+    if pulse.ctx.eq_ci(name, "cluster-announce-hostname") {
+        if val.len() > 255 { return .Some("Hostnames must be less than 256 characters") }
+        if !pulse.cluster_bus.valid_hostname(val) { return .Some("Hostnames may only contain alphanumeric characters, hyphens or dots") }
+    }
+    if pulse.ctx.eq_ci(name, "cluster-announce-human-nodename") {
+        if val.len() > 1024 { return .Some("Announced human node name must be at most 1024 characters") }
+        if !pulse.cluster_bus.valid_nodename(val) { return .Some("Announced human node name contained invalid character") }
+    }
     if pulse.ctx.eq_ci(name, "bind") { return if pulse.ears.words(std.text.from_utf8_slice(val) ?? "").len() <= 16 { .None } else { .Some("Too many bind addresses specified.") } }
     if pulse.ctx.eq_ci(name, "unixsocketperm") {
         for c in val { if c < '0' || c > '7' { return .Some("argument couldn't be parsed as an octal number") } }

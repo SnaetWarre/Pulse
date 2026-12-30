@@ -62,6 +62,49 @@ pub fn valid_id(s: [u8]) -> bool {
     true
 }
 
+fn letter_or_digit(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// Text of other nodes ends up in nodes.conf, CLUSTER NODES and redirects. These are the rules that Redis has for the
+// same settings of the node itself, so a correct node never sends anything else.
+
+/// A host name, or nothing.
+pub fn valid_hostname(s: [u8]) -> bool {
+    if s.len > 255 { return false }
+    for c in s { if !letter_or_digit(c) && c != '-' && c != '.' { return false } }
+    true
+}
+
+/// An IPv4 or IPv6 address, a host name that fits in the address field, or nothing.
+pub fn valid_address(s: [u8]) -> bool {
+    if s.len > 45 { return false }
+    if std.bytes.find_byte(s, 0, s.len(), ':') == s.len() { return valid_hostname(s) }
+    for c in s {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+/// The name that people give a node, or nothing.
+pub fn valid_nodename(s: [u8]) -> bool {
+    if s.len > 1024 { return false }
+    for c in s { if !letter_or_digit(c) && c < 128 && c != '-' && c != '.' && c != '/' && c != '_' && c != '`' { return false } }
+    true
+}
+
+/// The text of an extension: everything before the first zero byte.
+pub fn text_of(data: [u8]) -> [u8] { data[0..std.bytes.find_byte(data, 0, data.len(), 0)] }
+
+fn valid_extension(kind: u16, data: [u8]) -> bool {
+    let text = text_of(data)
+    match kind {
+        0 => valid_hostname(text),
+        1 => valid_nodename(text),
+        3 => valid_id(text),
+        _ => true,
+    }
+}
+
 fn fixed_push(mut b: std.bytes.Bytes, s: [u8], width: u64) {
     let n = if s.len < width { s.len } else { width }
     b.push_bytes(s[0..n])
@@ -173,7 +216,9 @@ pub fn decode(data: [u8]) -> Decoded {
         if s.len == 0 || !valid_id(std.bytes.of_str(s)) { return .Bad }
         s
     }
-    let ip = pulse.ctx.bytes_to_str(fixed_read(data, 2168, 46))
+    let ip_raw = fixed_read(data, 2168, 46)
+    if !valid_address(ip_raw) { return .Bad }
+    let ip = pulse.ctx.bytes_to_str(ip_raw)
     let ext_count = std.bytes.load_u16_be(data, 2214).to_u64()
     if ext_count > 64u64 { return .Bad }
     let bus_port = std.bytes.load_u16_be(data, 2248)
@@ -188,6 +233,7 @@ pub fn decode(data: [u8]) -> Decoded {
         if len < 8 || mut_pos + len > total { return .Bad }
         let ek = std.bytes.load_u16_be(data, mut_pos + 4)
         let ed = data[mut_pos + 8..mut_pos + len].to_vec()
+        if !valid_extension(ek, ed) { return .Bad }
         extensions.push(Extension { kind: ek, data: move ed })
         mut_pos += len
     }
@@ -207,7 +253,9 @@ pub fn decode(data: [u8]) -> Decoded {
         let at = HEADER + i * GOSSIP
         let gid_raw = data[at..at + 40].to_vec()
         if !valid_id(gid_raw) { return .Bad }
-        let gip = pulse.ctx.bytes_to_str(fixed_read(data, at + 48, 46))
+        let gip_raw = fixed_read(data, at + 48, 46)
+        if !valid_address(gip_raw) { return .Bad }
+        let gip = pulse.ctx.bytes_to_str(gip_raw)
         let entry = GossipEntry {
             id: pulse.ctx.bytes_to_str(gid_raw),
             ping_sent: std.bytes.load_u32_be(data, at + 40),

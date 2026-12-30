@@ -163,8 +163,7 @@ fn cluster_info(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, resp: u8) -> p
     let st = ctx.cluster
     let b = std.bytes.Bytes.new()
     // Without a majority we refuse work, however whole the table looks.
-    let serving = st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0
-    let ok = (st.state_ok || !st.require_full && st.slots_assigned > 0) && (!serving || pulse.cluster_io.majority_healthy(ctx))
+    let ok = (st.state_ok || !st.require_full && st.slots_assigned > 0) && pulse.cluster_io.majority_healthy(ctx)
     b.push_str("cluster_state:${if ok { "ok" } else { "fail" }}\r\n")
     b.push_str("cluster_slots_assigned:${st.slots_assigned}\r\n")
     b.push_str("cluster_slots_ok:${st.slots_ok}\r\n")
