@@ -1,0 +1,9 @@
+/// Talks to Pulse with Blood's own Redis client.
+Package {
+    name: "client"
+    src: "src"
+    entry: "client.main"
+    toolchain: "0.0.26"
+    deps: [Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    grants: [Grant { via: ["redis", "tls.io"], caps: [.Fs, .Net] }]
+}

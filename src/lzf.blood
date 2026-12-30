@@ -85,7 +85,10 @@ pub fn compress(src: [u8]) -> Vec<u8> {
                 && src[rf] == src[ip] && src[rf + 1u64] == src[ip + 1u64]
                 && src[rf + 2u64] == src[ip + 2u64] {
                 let mlen: u64 = 3u64
-                let maxm: u64 = if n - ip < 264u64 { n - ip } else { 264u64 }
+                // As the reference does: a match stops two bytes before the end, except that its
+                // first 3 bytes, or 19 when so many are left, are always compared.
+                let left = n - ip
+                let maxm = std.num.min(264u64, std.num.max(left - 2u64, if left >= 19u64 { 19u64 } else { 3u64 }))
                 while mlen < maxm && src[rf + mlen] == src[ip + mlen] {
                     mlen += 1u64
                 }

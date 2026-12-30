@@ -444,8 +444,9 @@ def main():
     # Names of up to 7 letters fit in a u64. This multiplier gives each its own slot.
     keys = {}
     for i, e in enumerate(entries):
-        if len(e[0]) <= 7 and e[0].isalpha():
-            keys[len(e[0]) << 56 | sum(ord(c) << 8 * k for k, c in enumerate(e[0]))] = i
+        name = e[0].lower()
+        if len(name) <= 7 and name.isalpha():
+            keys[len(name) << 56 | sum(ord(c) << 8 * k for k, c in enumerate(name))] = i
     rng = random.Random(1)
     while True:
         magic = rng.getrandbits(64) | 1

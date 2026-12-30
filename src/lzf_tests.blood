@@ -46,12 +46,20 @@ test "lzf rejects hostile streams" {
 
 test "lzf compression matches the reference table updates" {
     let src = std.bytes.of_str("the quick brown fox jumps over the lazy dog, abcabcabcabcabcabcabcabc, the quick brown fox")
-    let want: [u8; 59] = [31, 116, 104, 101, 32, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110, 32, 102, 111, 120, 32, 106, 117, 109, 112, 115, 32, 111, 118, 101, 114, 32, 116, 32, 30, 12, 108, 97, 122, 121, 32, 100, 111, 103, 44, 32, 97, 98, 99, 224, 12, 2, 0, 44, 96, 39, 224, 6, 70]
+    let want: [u8; 62] = [31, 116, 104, 101, 32, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110, 32, 102, 111, 120, 32, 106, 117, 109, 112, 115, 32, 111, 118, 101, 114, 32, 116, 32, 30, 12, 108, 97, 122, 121, 32, 100, 111, 103, 44, 32, 97, 98, 99, 224, 12, 2, 0, 44, 96, 39, 224, 4, 70, 1, 111, 120]
     let z = compress(src)
-    assert z.len() == 59u64
+    assert z.len() == 62u64
     let i: u64 = 0u64
-    while i < 59u64 {
+    while i < 62u64 {
         assert z[i] == want[i]
         i += 1u64
     }
+}
+
+test "lzf matches end where the reference ends them" {
+    let run: [u8] = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert std.bytes.eq(compress(run[0..21]).view_of(), b"\x01aa\xe0\x0a\x00")
+    assert std.bytes.eq(compress(run[0..22]).view_of(), b"\x01aa\xe0\x0a\x00\x00a")
+    assert std.bytes.eq(compress(run[0..23]).view_of(), b"\x01aa\xe0\x0a\x00\x01aa")
+    assert std.bytes.eq(compress(run[0..31]).view_of(), b"\x01aa\xe0\x12\x00\x01aa")
 }

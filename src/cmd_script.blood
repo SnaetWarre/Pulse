@@ -249,16 +249,16 @@ fn key_count(p: pulse.resp.Parser, buf: [u8], bad: str) -> std.Result<u64, str> 
     .Ok(n.to_u64())
 }
 
+const NO_SCRIPT: str = "NOSCRIPT No matching script. Please use EVAL."
 const NOT_READ_ONLY: str = "ERR Can not execute a script with write flag using *_ro command."
 
 fn eval(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, by_sha: bool, ro: bool) -> pulse.cmd.Action {
     if by_sha && ses.script_debug { return pulse.cmd.fail_with(mut out, "ERR Please use EVAL instead of EVALSHA for debugging") }
-    let known: Option<u64> = .None
-    if by_sha {
-        known = ctx.scripts.with_sha(p.arg(buf, 1))
-        if known is .None { return pulse.cmd.fail_with(mut out, "NOSCRIPT No matching script. Please use EVAL.") }
-    }
+    // As in Redis, a hash of the wrong length is noticed before a wrong number of keys, and an unknown one after it.
+    if by_sha && p.arg(buf, 1).len() != 40 { return pulse.cmd.fail_with(mut out, NO_SCRIPT) }
     let keys = match key_count(p, buf, "ERR value is not an integer or out of range") { .Ok(n) => n, .Err(text) => return pulse.cmd.fail_with(mut out, text) }
+    let known: Option<u64> = if by_sha { ctx.scripts.with_sha(p.arg(buf, 1)) } else { .None }
+    if by_sha && known is .None { return pulse.cmd.fail_with(mut out, NO_SCRIPT) }
     let .Some(e) = take(mut ctx) else { return pulse.cmd.fail_with(mut out, NO_ENGINE) }
     let eng = move e
     let at = known ?? match cached(mut ctx, mut eng, p.arg(buf, 1), true) {

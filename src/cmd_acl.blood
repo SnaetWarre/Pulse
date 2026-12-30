@@ -433,8 +433,10 @@ fn cat(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.A
     }
     let ids: Vec<u64> = []
     for id in 0..pulse.table.TOTAL_COUNT { if pulse.table.COMMANDS[id].acl >> bit.to_u32() & 1 != 0 { ids.push(id) } }
-    pulse.resp.array(mut out, ids.len())
+    let hidden = pulse.acl.hidden_in_category(bit)
+    pulse.resp.array(mut out, ids.len() + if hidden { 2u64 } else { 0u64 })
     for id in ids { pulse.resp.bulk_str(mut out, pulse.table.COMMANDS[id].name) }
+    if hidden { for h in pulse.acl.HIDDEN_COMMANDS { pulse.resp.bulk_str(mut out, h) } }
     .Continue
 }
 

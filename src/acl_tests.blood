@@ -54,6 +54,7 @@ test "a user is shown as the rules that make it" {
     assert line(["~a", "%R~b", "%W~b", "%W~c", "&x"]) == "user u off sanitize-payload ~a ~b %W~c resetchannels &x -@all"
     assert line(["+get", "+config|get", "+config", "-GET"]) == "user u off sanitize-payload resetchannels -@all +config -get"
     assert line(["+@read", "+@all", "-@write"]) == "user u off sanitize-payload resetchannels +@all -@write"
+    assert line(["+bitconvert", "-BITROAROP", "+bitconvert|x"]) == "user u off sanitize-payload resetchannels -@all +bitconvert -bitroarop +bitconvert|x"
     assert line(["(+get", "~a)", "(", ")"]) == "user u off sanitize-payload resetchannels -@all (~a resetchannels -@all +get) (resetchannels -@all)"
 }
 

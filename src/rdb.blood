@@ -1013,7 +1013,7 @@ pub fn write_string(mut out: Vec<u8>, s: [u8], pack: bool) {
     }
     if pack && s.len() > 20u64 {
         let small = pulse.lzf.compress(s)
-        if small.len() + 4u64 <= s.len() {
+        if small.len() + 4u64 < s.len() {
             out.push_byte(0xc3u8)
             push_len(mut out, small.len())
             push_len(mut out, s.len())

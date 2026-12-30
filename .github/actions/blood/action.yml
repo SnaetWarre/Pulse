@@ -9,7 +9,7 @@ runs:
         path: |
           ~/.blood
           ~/.cache/blood
-        key: blood-0.0.26-ubuntu-24.04-${{ hashFiles('.github/actions/blood/action.yml', 'package.lock') }}
+        key: blood-0.0.26-ubuntu-24.04-${{ hashFiles('.github/actions/blood/action.yml', 'package.lock', 'examples/client/package.lock') }}
     - if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
@@ -23,7 +23,7 @@ runs:
         echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
     # Checks the hashes in package.lock, also of cached packages.
     - shell: bash
-      run: blood pkg fetch
+      run: blood pkg fetch && cd examples/client && blood pkg fetch
     # Saved here and not after the job, so that a failing test doesn't lose it.
     - if: steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

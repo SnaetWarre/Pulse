@@ -81,6 +81,8 @@ jobs:
           python3 tests/compat/run.py --pulse ./pulse --score --expected tests/compat/expected_failures.txt
           --family strings,bitmaps,lists,blocking,hashes,sets,zsets,streams,array,vector,geo,hyperloglog,scripting
           --family keys,transactions,pubsub,client,server,cluster,command,config,acl,persistence,replication
+      - name: Compare commands, settings, INFO fields and ACL categories with Redis 8.12.2
+        run: python3 tests/surface.py --pulse ./pulse --verbose
 
 
   codecs:
@@ -96,3 +98,9 @@ jobs:
           name: pulse
       - run: chmod +x pulse
       - run: python3 tests/codec_diff.py --pulse ./pulse
+      - name: Use Pulse through Blood's Redis client
+        run: |
+          (cd examples/client && blood build client.main -o client)
+          ./pulse --port 7399 --save "" &
+          for i in $(seq 50); do (: < /dev/tcp/127.0.0.1/7399) 2>/dev/null && break; sleep 0.1; done
+          examples/client/client redis://127.0.0.1:7399

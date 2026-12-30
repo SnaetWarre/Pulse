@@ -370,6 +370,10 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
     for h in cfg.hosts { if hosts.len() > 0 { hosts.push_byte(32) }; hosts.push_str(h) }
     let _ = ctx.config_set(b"bind", hosts.to_str() ?? "")
     let _ = ctx.config_set(b"databases", "${cfg.databases}")
+    // As Redis does, a configured maxclients that the open-file limit can't hold is lowered to it.
+    if !pulse.config.max_clients_ok(ctx.config_u64(b"maxclients"), ctx.process.open_files) {
+        let _ = ctx.config_set(b"maxclients", pulse.num.format_u64(pulse.config.max_clients_for(ctx.process.open_files)))
+    }
     if cfg.aof is .Some(_) { let _ = ctx.config_set(b"appendonly", "yes") }
     pulse.save.configure(mut ctx)
     if (ctx.config_get(b"aclfile") ?? "").len > 0 {
@@ -692,9 +696,14 @@ priv fn load(cfg: pulse.config.Start, mut ctx: pulse.ctx.Ctx) -> Option<pulse.ao
     if ctx.aof_path.len == 0 {
         pulse.aof.ensure_dir(ctx)?
         ctx.aof_path = pulse.aof.default_path(ctx)
+        // Redis keeps its log in several files that a manifest names. Pulse would start empty next to them.
+        if pulse.aof.size_of(ctx.aof_path) == 0 && pulse.aof.size_of("${ctx.aof_path}.manifest") > 0 {
+            fail pulse.snapshot.Broken { why: "${ctx.aof_path}.manifest belongs to an append-only file of Redis, which Pulse can't read. Let Redis SAVE, then start Pulse with another appenddirname, so that it loads dump.rdb" }
+        }
     }
     ctx.aof_on = true
     ctx.db.loaded_ms = now
+    pulse.aof.wait_for_lock(ctx.aof_path)
     let (a, lost) = pulse.aof.Aof.open(ctx.aof_path, mut ctx.db, cfg.values)?
     errdefer pulse.aof.Aof.close(a)
     if ctx.db.loaded.try_pop() is .Some(s) { ctx.scripts = move s }

@@ -296,15 +296,35 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
     let vargc = p.argc() - start
     let c = pulse.table.COMMANDS[cmd_idx]
     if cmd_idx == pulse.table.C_MIGRATE && vargc > 3 {
-        // It has one key, or none there and any number behind KEYS.
+        // It has one key, or none there and any number behind KEYS. Scan the options like the
+        // command itself does: an AUTH password can be the word KEYS, and a bare trailing KEYS
+        // after that password is an error in the reference's key lookup.
         let i = start + 6
-        while i + 1 < p.argc() && !pulse.cmd.name_is(p.arg(buf, i), "KEYS") {
-            // A password can be the word KEYS.
-            i += if pulse.cmd.name_is(p.arg(buf, i), "AUTH") { 2 } else if pulse.cmd.name_is(p.arg(buf, i), "AUTH2") { 3 } else { 1 }
+        let auth_keys = false
+        let keystart: Option<u64> = .None
+        while i < p.argc() {
+            let t = p.arg(buf, i)
+            if pulse.cmd.name_is(t, "KEYS") {
+                if i + 1 >= p.argc() {
+                    if auth_keys { return false }
+                    break
+                }
+                keystart = .Some(i + 1)
+                break
+            } else if pulse.cmd.name_is(t, "AUTH") {
+                if i + 1 < p.argc() && pulse.cmd.name_is(p.arg(buf, i + 1), "KEYS") { auth_keys = true }
+                i += 2
+            } else if pulse.cmd.name_is(t, "AUTH2") {
+                if i + 2 < p.argc() && pulse.cmd.name_is(p.arg(buf, i + 2), "KEYS") { auth_keys = true }
+                i += 3
+            } else {
+                i += 1
+            }
         }
         let moved = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_DELETE
-        if i + 1 >= p.argc() { push_key(mut keys, start + 3, moved); return true }
-        for j in i + 1..p.argc() { push_key(mut keys, j, moved) }
+        if keystart is .None { push_key(mut keys, start + 3, moved); return true }
+        let from = keystart ?? 0u64
+        for j in from..p.argc() { push_key(mut keys, j, moved) }
         return p.arg(buf, start + 3).len() == 0
     }
     for si in 0..c.spec_count.to_u64() {
