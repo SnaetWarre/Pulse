@@ -274,7 +274,7 @@ fn type_name(kind: u8) -> str {
 }
 
 fn can_read(kind: u8) -> bool {
-    kind <= 5 || kind >= 9 && kind <= 14 || (kind >= 16 && kind <= 18) || kind == 20 || kind == 24 || kind == 25 || kind == pulse.array.DUMP_TYPE || kind == 34 || kind == 35 || pulse.stream.readable(kind)
+    kind <= 5 || kind >= 9 && kind <= 14 || (kind >= 16 && kind <= 18) || kind == 20 || kind == 24 || kind == 25 || kind == pulse.array.DUMP_TYPE || kind == pulse.vector.DUMP_TYPE || kind == 34 || kind == 35 || pulse.stream.readable(kind)
 }
 
 /// Text from a file, to show in a message.

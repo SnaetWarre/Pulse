@@ -313,6 +313,7 @@ pub fn tap(mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } {
     append_incr(mut ctx, bytes.view_of())
     if ctx.db.journal_backup_on { ctx.db.journal_backup_at = end }
     ctx.db.journal_trim()
+
 }
 
 // ---------------------------------------------------------------------------

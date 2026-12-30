@@ -472,6 +472,8 @@ pub struct Ctx {
     pub repl: pulse.repl.State = pulse.repl.State {}
     /// The outgoing TLS client of the master link, when tls-replication is on.
     pub link_tls: Option<pulse.tls.Client> = .None
+    /// Next vset-uid handed to a newly created vector set.
+    pub next_vset_uid: u64 = 0
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {

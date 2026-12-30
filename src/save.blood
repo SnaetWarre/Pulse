@@ -273,6 +273,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
         ctx.db.journal_aof_on = true
         ctx.db.journal_aof_at = ctx.db.journal_end()
         ctx.db.journal_aof_synced = ctx.db.journal_aof_at
+
         ctx.db.journaling = true
         ctx.db.journal_db = std.u64.MAX
         ctx.db.journal_trim()
@@ -308,6 +309,7 @@ fn aof_switch(mut ctx: pulse.ctx.Ctx, on: bool) -> Option<str> needs { std.sys.F
             ctx.db.journaling = pulse.backup.capturing(ctx)
             if pulse.backup.capturing(ctx) { pulse.backup.adopt_journal(mut ctx) }
             ctx.db.journal_trim()
+
             ctx.save.log_whole = false
             ctx.save.log_size = 0
             ctx.save.log_base = 0

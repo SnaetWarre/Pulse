@@ -975,3 +975,23 @@ CONFIG SET maxmemory 0
 CONFIG SET maxmemory 1
 EVAL_RO "return redis.call('argetrange','a','0','1')" 0
 CONFIG SET maxmemory 0
+
+# Vector commands from scripts, their flags and read-only / OOM handling.
+EVAL "return redis.call('vadd','v','values','2','1','2','a')" 0
+EVAL "return redis.call('vcard','v')" 0
+EVAL "return redis.call('vsim','v','values','2','1','2','truth')" 0
+EVAL "return redis.call('vemb','v','a')" 0
+EVAL "return redis.call('type','v')['ok']" 0
+EVAL_RO "return redis.call('vadd','v','values','2','3','4','b')" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('vadd','v','values','2','3','4','b')" 0
+EVAL_RO "return redis.call('vsim','v','values','2','1','2','truth')" 0
+EVAL "#!lua flags=no-writes\nreturn redis.call('vsim','v','values','2','1','2','truth')" 0
+EVAL "return redis.call('vrem','v','a')" 0
+EVAL "return redis.call('vrandmember','v','1')" 0
+CONFIG SET maxmemory 1
+EVAL "return redis.call('vadd','v','values','2','1','2','x')" 0
+EVAL "#!lua flags=allow-oom\nreturn redis.call('vadd','v','values','2','1','2','x')" 0
+CONFIG SET maxmemory 0
+CONFIG SET maxmemory 1
+EVAL_RO "return redis.call('vsim','v','values','2','1','2','truth')" 0
+CONFIG SET maxmemory 0

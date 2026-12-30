@@ -6114,7 +6114,8 @@ def snapshot_refused(ctx):
     refused("damaged", good[:-12], b"cut short")
     refused("damaged", good[:-1] + bytes([good[-1] ^ 1]), b"checksum")
     refused("unsupported", from_redis(("SELECT", 18), ("SET", "a", 1)), b"--databases")
-    refused("unsupported", from_redis(("VADD", "vec", "VALUES", 2, 1, 2, "e")), b'"vec"')
+    body = b"REDIS0017\xfe\x00\x06\x01a\xff"
+    refused("unsupported", body + crc64_jones(body).to_bytes(8, "little"), b"a value of a module")
 
 
 @test("snapshot_kill", checks=("old_or_new", "log"), pulse_only=True, timeout=120)
@@ -7828,6 +7829,223 @@ def psync_storm(ctx):
             except Exception:
                 pass
         mc.close()
+
+
+@test(
+    "vector_sets",
+    checks=("vadd", "card", "dim", "mem", "scores", "attrs", "filter", "range", "dump", "expire", "copy"),
+    timeout=40,
+)
+def vector_sets(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        raw, _ = c.command("VADD", "v", "VALUES", "3", "1", "0", "0", "a", "SETATTR", '{"tag":"x","n":2}')
+        ctx.check("vadd", raw == b":1\r\n")
+        c.command("VADD", "v", "VALUES", "3", "0", "1", "0", "b", "SETATTR", '{"tag":"y","n":1}')
+        c.command("VADD", "v", "VALUES", "3", "0", "0", "1", "c")
+        raw, _ = c.command("VCARD", "v")
+        ctx.check("card", raw == b":3\r\n")
+        raw, _ = c.command("VDIM", "v")
+        ctx.check("dim", raw == b":3\r\n")
+        raw, _ = c.command("VISMEMBER", "v", "a")
+        ctx.check("mem", raw == b":1\r\n")
+        raw, _ = c.command("VSIM", "v", "ELE", "a", "WITHSCORES", "TRUTH", "COUNT", "2")
+        ctx.check("scores", raw == b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$3\r\n0.5\r\n", repr(raw))
+        raw, _ = c.command("VGETATTR", "v", "b")
+        ctx.check("attrs", raw == b"$17\r\n{\"tag\":\"y\",\"n\":1}\r\n", repr(raw))
+        raw, _ = c.command("VSIM", "v", "ELE", "a", "FILTER", ".n >= 2", "TRUTH", "COUNT", "10")
+        ctx.check("filter", raw == b"*1\r\n$1\r\na\r\n", repr(raw))
+        raw, _ = c.command("VRANGE", "v", "(a", "[c")
+        ctx.check("range", raw == b"*2\r\n$1\r\nb\r\n$1\r\nc\r\n", repr(raw))
+        raw, _ = c.command("COPY", "v", "v2")
+        ctx.check("copy", raw == b"-ERR not supported for this module key\r\n", repr(raw))
+        payload = c.command("DUMP", "v")[1][1]
+        raw, _ = c.command("RESTORE", "w", "0", payload)
+        same = raw == b"+OK\r\n" and c.command("VRANGE", "w", "-", "+")[0] == c.command("VRANGE", "v", "-", "+")[0]
+        same = same and c.command("VEMB", "w", "a")[0] == c.command("VEMB", "v", "a")[0]
+        same = same and c.command("VGETATTR", "w", "a")[0] == c.command("VGETATTR", "v", "a")[0]
+        ctx.check("dump", same)
+        c.command("PEXPIRE", "w", "50000")
+        ttl = c.command("PTTL", "w")[0]
+        ctx.check("expire", ttl.startswith(b":") and 40000 <= int(ttl[1:].strip()) <= 50000, repr(ttl))
+
+
+@test(
+    "vector_aof",
+    checks=("added", "restored"),
+    pulse_only=True,
+    timeout=40,
+)
+def vector_aof(ctx):
+    path = os.path.join(ctx.tmpdir, "vector.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        c.command("VADD", "v", "VALUES", "2", "1", "2", "a", "SETATTR", '{"k":1}')
+        c.command("VADD", "v", "VALUES", "2", "3", "4", "b")
+        c.command("VSETATTR", "v", "b", '{"k":2}')
+        c.command("VREM", "v", "a")
+        before = (
+            c.command("VRANGE", "v", "-", "+")[0],
+            c.command("VEMB", "v", "b")[0],
+            c.command("VGETATTR", "v", "b")[0],
+        )
+    ctx.check("added", before[0] == b"*1\r\n$1\r\nb\r\n", repr(before))
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        after = (
+            c.command("VRANGE", "v", "-", "+")[0],
+            c.command("VEMB", "v", "b")[0],
+            c.command("VGETATTR", "v", "b")[0],
+        )
+    ctx.check("restored", before == after, f"{before!r} != {after!r}")
+
+
+@test(
+    "vector_persistence",
+    checks=("snapshot_r2p", "snapshot_reload", "snapshot_p2r", "aof_rewrite", "aof_redis", "backup_p2p", "backup_p2r", "backup_r2p"),
+    pulse_only=True,
+    timeout=90,
+)
+def vector_persistence(ctx):
+    """Vector sets keep links through snapshots, log rewrites and backups in both directions."""
+    rng = random.Random(77)
+    blobs = [struct.pack("<4f", *(rng.uniform(-1.0, 1.0) for _ in range(4))) for _ in range(40)]
+    names = ["n%d" % i for i in range(40)]
+
+    def fill(c, start, stop):
+        for i in range(start, stop):
+            r, _ = c.command("VADD", "v", "FP32", blobs[i], names[i], "Q8", "M", "4", "EF", "64")
+            if not r.startswith(b":"):
+                raise AssertionError(f"VADD n{i}: {r!r}")
+            if i % 5 == 0:
+                c.command("VSETATTR", "v", names[i], '{"i":%d}' % i)
+
+    def vlinks(c):
+        out = {}
+        for name in names:
+            _, (_, layers) = c.command("VLINKS", "v", name)
+            out[name] = [sorted(x[1] for x in layer[1]) for layer in layers]
+        return out
+
+    def data(c):
+        wait_until(lambda: not c.command("DBSIZE")[0].startswith(b"-LOADING"), 10.0)
+        _, vr = c.command("VRANGE", "v", "-", "+")
+        attrs = [c.command("VGETATTR", "v", name)[1][1] for name in (names[0], names[5], names[25])]
+        emb = [c.command("VEMB", "v", name, "RAW")[0] for name in (names[0], names[21])]
+        return (c.command("VCARD", "v")[0], vr[1], attrs, emb)
+
+    # Snapshots: Redis saves, Pulse loads and saves, Redis loads again.
+    dr = os.path.join(ctx.tmpdir, "vec-snap-redis")
+    os.mkdir(dr)
+    rsrv = ctx.start_redis(in_dir(dr))
+    with ctx.conn(rsrv) as c:
+        fill(c, 0, 40)
+        rlinks = vlinks(c)
+        rdata = data(c)
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+    rsrv.signal_and_wait(signal.SIGKILL, 3.0)
+    dp = os.path.join(ctx.tmpdir, "vec-snap-pulse")
+    os.mkdir(dp)
+    shutil.copyfile(os.path.join(dr, "dump.rdb"), os.path.join(dp, "dump.rdb"))
+    srv = ctx.start_pulse(extra_args=in_dir(dp))
+    with ctx.conn(srv) as c:
+        plinks = vlinks(c)
+        ctx.check("snapshot_r2p", plinks == rlinks and data(c) == rdata, "links or data differ after Redis snapshot")
+        expect_raw(c, ("DEBUG", "RELOAD"), b"+OK\r\n")
+        ctx.check("snapshot_reload", vlinks(c) == rlinks, "links differ after DEBUG RELOAD")
+        expect_raw(c, ("SAVE",), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    rsrv = ctx.start_redis(in_dir(dp))
+    with ctx.conn(rsrv) as c:
+        ctx.check("snapshot_p2r", vlinks(c) == rlinks and data(c) == rdata, "links or data differ after Pulse snapshot")
+    rsrv.stop(timeout=3)
+
+    # AOF rewrite: Pulse rewrites its log with a vector base, reloads it, and Redis preloads it.
+    da = os.path.join(ctx.tmpdir, "vec-aof")
+    os.mkdir(da)
+    srv = ctx.start_pulse(extra_args=in_dir(da, "--appendonly", "yes"))
+    with ctx.conn(srv) as c:
+        fill(c, 0, 40)
+        alinks = vlinks(c)
+        adata = data(c)
+        expect_raw(c, ("BGREWRITEAOF",), b"+Background append only file rewriting started\r\n")
+        aof = os.path.join(da, "appendonlydir", "appendonly.aof")
+        ctx.check("aof_rewrite", wait_until(lambda: os.path.isfile(aof) and persistence_info(c)["aof_rewrite_in_progress"] == "0", 10.0))
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(extra_args=in_dir(da, "--appendonly", "yes"))
+    with ctx.conn(srv) as c:
+        ctx.check("aof_rewrite", vlinks(c) == alinks and data(c) == adata, "links or data differ after rewrite and restart")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    ra = os.path.join(ctx.tmpdir, "vec-aof-redis")
+    os.mkdir(ra)
+    rsrv = ctx.start_redis(["--dir", ra, "--preload-file", "aof:" + aof])
+    with ctx.conn(rsrv) as c:
+        ctx.check("aof_redis", vlinks(c) == alinks and data(c) == adata, "Redis differs on Pulse rewritten log")
+    rsrv.stop(timeout=3)
+
+    # Backups from Pulse restore in Pulse and preload in Redis.
+    db = os.path.join(ctx.tmpdir, "vec-backup")
+    os.mkdir(db)
+    srv = ctx.start_pulse(extra_args=in_dir(db))
+    with ctx.conn(srv) as c:
+        fill(c, 0, 20)
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("backup_p2p", wait_until(lambda: b"incrementing" in c.command("BACKUP", "STATUS")[0], 10.0))
+        fill(c, 20, 40)
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        raw, _ = c.command("BACKUP", "LIST")
+        sealed = [p.decode() for p in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
+        ctx.check("backup_p2p", len(sealed) == 3, repr(sealed))
+        bdata = data(c)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    combined = os.path.join(ctx.tmpdir, "vec-restored.aof")
+    with open(combined, "wb") as f:
+        for path in sealed[:2]:
+            with open(path, "rb") as g:
+                f.write(g.read())
+    d2 = os.path.join(ctx.tmpdir, "vec-restored")
+    os.mkdir(d2)
+    srv = ctx.start_pulse(aof=combined, extra_args=in_dir(d2))
+    with ctx.conn(srv) as c:
+        ctx.check("backup_p2p", data(c) == bdata, "Pulse restore from backup differs")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    manifest = next(p for p in sealed if p.endswith(".manifest"))
+    rd = os.path.join(ctx.tmpdir, "vec-backup-redis")
+    os.mkdir(rd)
+    rsrv = ctx.start_redis(["--dir", rd, "--preload-file", "aof:" + manifest])
+    with ctx.conn(rsrv) as c:
+        ctx.check("backup_p2r", data(c) == bdata, "Redis preload of Pulse backup differs")
+    rsrv.stop(timeout=3)
+
+    # A backup from Redis with a vector set loads in Pulse.
+    dr2 = os.path.join(ctx.tmpdir, "vec-redis-backup")
+    os.mkdir(dr2)
+    rsrv = ctx.start_redis(in_dir(dr2))
+    with ctx.conn(rsrv) as c:
+        fill(c, 0, 20)
+        expect_raw(c, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("backup_r2p", wait_until(lambda: b"incrementing" in c.command("BACKUP", "STATUS")[0], 10.0))
+        fill(c, 20, 40)
+        expect_raw(c, ("BACKUP", "SEAL"), b"+OK\r\n")
+        raw, _ = c.command("BACKUP", "LIST")
+        rsealed = [p.decode() for p in re.findall(rb"\$\d+\r\n(/[^\r\n]+)\r\n", raw)]
+        rdata2 = data(c)
+    rsrv.stop(timeout=3)
+    rbase = next(p for p in rsealed if p.endswith(".base.rdb"))
+    rinc = next(p for p in rsealed if p.endswith(".incr.aof"))
+    combined2 = os.path.join(ctx.tmpdir, "vec-redis-restored.aof")
+    with open(combined2, "wb") as f:
+        for path in (rbase, rinc):
+            with open(path, "rb") as g:
+                f.write(g.read())
+    d3 = os.path.join(ctx.tmpdir, "vec-redis-restored")
+    os.mkdir(d3)
+    srv = ctx.start_pulse(aof=combined2, extra_args=in_dir(d3))
+    with ctx.conn(srv) as c:
+        ctx.check("backup_r2p", data(c) == rdata2, "Pulse restore of Redis backup differs")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+
 
 
 def crc64_jones(data):

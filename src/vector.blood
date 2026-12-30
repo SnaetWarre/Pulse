@@ -1,0 +1,1642 @@
+/// Vector sets: embeddings stored on an HNSW graph, with f32, int8 and binary quantization,
+/// deterministic Walsh-Hadamard random projection (REDUCE), scores, attributes and element order.
+///
+/// Vectors live in flat, padded blocks (one contiguous allocation per type), so the distance
+/// kernels use aligned AVX2-width SIMD loads and no per-node allocation. Neighbor links keep their
+/// similarity, so pruning never recomputes distances.
+namespace pulse.vector
+
+pub const Q_F32: u8 = 0
+pub const Q_Q8: u8 = 1
+pub const Q_BIN: u8 = 2
+pub const DUMP_TYPE: u8 = 7
+
+pub const MAX_DIM: u64 = 65536
+pub const MIN_M: u64 = 4
+pub const MAX_M: u64 = 4096
+pub const MAX_LEVEL: u8 = 16
+pub const NO_SLOT: u32 = 0xffff_ffff
+/// Redis's random level multiplier is close to this (about 78% of nodes at level 0).
+const LEVEL_ML: f64 = 0.65
+
+/// A graph neighbor and the similarity it had when the link was made.
+@derive(Copy)
+pub struct Link {
+    pub node: u32 = 0
+    pub w: f32 = 0.0
+}
+
+/// One member of a vector set and its links in the HNSW graph.
+pub struct Node {
+    pub alive: bool = false
+    pub name: Vec<u8> = []
+    pub uid: u32 = 0
+    pub level: u8 = 0
+    pub attrs: Vec<u8> = []
+    pub has_attrs: bool = false
+    pub norm: f32 = 0.0
+    pub range: f32 = 0.0
+    pub rscale: f32 = 0.0
+    /// Neighbor lists for each layer, index 0 is layer 0, length level + 1.
+    pub links: Vec<Vec<Link>> = []
+}
+
+/// A compact graph-search candidate: a float32 score and the slot.
+@derive(Copy)
+struct FC {
+    s: f32 = 0.0
+    node: u32 = 0
+}
+
+@derive(std.Default)
+struct SearchScratch {
+    seen: Vec<u32> = []
+    token: u32 = 0
+    cands: Vec<FC> = []
+    results: Vec<FC> = []
+}
+
+pub struct VectorSet {
+    pub key: std.crypto.SipKey
+    pub elements: pulse.dict.Dict
+    pub sorted: pulse.zset.ZSet
+    pub nodes: Vec<Node> = []
+    free: Vec<u32> = []
+    pub entry: u32 = NO_SLOT
+    pub uid: u64 = 0
+    pub dim: u64 = 0
+    pub input_dim: u64 = 0
+    pub m: u64 = 16
+    pub quant: u8 = Q_Q8
+    pub max_level: u8 = 0
+    pub last_node_uid: u32 = 0
+    pub attrs_count: u64 = 0
+    pub count: u64 = 0
+    pub counted: u64 = 0
+    /// Flat vector storage: one padded block of `stride_*` values per slot.
+    pub f32s: Vec<f32> = []
+    pub q8s: Vec<u8> = []
+    pub bitss: Vec<u8> = []
+    pub stride_f32: u64 = 0
+    pub stride_q8: u64 = 0
+    pub stride_bits: u64 = 0
+    scratch: SearchScratch = SearchScratch {}
+}
+
+fn stride_for_f32(dim: u64) -> u64 { (dim + 7u64) / 8u64 * 8u64 }
+fn stride_for_q8(dim: u64) -> u64 { (dim + 31u64) / 32u64 * 32u64 }
+fn stride_for_bits(dim: u64) -> u64 {
+    let words = (dim + 63u64) / 64u64
+    let bytes = words * 8u64
+    (bytes + 31u64) / 32u64 * 32u64
+}
+
+/// Query vector prepared like a stored vector. Q8 queries carry their quantized bytes and the
+/// scale that turns an integer dot product into the similarity Redis reports. F32 and BIN use
+/// their padded flat vectors.
+pub struct Query {
+    pub is_bin: bool = false
+    pub shadow: bool = false
+    pub dim: u64 = 0
+    pub qscale: f32 = 0.0
+    pub qbytes: Vec<u8> = []
+    pub vec: Vec<f32> = []
+    pub bits: Vec<u8> = []
+}
+
+@derive(Copy)
+struct Cand {
+    s: f64 = 0.0
+    node: u32 = 0
+    uid: u32 = 0
+}
+
+pub fn VectorSet.blank(key: std.crypto.SipKey) -> VectorSet {
+    VectorSet { key: key, elements: pulse.dict.Dict.new(key), sorted: pulse.zset.ZSet.new() }
+}
+
+pub fn new(key: std.crypto.SipKey, uid: u64, dim: u64, input_dim: u64, m: u64, quant: u8) -> VectorSet {
+    VectorSet {
+        key: key, elements: pulse.dict.Dict.new(key), sorted: pulse.zset.ZSet.new(),
+        uid: uid, dim: dim, input_dim: input_dim, m: m, quant: quant,
+        stride_f32: stride_for_f32(dim), stride_q8: stride_for_q8(dim), stride_bits: stride_for_bits(dim),
+    }
+}
+
+pub const QUANT_NAME_F32: str = "f32"
+pub const QUANT_NAME_Q8: str = "int8"
+pub const QUANT_NAME_BIN: str = "bin"
+
+pub fn quant_name(q: u8) -> str {
+    if q == Q_F32 { QUANT_NAME_F32 } else if q == Q_BIN { QUANT_NAME_BIN } else { QUANT_NAME_Q8 }
+}
+
+pub fn VectorSet.count(vs: VectorSet) -> u64 { vs.count }
+
+// ---------------------------------------------------------------------------
+// SIMD distance kernels (AVX2-width, padded strides)
+
+@inline(always)
+pub fn dot_i8(a: [u8], b: [u8]) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
+    let acc2 = std.simd.i32x8.splat(0i32)
+    let acc3 = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0
+    while k + 64u64 <= n {
+        let a0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k))
+        let b0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k))
+        let a1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 16u64))
+        let b1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 16u64))
+        let a2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 32u64))
+        let b2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 32u64))
+        let a3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 48u64))
+        let b3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 48u64))
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(a0, b0))
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(a1, b1))
+        acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(a2, b2))
+        acc3 = std.simd.i32x8.wrapping_add(acc3, std.simd.i16x16.madd(a3, b3))
+        k += 64u64
+    }
+    while k + 32u64 <= n {
+        let a0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k))
+        let b0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k))
+        let a1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k + 16u64))
+        let b1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k + 16u64))
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(a0, b0))
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(a1, b1))
+        k += 32u64
+    }
+    while k + 16u64 <= n {
+        let a0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(a, k))
+        let b0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, k))
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(a0, b0))
+        k += 16u64
+    }
+    let s01 = std.simd.i32x8.wrapping_add(acc0, acc1)
+    let s23 = std.simd.i32x8.wrapping_add(acc2, acc3)
+    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(s01, s23))
+}
+
+pub fn dot_i8_strided(a: [u8], ao: u64, b: [u8], bo: u64, stride: u64) -> i32 {
+    dot_i8(a[ao..ao + stride], b[bo..bo + stride])
+}
+
+@inline(always)
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let acc2 = std.simd.f32x8.splat(0.0f32)
+    let acc3 = std.simd.f32x8.splat(0.0f32)
+    let k: u64 = 0
+    while k + 32u64 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k), std.simd.f32x8.load_slice(b, k), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k + 8u64), std.simd.f32x8.load_slice(b, k + 8u64), acc1)
+        acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k + 16u64), std.simd.f32x8.load_slice(b, k + 16u64), acc2)
+        acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k + 24u64), std.simd.f32x8.load_slice(b, k + 24u64), acc3)
+        k += 32u64
+    }
+    while k + 16u64 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k), std.simd.f32x8.load_slice(b, k), acc0)
+        acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k + 8u64), std.simd.f32x8.load_slice(b, k + 8u64), acc1)
+        k += 16u64
+    }
+    while k + 8u64 <= n {
+        acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k), std.simd.f32x8.load_slice(b, k), acc0)
+        k += 8u64
+    }
+    let s01 = std.simd.f32x8.add(acc0, acc1)
+    let s23 = std.simd.f32x8.add(acc2, acc3)
+    std.simd.f32x8.reduce_add(std.simd.f32x8.add(s01, s23))
+}
+
+pub fn dot_f32_strided(a: [f32], ao: u64, b: [f32], bo: u64, stride: u64) -> f32 {
+    dot_f32(a[ao..ao + stride], b[bo..bo + stride])
+}
+
+@inline(always)
+pub fn hamming(a: [u8], b: [u8]) -> u64 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    let acc: u64 = 0
+    let k: u64 = 0
+    while k + 32u64 <= n {
+        acc += (std.bytes.load_u64_le(a, k) ^ std.bytes.load_u64_le(b, k)).popcount()
+        acc += (std.bytes.load_u64_le(a, k + 8u64) ^ std.bytes.load_u64_le(b, k + 8u64)).popcount()
+        acc += (std.bytes.load_u64_le(a, k + 16u64) ^ std.bytes.load_u64_le(b, k + 16u64)).popcount()
+        acc += (std.bytes.load_u64_le(a, k + 24u64) ^ std.bytes.load_u64_le(b, k + 24u64)).popcount()
+        k += 32u64
+    }
+    while k + 8u64 <= n {
+        acc += (std.bytes.load_u64_le(a, k) ^ std.bytes.load_u64_le(b, k)).popcount()
+        k += 8u64
+    }
+    while k < n {
+        acc += (a[k] ^ b[k]).popcount().to_u64()
+        k += 1u64
+    }
+    acc
+}
+
+pub fn hamming_strided(a: [u8], ao: u64, b: [u8], bo: u64, stride: u64) -> u64 {
+    hamming(a[ao..ao + stride], b[bo..bo + stride])
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+fn mix64(x: u64) -> u64 {
+    let z: u64 = x.wrapping_add(0x9e3779b97f4a7c15u64)
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn random_level(uid: u64, node_uid: u32) -> u8 {
+    let h = mix64(uid ^ node_uid.to_u64().wrapping_mul(0x9e3779b97f4a7c15u64))
+    let u = (((h >> 11) + 1u64).to_f64()) / 9007199254740992.0
+    let x = -std.f64.ln(u) * LEVEL_ML
+    if x <= 0.0 { return 0 }
+    if x >= 16.0 { return MAX_LEVEL }
+    x.to_u8()
+}
+
+fn make_slot_bytes(slot: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(4)
+    b.push_u32_le(slot)
+    b
+}
+
+pub fn index_of(vs: VectorSet, name: [u8]) -> Option<u32> {
+    let .Some(v) = vs.elements.get(name) else { return .None }
+    if v.len() < 4u64 { return .None }
+    let s = std.bytes.load_u32_le(v, 0)
+    if s.to_u64() >= vs.nodes.len() || !vs.nodes[s.to_u64()].alive { return .None }
+    .Some(s)
+}
+
+pub fn input_size(vs: VectorSet) -> u64 { if vs.input_dim != 0 { vs.input_dim } else { vs.dim } }
+
+/// Walsh-Hadamard random projection: row j has signs (-1)^popcount(i & j), each 1/sqrt(n).
+pub fn project(src: [f32], out_dim: u64, input_dim: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(out_dim)
+    let scale: f32 = 1.0f32 / std.f32.sqrt(input_dim.to_f32())
+    let j: u64 = 0
+    while j < out_dim {
+        let acc: f32 = 0.0f32
+        let i: u64 = 0
+        while i < input_dim {
+            let w: f32 = if (i & j).popcount() % 2u64 == 0u64 { scale } else { -scale }
+            acc = acc + src[i] * w
+            i += 1
+        }
+        out.push(acc)
+        j += 1
+    }
+    out
+}
+
+fn norm_of(x: [f32]) -> f32 {
+    let s: f32 = 0.0f32
+    let i: u64 = 0
+    while i < x.len() {
+        s = s + x[i] * x[i]
+        i += 1
+    }
+    std.f32.sqrt(s)
+}
+
+@inline(always)
+fn mapped(dot: f32) -> f64 {
+    if std.f32.is_nan(dot) { return std.f64.NAN }
+    let s = (1.0 + dot.to_f64()) * 0.5
+    if s > 1.0 { return 1.0 }
+    if s < 0.0 { return 0.0 }
+    s
+}
+
+fn mapped32(dot: f32) -> f32 {
+    if std.f32.is_nan(dot) { return std.f32.NAN }
+    let s = (1.0f32 + dot) * 0.5f32
+    if s > 1.0f32 { return 1.0f32 }
+    if s < 0.0f32 { return 0.0f32 }
+    s
+}
+
+fn slot_q_base(vs: VectorSet, slot: u32) -> u64 { slot.to_u64() * vs.stride_q8 }
+fn slot_f_base(vs: VectorSet, slot: u32) -> u64 { slot.to_u64() * vs.stride_f32 }
+fn slot_b_base(vs: VectorSet, slot: u32) -> u64 { slot.to_u64() * vs.stride_bits }
+
+// ---------------------------------------------------------------------------
+// Queries
+
+/// Normalizes input (projecting it first for a reduced set) into a query.
+fn make_query(vs: VectorSet, input: [f32]) -> Query {
+    let dim = vs.dim
+    let projected: Vec<f32> = if vs.input_dim != 0 { project(input, vs.dim, vs.input_dim) } else { input.to_vec() }
+    let src = projected.view_of()
+    if vs.quant == Q_Q8 {
+        let norm0 = norm_of(src)
+        let norm = if norm0 == 0.0f32 { 1.0f32 } else { norm0 }
+        let finite = std.f32.is_finite(norm)
+        let maxabs: f32 = 0.0f32
+        let i: u64 = 0
+        while i < dim {
+            let a = std.f32.abs(src[i])
+            if a > maxabs { maxabs = a }
+            i += 1
+        }
+        let range: f32 = if finite { maxabs / norm } else { 0.0f32 }
+        let raw_scale: f32 = if range != 0.0f32 { 127.0f32 / range } else { 0.0f32 }
+        let scale: f32 = if std.f32.is_finite(raw_scale) { raw_scale } else { 0.0f32 }
+        let qbytes: Vec<u8> = Vec.with_capacity(vs.stride_q8)
+        qbytes.resize_u8(vs.stride_q8, 0u8)
+        i = 0
+        while i < dim {
+            let qv: i32 = 0
+            if finite && range != 0.0f32 && scale != 0.0f32 {
+                let r: f32 = std.f32.round((src[i] / norm) * scale)
+                if std.f32.is_nan(r) { qv = 0 }
+                else if r > 127.0f32 { qv = 127 }
+                else if r < -127.0f32 { qv = -127 }
+                else { qv = r.to_i32() }
+            }
+            qbytes[i] = qv.to_i8().to_u8()
+            i += 1
+        }
+        return Query { is_bin: false, dim: dim, qscale: range / 127.0f32, qbytes: move qbytes }
+    }
+    if vs.quant == Q_BIN {
+        let norm0 = norm_of(src)
+        let norm = if norm0 == 0.0f32 { 1.0f32 } else { norm0 }
+        let bits: Vec<u8> = Vec.with_capacity(vs.stride_bits)
+        bits.resize_u8(vs.stride_bits, 0u8)
+        let i: u64 = 0
+        while i < dim {
+            let x = src[i] / norm
+            if x > 0.0f32 {
+                let at = i / 8u64
+                bits[at] = bits[at] | (1u8 << (i % 8u64).to_u8())
+            }
+            i += 1
+        }
+        return Query { is_bin: true, dim: dim, bits: move bits }
+    }
+    let norm0 = norm_of(src)
+    let norm = if norm0 == 0.0f32 { 1.0f32 } else { norm0 }
+    let maxabs: f32 = 0.0f32
+    let i: u64 = 0
+    while i < dim {
+        let a = std.f32.abs(src[i])
+        if a > maxabs { maxabs = a }
+        i += 1u64
+    }
+    let shadowed = vs.dim >= 64u64 && maxabs > 0.0f32 && std.f32.is_finite(maxabs) && std.f32.is_finite(norm)
+    let sh_scale: f32 = if shadowed { 127.0f32 / maxabs } else { 0.0f32 }
+    let vec: Vec<f32> = Vec.with_capacity(vs.stride_f32)
+    i = 0
+    while i < dim { vec.push(src[i] / norm); i += 1u64 }
+    while vec.len() < vs.stride_f32 { vec.push(0.0f32) }
+    let q = Query { is_bin: false, dim: dim, vec: move vec }
+    if shadowed {
+        let sb: Vec<u8> = Vec.with_capacity(vs.stride_q8)
+        sb.resize_u8(vs.stride_q8, 0u8)
+        i = 0
+        while i < dim {
+            let r = std.f32.round(src[i] * sh_scale)
+            let qv: i32 = if std.f32.is_nan(r) { 0 } else if r > 127.0f32 { 127 } else if r < -127.0f32 { -127 } else { r.to_i32() }
+            sb[i] = qv.to_i8().to_u8()
+            i += 1u64
+        }
+        q.qbytes = move sb
+        q.qscale = (maxabs / norm) / 127.0f32
+        q.shadow = true
+    }
+    q
+}
+
+fn make_query_from_node(vs: VectorSet, slot: u32) -> Query {
+    let dim = vs.dim
+    let node = vs.nodes[slot.to_u64()]
+    if vs.quant == Q_Q8 {
+        let base = slot_q_base(vs, slot)
+        let qbytes: Vec<u8> = Vec.with_capacity(vs.stride_q8)
+        qbytes.resize_u8(vs.stride_q8, 0u8)
+        let i: u64 = 0
+        while i < vs.stride_q8 { qbytes[i] = vs.q8s[base + i]; i += 1 }
+        let qd = dot_i8(qbytes.view_of(), qbytes.view_of())
+        let qscale: f32 = if qd > 0i32 { 1.0f32 / std.f32.sqrt(qd.to_f32()) } else { 0.0f32 }
+        return Query { is_bin: false, dim: dim, qscale: qscale, qbytes: move qbytes }
+    }
+    if vs.quant == Q_BIN {
+        let base = slot_b_base(vs, slot)
+        let bits: Vec<u8> = Vec.with_capacity(vs.stride_bits)
+        bits.resize_u8(vs.stride_bits, 0u8)
+        let i: u64 = 0
+        while i < vs.stride_bits { bits[i] = vs.bitss[base + i]; i += 1 }
+        return Query { is_bin: true, dim: dim, bits: move bits }
+    }
+    // Redis takes F32 back through its stored norm (so an infinite norm makes a NaN query),
+    // then normalizes it.
+    let base = slot_f_base(vs, slot)
+    let d: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0
+    while i < dim { d.push(vs.f32s[base + i] * node.norm); i += 1 }
+    let norm = norm_of(d.view_of())
+    let n = if norm == 0.0f32 { 1.0f32 } else { norm }
+    let vec: Vec<f32> = Vec.with_capacity(vs.stride_f32)
+    i = 0
+    while i < dim { vec.push(d[i] / n); i += 1 }
+    while vec.len() < vs.stride_f32 { vec.push(0.0f32) }
+    let q = Query { is_bin: false, dim: dim, vec: move vec }
+    if vs.dim >= 64u64 {
+        let qbase = slot_q_base(vs, slot)
+        let sb = Vec.with_capacity(vs.stride_q8)
+        i = 0
+        while i < vs.stride_q8 { sb.push(vs.q8s[qbase + i]); i += 1u64 }
+        q.qbytes = move sb
+        q.qscale = vs.nodes[slot.to_u64()].rscale
+        if q.qscale > 0.0f32 { q.shadow = true }
+    }
+    q
+}
+
+/// Fast internal similarity for graph traversal; monotonic in Redis's similarity.
+@inline(always)
+fn sim_fast(vs: VectorSet, q: Query, slot: u32) -> f32 {
+    let sl = slot.to_u64()
+    let s = slot.to_u64()
+    if q.is_bin {
+        let stride = vs.stride_bits
+        let base = s * stride
+        let h = hamming(q.bits.view_of(), vs.bitss[base..base + stride])
+        return 1.0f32 - (h.to_f32() / vs.dim.to_f32())
+    }
+    if q.shadow && vs.quant == Q_F32 {
+        let stride = vs.stride_q8
+        let base = s * stride
+        let d = dot_i8(q.qbytes.view_of(), vs.q8s[base..base + stride])
+        return d.to_f32() * q.qscale * vs.nodes[sl].rscale
+    }
+    if vs.quant == Q_Q8 {
+        let stride = vs.stride_q8
+        let base = s * stride
+        let d = dot_i8(q.qbytes.view_of(), vs.q8s[base..base + stride])
+        return d.to_f32() * vs.nodes[sl].range
+    }
+    let stride = vs.stride_f32
+    let base = s * stride
+    dot_f32(q.vec.view_of(), vs.f32s[base..base + stride])
+}
+
+/// Similarity as VSIM reports it.
+pub fn similarity(vs: VectorSet, q: Query, slot: u32) -> f64 {
+    let s = slot.to_u64()
+    if q.is_bin {
+        let stride = vs.stride_bits
+        let base = s * stride
+        let h = hamming(q.bits.view_of(), vs.bitss[base..base + stride])
+        return 1.0 - (h.to_f64() / vs.dim.to_f64())
+    }
+    if vs.quant == Q_Q8 {
+        let stride = vs.stride_q8
+        let base = s * stride
+        let d = dot_i8(q.qbytes.view_of(), vs.q8s[base..base + stride])
+        let dot: f32 = d.to_f32() * q.qscale * vs.nodes[s].rscale
+        return mapped(dot)
+    }
+    let stride = vs.stride_f32
+    let base = s * stride
+    let dot = dot_f32(q.vec.view_of(), vs.f32s[base..base + stride])
+    mapped(dot)
+}
+
+@inline(always)
+pub fn sim_links(vs: VectorSet, a: u32, b: u32) -> f32 {
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if vs.quant == Q_Q8 {
+        let stride = vs.stride_q8
+        let ab = au * stride
+        let bb = bu * stride
+        let d = dot_i8(vs.q8s[ab..ab + stride], vs.q8s[bb..bb + stride])
+        return d.to_f32() * vs.nodes[au].rscale * vs.nodes[bu].rscale
+    }
+    if vs.quant == Q_BIN {
+        let stride = vs.stride_bits
+        let ab = au * stride
+        let bb = bu * stride
+        let h = hamming(vs.bitss[ab..ab + stride], vs.bitss[bb..bb + stride])
+        return 1.0f32 - (h.to_f32() / vs.dim.to_f32())
+    }
+    let stride = vs.stride_f32
+    let ab = au * stride
+    let bb = bu * stride
+    dot_f32(vs.f32s[ab..ab + stride], vs.f32s[bb..bb + stride])
+}
+
+/// Approximate similarity used only for choosing graph links. Quantized and
+/// binary sets use their compact vectors; f32 sets of 64 or more dimensions
+/// keep a small int8 shadow for the quadratic neighbour-selection checks, so
+/// construction stays as fast as the quantized forms. Reports and stored link
+/// weights still use the exact `sim_links`.
+@inline(always)
+fn sim_graph(vs: VectorSet, a: u32, b: u32) -> f32 {
+    if vs.quant == Q_F32 && vs.dim >= 64u64 {
+        let au = a.to_u64()
+        let bu = b.to_u64()
+        let stride = vs.stride_q8
+        let ab = au * stride
+        let bb = bu * stride
+        let d = dot_i8(vs.q8s[ab..ab + stride], vs.q8s[bb..bb + stride])
+        return d.to_f32() * vs.nodes[au].rscale * vs.nodes[bu].rscale
+    }
+    sim_links(vs, a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Heaps over (score, node)
+
+@inline(always)
+fn better32(a: f32, b: f32) -> bool {
+    if a != a { return false }
+    if b != b { return true }
+    a > b
+}
+
+@inline(always)
+fn push_best(mut h: Vec<FC>, c: FC) {
+    h.push(c)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !better32(h[i].s, h[p].s) { break }
+        let t = h[i]
+        h[i] = h[p]
+        h[p] = t
+        i = p
+    }
+}
+
+@inline(always)
+fn pop_best(mut h: Vec<FC>) -> Option<FC> {
+    if h.len() == 0 { return .None }
+    let top = h[0]
+    let last = h.len() - 1
+    h[0] = h[last]
+    let _ = h.pop() ?? FC {}
+    let n = h.len()
+    let i: u64 = 0
+    loop {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let m = if r < n && better32(h[r].s, h[l].s) { r } else { l }
+        if !better32(h[m].s, h[i].s) { break }
+        let t = h[i]
+        h[i] = h[m]
+        h[m] = t
+        i = m
+    }
+    .Some(top)
+}
+
+@inline(always)
+fn worse32(a: f32, b: f32) -> bool { better32(b, a) }
+
+@inline(always)
+fn push_worst(mut h: Vec<FC>, c: FC) {
+    h.push(c)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !worse32(h[i].s, h[p].s) { break }
+        let t = h[i]
+        h[i] = h[p]
+        h[p] = t
+        i = p
+    }
+}
+
+@inline(always)
+fn pop_worst(mut h: Vec<FC>) -> Option<FC> {
+    if h.len() == 0 { return .None }
+    let top = h[0]
+    let last = h.len() - 1
+    h[0] = h[last]
+    let _ = h.pop() ?? FC {}
+    let n = h.len()
+    let i: u64 = 0
+    loop {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let m = if r < n && worse32(h[r].s, h[l].s) { r } else { l }
+        if !worse32(h[m].s, h[i].s) { break }
+        let t = h[i]
+        h[i] = h[m]
+        h[m] = t
+        i = m
+    }
+    .Some(top)
+}
+
+fn sort_fc(mut xs: Vec<FC>) {
+    xs.sort_by(|a: FC, b: FC| -> std.Ordering {
+        if better32(a.s, b.s) { .Less } else if better32(b.s, a.s) { .Greater } else { .Equal }
+    })
+}
+
+@inline(always)
+fn better64(a: f64, b: f64) -> bool {
+    if a != a { return false }
+    if b != b { return true }
+    a > b
+}
+
+@inline(always)
+fn hit_better(a: Cand, b: Cand) -> bool {
+    if better64(a.s, b.s) { return true }
+    if better64(b.s, a.s) { return false }
+    a.uid < b.uid
+}
+
+@inline(always)
+fn hit_worse(a: Cand, b: Cand) -> bool { hit_better(b, a) }
+
+@inline(always)
+fn push_worst_hit(mut h: Vec<Cand>, c: Cand) {
+    h.push(c)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !hit_worse(h[i], h[p]) { break }
+        let t = h[i]
+        h[i] = h[p]
+        h[p] = t
+        i = p
+    }
+}
+
+@inline(always)
+fn pop_worst_hit(mut h: Vec<Cand>) -> Option<Cand> {
+    if h.len() == 0 { return .None }
+    let top = h[0]
+    let last = h.len() - 1
+    h[0] = h[last]
+    let _ = h.pop() ?? Cand {}
+    let n = h.len()
+    let i: u64 = 0
+    loop {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let m = if r < n && hit_worse(h[r], h[l]) { r } else { l }
+        if !hit_worse(h[m], h[i]) { break }
+        let t = h[i]
+        h[i] = h[m]
+        h[m] = t
+        i = m
+    }
+    .Some(top)
+}
+
+/// The `ef` closest nodes to `q` reachable from `entry` at `layer`. Results are left sorted in
+/// `sc.results`; the visited marks are an epoch, never cleared per search.
+fn search_layer(vs: VectorSet, q: Query, entry: u32, ef: u64, layer: u64, mut sc: SearchScratch) {
+    sc.cands.clear()
+    sc.results.clear()
+    if entry == NO_SLOT || entry.to_u64() >= vs.nodes.len() || !vs.nodes[entry.to_u64()].alive { return }
+    let nl = vs.nodes.len()
+    if sc.seen.len() < nl {
+        let i = sc.seen.len()
+        let j = i
+        while j < nl { sc.seen.push(0u32); j += 1 }
+    }
+    sc.token += 1u32
+    if sc.token == 0u32 {
+        let i: u64 = 0
+        while i < sc.seen.len() { sc.seen[i] = 0u32; i += 1 }
+        sc.token = 1u32
+    }
+    let tok = sc.token
+    sc.seen[entry.to_u64()] = tok
+    let s0 = sim_fast(vs, q, entry)
+    push_best(mut sc.cands, FC { s: s0, node: entry })
+    push_worst(mut sc.results, FC { s: s0, node: entry })
+    let keep = if ef < 1u64 { 1u64 } else { ef }
+    loop {
+        let .Some(cs) = pop_best(mut sc.cands) else { break }
+        if sc.results.len() >= keep && !better32(cs.s, sc.results[0].s) { break }
+        let cslot = cs.node.to_u64()
+        if layer >= vs.nodes[cslot].links.len() { continue }
+        let neigh = vs.nodes[cslot].links[layer]
+        let j: u64 = 0
+        while j < neigh.len() {
+            let nb = neigh[j].node
+            j += 1
+            if nb.to_u64() >= vs.nodes.len() || !vs.nodes[nb.to_u64()].alive { continue }
+            if sc.seen[nb.to_u64()] == tok { continue }
+            sc.seen[nb.to_u64()] = tok
+            let scv = sim_fast(vs, q, nb)
+            if sc.results.len() < keep || better32(scv, sc.results[0].s) {
+                push_best(mut sc.cands, FC { s: scv, node: nb })
+                push_worst(mut sc.results, FC { s: scv, node: nb })
+                if sc.results.len() > keep { let _ = pop_worst(mut sc.results) }
+            }
+        }
+    }
+    sort_fc(mut sc.results)
+}
+
+fn max_links_for(vs: VectorSet, layer: u64) -> u64 {
+    if layer == 0u64 { vs.m * 2u64 } else { vs.m }
+}
+
+fn has_link(list: Vec<Link>, slot: u32) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].node == slot { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn sort_links_desc(mut list: Vec<Link>) {
+    list.sort_by(|a: Link, b: Link| -> std.Ordering {
+        if a.w > b.w { .Less } else if a.w < b.w { .Greater } else { .Equal }
+    })
+}
+
+/// HNSW neighbor selection heuristic (Algorithm 4): keep a candidate only when it is
+/// closer to the new node than to any kept neighbor, then fill the remaining places
+/// from the rejected candidates in order of similarity.
+fn select_diverse(vs: VectorSet, center: u32, mut cands: Vec<Link>, maxn: u64) -> Vec<Link> {
+    sort_links_desc(mut cands)
+    let kept: Vec<Link> = Vec.with_capacity(if cands.len() < maxn { cands.len() } else { maxn })
+    let rejected: Vec<Link> = []
+    let i: u64 = 0
+    while i < cands.len() && kept.len() < maxn {
+        let c = cands[i]
+        i += 1u64
+        let good = true
+        let k: u64 = 0
+        while k < kept.len() {
+            if sim_graph(vs, c.node, kept[k].node) > c.w { good = false; break }
+            k += 1u64
+        }
+        if good { kept.push(c) } else { rejected.push(c) }
+    }
+    let j: u64 = 0
+    while j < rejected.len() && kept.len() < maxn {
+        kept.push(rejected[j])
+        j += 1u64
+    }
+    kept
+}
+
+fn add_link_oneway(mut vs: VectorSet, owner: u32, nb: u32, layer: u64, w: f32) {
+    vs.nodes[owner.to_u64()].links[layer].push(Link { node: nb, w: w })
+}
+
+fn remove_link(mut list: Vec<Link>, slot: u32) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].node == slot {
+            let _ = list.swap_remove(i) ?? Link {}
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Prunes `owner`'s list at `layer` with the diversity heuristic and removes the
+/// opposite direction of every dropped link, keeping the graph symmetric.
+fn prune_node(mut vs: VectorSet, owner: u32, layer: u64) {
+    let limit = max_links_for(vs, layer)
+    let old = std.mem.take(mut vs.nodes[owner.to_u64()].links[layer])
+    if old.len() <= limit {
+        vs.nodes[owner.to_u64()].links[layer] = move old
+        return
+    }
+    sort_links_desc(mut old)
+    let kept: Vec<Link> = Vec.with_capacity(limit)
+    let i: u64 = 0
+    while i < old.len() {
+        let link = old[i]
+        if i < limit { kept.push(link) } else {
+            let d = link.node.to_u64()
+            if d < vs.nodes.len() && vs.nodes[d].alive && layer < vs.nodes[d].links.len() {
+                remove_link(mut vs.nodes[d].links[layer], owner)
+            }
+        }
+        i += 1u64
+    }
+    vs.nodes[owner.to_u64()].links[layer] = move kept
+}
+
+/// Adds a link in both directions. If either side prunes the link away, both
+/// directions are gone and this returns false.
+fn add_edge(mut vs: VectorSet, a: u32, b: u32, layer: u64, w: f32) -> bool {
+    if a == b { return false }
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if au >= vs.nodes.len() || bu >= vs.nodes.len() || !vs.nodes[au].alive || !vs.nodes[bu].alive { return false }
+    if layer >= vs.nodes[au].links.len() || layer >= vs.nodes[bu].links.len() { return false }
+    if has_link(vs.nodes[au].links[layer], b) || has_link(vs.nodes[bu].links[layer], a) { return false }
+    add_link_oneway(mut vs, a, b, layer, w)
+    add_link_oneway(mut vs, b, a, layer, w)
+    let limit = max_links_for(vs, layer)
+    if vs.nodes[au].links[layer].len() > limit { prune_node(mut vs, a, layer) }
+    if vs.nodes[bu].links[layer].len() > limit { prune_node(mut vs, b, layer) }
+    has_link(vs.nodes[au].links[layer], b) && has_link(vs.nodes[bu].links[layer], a)
+}
+
+// ---------------------------------------------------------------------------
+// Slots and storage
+
+fn ensure_store(mut vs: VectorSet, slot: u32) {
+    let s = slot.to_u64()
+    if s >= vs.nodes.len() { while vs.nodes.len() <= s { vs.nodes.push(Node {}) } }
+    while vs.scratch.seen.len() <= s { vs.scratch.seen.push(0u32) }
+    let slots = s + 1u64
+    if vs.quant == Q_F32 && vs.stride_f32 != 0u64 {
+        let need = slots * vs.stride_f32
+        while vs.f32s.len() < need { vs.f32s.push(0.0f32) }
+        if vs.dim >= 64u64 {
+            let qneed = slots * vs.stride_q8
+            if vs.q8s.len() < qneed { vs.q8s.resize_u8(qneed, 0u8) }
+        }
+    } else if vs.quant == Q_Q8 && vs.stride_q8 != 0u64 {
+        let need = slots * vs.stride_q8
+        if vs.q8s.len() < need { vs.q8s.resize_u8(need, 0u8) }
+    } else if vs.stride_bits != 0u64 {
+        let need = slots * vs.stride_bits
+        if vs.bitss.len() < need { vs.bitss.resize_u8(need, 0u8) }
+    }
+}
+
+fn delete_node(mut vs: VectorSet, slot: u32) {
+    if slot.to_u64() >= vs.nodes.len() || !vs.nodes[slot.to_u64()].alive { return }
+    let level = vs.nodes[slot.to_u64()].level.to_u64()
+    let layer: u64 = 0
+    while layer <= level && layer < vs.nodes[slot.to_u64()].links.len() {
+        let neighbors = vs.nodes[slot.to_u64()].links[layer].clone()
+        let j: u64 = 0
+        while j < neighbors.len() {
+            let nb = neighbors[j].node
+            let nu = nb.to_u64()
+            if nu < vs.nodes.len() && vs.nodes[nu].alive && layer < vs.nodes[nu].links.len() {
+                remove_link(mut vs.nodes[nu].links[layer], slot)
+            }
+            j += 1u64
+        }
+        // Reconnect the neighbours of the removed node with each other.
+        let limit = max_links_for(vs, layer)
+        let i: u64 = 0
+        while i < neighbors.len() {
+            let a = neighbors[i].node
+            i += 1u64
+            if a == slot { continue }
+            let au = a.to_u64()
+            if au >= vs.nodes.len() || !vs.nodes[au].alive || layer >= vs.nodes[au].links.len() { continue }
+            if vs.nodes[au].links[layer].len() >= limit { continue }
+            let opts: Vec<Link> = []
+            let k: u64 = 0
+            while k < neighbors.len() {
+                let b = neighbors[k].node
+                k += 1u64
+                if b == slot || b == a { continue }
+                let bu = b.to_u64()
+                if bu >= vs.nodes.len() || !vs.nodes[bu].alive || layer >= vs.nodes[bu].links.len() { continue }
+                if vs.nodes[bu].links[layer].len() >= limit { continue }
+                if has_link(vs.nodes[au].links[layer], b) || has_link(vs.nodes[bu].links[layer], a) { continue }
+                opts.push(Link { node: b, w: sim_links(vs, a, b) })
+            }
+            sort_links_desc(mut opts)
+            let q: u64 = 0
+            while q < opts.len() && vs.nodes[au].links[layer].len() < limit {
+                let b = opts[q].node
+                let w = opts[q].w
+                q += 1u64
+                if b == a || b == slot { continue }
+                let bu = b.to_u64()
+                if bu >= vs.nodes.len() || !vs.nodes[bu].alive || layer >= vs.nodes[bu].links.len() { continue }
+                if vs.nodes[bu].links[layer].len() >= limit { continue }
+                if has_link(vs.nodes[au].links[layer], b) || has_link(vs.nodes[bu].links[layer], a) { continue }
+                add_link_oneway(mut vs, a, b, layer, w)
+                add_link_oneway(mut vs, b, a, layer, w)
+            }
+        }
+        layer += 1u64
+    }
+    if vs.nodes[slot.to_u64()].has_attrs && vs.attrs_count > 0 { vs.attrs_count -= 1 }
+    let was_entry = vs.entry == slot
+    let was_top = level == vs.max_level.to_u64()
+    vs.nodes[slot.to_u64()] = Node {}
+    vs.free.push(slot)
+    if vs.count > 0 { vs.count -= 1 }
+    if was_entry || was_top {
+        vs.entry = NO_SLOT
+        let top: u8 = 0
+        let any = false
+        let i: u64 = 0
+        while i < vs.nodes.len() {
+            if vs.nodes[i].alive {
+                if !any || vs.nodes[i].level > top { top = vs.nodes[i].level }
+                if vs.entry == NO_SLOT || vs.nodes[i].level > vs.nodes[vs.entry.to_u64()].level { vs.entry = i.to_u32() }
+                any = true
+            }
+            i += 1u64
+        }
+        vs.max_level = if any { top } else { 0 }
+    }
+}
+
+/// Quantizes `raw` into `q8s` at `base`, returning the stored range.
+fn encode_q8(mut vs: VectorSet, base: u64, raw: [f32], norm: f32, maxabs: f32) -> f32 {
+    let finite = std.f32.is_finite(norm)
+    let range: f32 = if finite { maxabs / norm } else { 0.0f32 }
+    let raw_scale: f32 = if range != 0.0f32 { 127.0f32 / range } else { 0.0f32 }
+    let scale: f32 = if std.f32.is_finite(raw_scale) { raw_scale } else { 0.0f32 }
+    let dim = vs.dim
+    let i: u64 = 0
+    while i < dim {
+        let qv: i32 = 0
+        if finite && range != 0.0f32 && scale != 0.0f32 {
+            let r: f32 = std.f32.round((raw[i] / norm) * scale)
+            if std.f32.is_nan(r) { qv = 0 }
+            else if r > 127.0f32 { qv = 127 }
+            else if r < -127.0f32 { qv = -127 }
+            else { qv = r.to_i32() }
+        }
+        vs.q8s[base + i] = qv.to_i8().to_u8()
+        i += 1
+    }
+    while i < vs.stride_q8 { vs.q8s[base + i] = 0u8; i += 1 }
+    range
+}
+
+/// Encodes `raw` into slot `slot` and returns the node metadata.
+fn encode_into(mut vs: VectorSet, slot: u32, name: [u8], attrs: [u8], has_attrs: bool, raw: [f32], uid: u32, level: u8) -> Node {
+    let dim = vs.dim
+    let norm0 = norm_of(raw)
+    let norm: f32 = if norm0 == 0.0f32 { 1.0f32 } else { norm0 }
+    let node = Node {
+        alive: true, name: name.to_vec(), uid: uid, level: level, attrs: attrs.to_vec(), has_attrs: has_attrs,
+        norm: norm, range: 0.0f32, links: [],
+    }
+    let links: Vec<Vec<Link>> = []
+    let k: u64 = 0
+    while k <= level.to_u64() {
+        let one: Vec<Link> = []
+        links.push(move one)
+        k += 1
+    }
+    node.links = move links
+    if vs.quant == Q_Q8 {
+        let maxabs: f32 = 0.0f32
+        let i: u64 = 0
+        while i < dim {
+            let a = std.f32.abs(raw[i])
+            if a > maxabs { maxabs = a }
+            i += 1
+        }
+        node.range = encode_q8(mut vs, slot_q_base(vs, slot), raw, norm, maxabs)
+        node.rscale = node.range / 127.0f32
+    } else if vs.quant == Q_F32 {
+        let base = slot_f_base(vs, slot)
+        let i: u64 = 0
+        let maxabs: f32 = 0.0f32
+        while i < dim {
+            let a = std.f32.abs(raw[i])
+            if a > maxabs { maxabs = a }
+            i += 1u64
+        }
+        let sh_scale: f32 = if vs.dim >= 64u64 && maxabs > 0.0f32 && std.f32.is_finite(maxabs) { 127.0f32 / maxabs } else { 0.0f32 }
+        i = 0
+        while i < dim {
+            let x = raw[i] / norm
+            vs.f32s[base + i] = x
+            if vs.dim >= 64u64 {
+                let r = std.f32.round(raw[i] * sh_scale)
+                let qv: i32 = if std.f32.is_nan(r) { 0 } else if r > 127.0f32 { 127 } else if r < -127.0f32 { -127 } else { r.to_i32() }
+                vs.q8s[slot_q_base(vs, slot) + i] = qv.to_i8().to_u8()
+            }
+            i += 1u64
+        }
+        while i < vs.stride_f32 { vs.f32s[base + i] = 0.0f32; i += 1u64 }
+        if vs.dim >= 64u64 {
+            let qb = slot_q_base(vs, slot)
+            while i < vs.stride_q8 { vs.q8s[qb + i] = 0u8; i += 1u64 }
+            node.range = if maxabs > 0.0f32 && std.f32.is_finite(maxabs) { maxabs / norm } else { 0.0f32 }
+            node.rscale = node.range / 127.0f32
+        }
+    } else {
+        let norm2 = norm
+        let base = slot_b_base(vs, slot)
+        let stride = vs.stride_bits
+        let i: u64 = 0
+        while i < stride { vs.bitss[base + i] = 0u8; i += 1 }
+        i = 0
+        while i < dim {
+            let x = raw[i] / norm2
+            if x > 0.0f32 {
+                let at = i / 8u64
+                vs.bitss[base + at] = vs.bitss[base + at] | (1u8 << (i % 8u64).to_u8())
+            }
+            i += 1
+        }
+    }
+    node
+}
+
+fn place_node(mut vs: VectorSet, slot: u32, move node: Node, name: [u8], was_new: bool) {
+    if node.has_attrs { vs.attrs_count += 1 }
+    vs.nodes[slot.to_u64()] = move node
+    let _ = vs.elements.set(name, make_slot_bytes(slot).view_of())
+    if was_new { vs.sorted.insert(0.0f64, name) }
+}
+
+fn attach_node(mut vs: VectorSet, slot: u32, level: u8, ef: u64) {
+    if slot == NO_SLOT { return }
+    let q = make_query_from_node(vs, slot)
+    if vs.count == 0 || vs.entry == NO_SLOT {
+        vs.entry = slot
+        vs.max_level = level
+        vs.count += 1
+        return
+    }
+    let top = vs.max_level
+    let cur = vs.entry
+    let sc = std.mem.replace(mut vs.scratch, SearchScratch {})
+    if top > level {
+        let layer = top.to_u64()
+        while layer > level.to_u64() {
+            search_layer(vs, q, cur, 1u64, layer, mut sc)
+            if sc.results.len() > 0 { cur = sc.results[0].node }
+            layer -= 1u64
+        }
+    }
+    let start = if level < top { level } else { top }
+    let layer_i = start.to_u64()
+    while true {
+        search_layer(vs, q, cur, ef, layer_i, mut sc)
+        let want = if sc.results.len() < vs.m { sc.results.len() } else { vs.m }
+        let rejected: Vec<Link> = []
+        let chosen: u64 = 0u64
+        let r: u64 = 0u64
+        while r < sc.results.len() && chosen < want {
+            let res = sc.results[r]
+            r += 1u64
+            let nb = res.node
+            if nb == slot || nb.to_u64() >= vs.nodes.len() || !vs.nodes[nb.to_u64()].alive { continue }
+            let shadowed = vs.quant == Q_F32 && vs.dim >= 64u64
+            let w = if !shadowed && vs.quant == Q_Q8 {
+                res.s * (vs.nodes[slot.to_u64()].range / 16129.0f32)
+            } else { res.s }
+            let good = true
+            let curlinks = vs.nodes[slot.to_u64()].links[layer_i]
+            let k: u64 = 0u64
+            while k < curlinks.len() {
+                if sim_graph(vs, nb, curlinks[k].node) > w { good = false; break }
+                k += 1u64
+            }
+            if good {
+                let we = if shadowed { sim_links(vs, slot, nb) } else { w }
+                if add_edge(mut vs, slot, nb, layer_i, we) { chosen += 1u64 }
+            } else {
+                rejected.push(Link { node: nb, w: w })
+            }
+        }
+        let j: u64 = 0u64
+        while j < rejected.len() && chosen < want {
+            let nb = rejected[j].node
+            let w = rejected[j].w
+            j += 1u64
+            if add_edge(mut vs, slot, nb, layer_i, w) { chosen += 1u64 }
+        }
+        if sc.results.len() > 0 { cur = sc.results[0].node }
+        if layer_i == 0u64 { break }
+        layer_i -= 1u64
+    }
+    vs.scratch = move sc
+    if level > top {
+        vs.entry = slot
+        vs.max_level = level
+    }
+    vs.count += 1
+}
+
+/// Adds or replaces `name`. `has_attrs` false keeps the old attributes on an update.
+pub fn add(mut vs: VectorSet, name: [u8], attrs: [u8], has_attrs: bool, input: [f32], ef: u64) -> bool {
+    vs.last_node_uid += 1
+    let new_uid = vs.last_node_uid
+    let old_slot = index_of(vs, name)
+    let was_new = old_slot is .None
+    let old_attrs: Vec<u8> = []
+    let old_has = false
+    if old_slot is .Some(s) {
+        if !has_attrs {
+            old_attrs = vs.nodes[s.to_u64()].attrs.clone()
+            old_has = vs.nodes[s.to_u64()].has_attrs
+        }
+        delete_node(mut vs, s)
+    }
+    let use_attrs = if has_attrs { attrs } else { old_attrs.view_of() }
+    let use_has = if has_attrs { true } else { old_has }
+    let projected: Vec<f32> = if vs.input_dim != 0 { project(input, vs.dim, vs.input_dim) } else { input.to_vec() }
+    let level = random_level(vs.uid, new_uid)
+    let slot: u32 = if vs.free.try_pop() is .Some(x) { x } else { vs.nodes.len().to_u32() }
+    ensure_store(mut vs, slot)
+    let node = encode_into(mut vs, slot, name, use_attrs, use_has, projected.view_of(), new_uid, level)
+    place_node(mut vs, slot, move node, name, was_new)
+    attach_node(mut vs, slot, level, ef)
+    was_new
+}
+
+/// Adds a node decoded from a dump without building graph links yet.
+pub fn restore_raw_node(mut vs: VectorSet, name: [u8], attrs: [u8], has_attrs: bool, level: u8, norm: f32, range: f32, blob: [u8], uid: u32) -> Option<u32> {
+    if uid == 0u32 || index_of(vs, name) is .Some(_) { return .None }
+    let lvl = if level > MAX_LEVEL { return .None } else { level }
+    let dim = vs.dim
+    if vs.quant == Q_F32 {
+        if blob.len() != dim * 4u64 { return .None }
+    } else if vs.quant == Q_Q8 {
+        if blob.len() != dim { return .None }
+    } else {
+        let words = (dim + 63u64) / 64u64
+        if blob.len() != words * 8u64 { return .None }
+    }
+    let slot: u32 = if vs.free.try_pop() is .Some(x) { x } else { vs.nodes.len().to_u32() }
+    ensure_store(mut vs, slot)
+    let f32_range: f32 = 0.0f32
+    if vs.quant == Q_F32 {
+        let base = slot_f_base(vs, slot)
+        let i: u64 = 0
+        let maxabs: f32 = 0.0f32
+        while i < dim {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(blob, i * 4u64))
+            let a = std.f32.abs(x)
+            if a > maxabs { maxabs = a }
+            vs.f32s[base + i] = x
+            i += 1u64
+        }
+        let sh_scale: f32 = if vs.dim >= 64u64 && maxabs > 0.0f32 && std.f32.is_finite(maxabs) { 127.0f32 / maxabs } else { 0.0f32 }
+        i = 0
+        while i < dim {
+            if vs.dim >= 64u64 {
+                let r = std.f32.round(vs.f32s[base + i] * sh_scale)
+                let qv: i32 = if std.f32.is_nan(r) { 0 } else if r > 127.0f32 { 127 } else if r < -127.0f32 { -127 } else { r.to_i32() }
+                vs.q8s[slot_q_base(vs, slot) + i] = qv.to_i8().to_u8()
+            }
+            i += 1u64
+        }
+        while i < vs.stride_f32 { vs.f32s[base + i] = 0.0f32; i += 1u64 }
+        if vs.dim >= 64u64 {
+            let qb = slot_q_base(vs, slot)
+            while i < vs.stride_q8 { vs.q8s[qb + i] = 0u8; i += 1u64 }
+            if maxabs > 0.0f32 && std.f32.is_finite(maxabs) { f32_range = maxabs }
+        }
+    } else if vs.quant == Q_Q8 {
+        let base = slot_q_base(vs, slot)
+        let i: u64 = 0
+        while i < dim { vs.q8s[base + i] = blob[i]; i += 1 }
+        while i < vs.stride_q8 { vs.q8s[base + i] = 0u8; i += 1 }
+    } else {
+        let base = slot_b_base(vs, slot)
+        let i: u64 = 0
+        while i < blob.len() { vs.bitss[base + i] = blob[i]; i += 1 }
+        while i < vs.stride_bits { vs.bitss[base + i] = 0u8; i += 1 }
+    }
+    let links: Vec<Vec<Link>> = []
+    let k: u64 = 0
+    while k <= lvl.to_u64() {
+        let one: Vec<Link> = []
+        links.push(move one)
+        k += 1
+    }
+    let rscale = if vs.quant == Q_Q8 { range / 127.0f32 } else if vs.quant == Q_F32 { f32_range / 127.0f32 } else { 0.0f32 }
+    let node = Node {
+        alive: true, name: name.to_vec(), uid: uid, level: lvl, attrs: attrs.to_vec(), has_attrs: has_attrs,
+        norm: norm, range: if vs.quant == Q_F32 { f32_range } else { range }, rscale: rscale, links: move links,
+    }
+    if uid > vs.last_node_uid { vs.last_node_uid = uid }
+    place_node(mut vs, slot, move node, name, true)
+    vs.count += 1
+    .Some(slot)
+}
+
+pub fn remove(mut vs: VectorSet, name: [u8]) -> bool {
+    let .Some(slot) = index_of(vs, name) else { return false }
+    let _ = vs.elements.remove(name)
+    let _ = vs.sorted.remove(0.0f64, name)
+    delete_node(mut vs, slot)
+    if vs.count == 0 {
+        vs.entry = NO_SLOT
+        vs.max_level = 0
+    }
+    true
+}
+
+pub fn set_attrs(mut vs: VectorSet, name: [u8], attrs: [u8]) -> bool {
+    let .Some(slot) = index_of(vs, name) else { return false }
+    let had = vs.nodes[slot.to_u64()].has_attrs
+    if !had { vs.attrs_count += 1 }
+    vs.nodes[slot.to_u64()].attrs = attrs.to_vec()
+    vs.nodes[slot.to_u64()].has_attrs = true
+    true
+}
+
+/// VEMB values; for binary each is +1 or -1.
+pub fn export_vector(vs: VectorSet, slot: u32) -> Vec<f64> {
+    let node = vs.nodes[slot.to_u64()]
+    let out: Vec<f64> = Vec.with_capacity(vs.dim)
+    if vs.quant == Q_BIN {
+        let base = slot_b_base(vs, slot)
+        let i: u64 = 0
+        while i < vs.dim {
+            let bit = (vs.bitss[base + i / 8u64] >> (i % 8u64).to_u8()) & 1u8
+            out.push(if bit != 0u8 { 1.0 } else { -1.0 })
+            i += 1
+        }
+    } else if vs.quant == Q_Q8 {
+        let base = slot_q_base(vs, slot)
+        let i: u64 = 0
+        while i < vs.dim {
+            let qi: i8 = vs.q8s[base + i].to_i8()
+            let u: f32 = (qi.to_f32() * node.range) / 127.0f32
+            out.push((u * node.norm).to_f64())
+            i += 1
+        }
+    } else {
+        let base = slot_f_base(vs, slot)
+        let i: u64 = 0
+        while i < vs.dim { out.push((vs.f32s[base + i] * node.norm).to_f64()); i += 1 }
+    }
+    out
+}
+
+/// Raw blob for VEMB RAW.
+pub fn raw_bytes(vs: VectorSet, slot: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    if vs.quant == Q_Q8 {
+        let base = slot_q_base(vs, slot)
+        let i: u64 = 0
+        while i < vs.dim { out.push_byte(vs.q8s[base + i]); i += 1 }
+    } else if vs.quant == Q_F32 {
+        let base = slot_f_base(vs, slot)
+        let i: u64 = 0
+        while i < vs.dim { out.push_u32_le(vs.f32s[base + i].to_bits()); i += 1 }
+    } else {
+        let base = slot_b_base(vs, slot)
+        let words = (vs.dim + 63u64) / 64u64
+        let i: u64 = 0
+        while i < words * 8u64 { out.push_byte(vs.bitss[base + i]); i += 1 }
+    }
+    out
+}
+
+pub fn make_query_for(vs: VectorSet, input: [f32]) -> Query { make_query(vs, input) }
+
+pub fn query_from_element(vs: VectorSet, slot: u32) -> Query { make_query_from_node(vs, slot) }
+
+pub fn score_query(vs: VectorSet, q: Query, slot: u32) -> f64 { similarity(vs, q, slot) }
+
+pub fn score_element(vs: VectorSet, from: u32, to: u32) -> f64 {
+    let q = make_query_from_node(vs, from)
+    similarity(vs, q, to)
+}
+
+pub fn node_name(vs: VectorSet, slot: u32) -> [u8] from { vs } { vs.nodes[slot.to_u64()].name.view_of() }
+
+pub fn node_attrs(vs: VectorSet, slot: u32) -> [u8] from { vs } { vs.nodes[slot.to_u64()].attrs.view_of() }
+
+/// Whether an element matches a FILTER program.
+pub fn matches_filter(prog: pulse.vfilter.Program, vs: VectorSet, slot: u32) -> bool {
+    let node = vs.nodes[slot.to_u64()]
+    if !node.has_attrs { return false }
+    pulse.vfilter.matches(prog, node.attrs.view_of())
+}
+
+pub fn search_exact(vs: VectorSet, q: Query, count: u64, epsilon: f64, filter: pulse.vfilter.Program, filtered: bool) -> Vec<u32> {
+    let hits: Vec<Cand> = Vec.with_capacity(if count < 64u64 { count } else { 64u64 })
+    let keep = if count < 1u64 { 1u64 } else { count }
+    let n = vs.nodes.len()
+    if !filtered && epsilon < 0.0 {
+        let nodes = vs.nodes.view_of()
+        let i: u64 = 0
+        if vs.quant == Q_Q8 {
+            let qb = q.qbytes.view_of()
+            let q8s = vs.q8s.view_of()
+            let qs = q.qscale
+            let stride = vs.stride_q8
+            while i < n {
+                if nodes[i].alive {
+                    let base = i * stride
+                    let d = dot_i8(qb, q8s[base..base + stride])
+                    let s = mapped(d.to_f32() * qs * nodes[i].rscale)
+                    let c = Cand { s: s, node: i.to_u32(), uid: nodes[i].uid }
+                    if hits.len() < keep { push_worst_hit(mut hits, c) }
+                    else if hit_better(c, hits[0]) { let _ = pop_worst_hit(mut hits); push_worst_hit(mut hits, c) }
+                }
+                i += 1u64
+            }
+        } else if vs.quant == Q_BIN {
+            let qb = q.bits.view_of()
+            let bs = vs.bitss.view_of()
+            let stride = vs.stride_bits
+            let inv = 1.0 / vs.dim.to_f64()
+            while i < n {
+                if nodes[i].alive {
+                    let base = i * stride
+                    let h = hamming(qb, bs[base..base + stride])
+                    let s = 1.0 - h.to_f64() * inv
+                    let c = Cand { s: s, node: i.to_u32(), uid: nodes[i].uid }
+                    if hits.len() < keep { push_worst_hit(mut hits, c) }
+                    else if hit_better(c, hits[0]) { let _ = pop_worst_hit(mut hits); push_worst_hit(mut hits, c) }
+                }
+                i += 1u64
+            }
+        } else {
+            let qv = q.vec.view_of()
+            let fs = vs.f32s.view_of()
+            let stride = vs.stride_f32
+            while i < n {
+                if nodes[i].alive {
+                    let base = i * stride
+                    let d = dot_f32(qv, fs[base..base + stride])
+                    let s = mapped(d)
+                    let c = Cand { s: s, node: i.to_u32(), uid: nodes[i].uid }
+                    if hits.len() < keep { push_worst_hit(mut hits, c) }
+                    else if hit_better(c, hits[0]) { let _ = pop_worst_hit(mut hits); push_worst_hit(mut hits, c) }
+                }
+                i += 1u64
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            if vs.nodes[i].alive {
+                if !filtered || matches_filter(filter, vs, i.to_u32()) {
+                    let s = similarity(vs, q, i.to_u32())
+                    if epsilon < 0.0 || s >= 1.0 - epsilon {
+                        let c = Cand { s: s, node: i.to_u32(), uid: vs.nodes[i].uid }
+                        if hits.len() < keep { push_worst_hit(mut hits, c) }
+                        else if hit_better(c, hits[0]) { let _ = pop_worst_hit(mut hits); push_worst_hit(mut hits, c) }
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    hits.sort_by(|a: Cand, b: Cand| -> std.Ordering {
+        if hit_better(a, b) { .Less } else if hit_better(b, a) { .Greater } else { .Equal }
+    })
+    let out: Vec<u32> = Vec.with_capacity(hits.len())
+    let j: u64 = 0
+    while j < hits.len() && j < count { out.push(hits[j].node); j += 1 }
+    out
+}
+
+pub fn search_approx(mut vs: VectorSet, q: Query, count: u64, epsilon: f64, ef: u64, filter: pulse.vfilter.Program, filtered: bool, filter_ef: u64) -> Vec<u32> {
+    if vs.count == 0 || vs.entry == NO_SLOT { return [] }
+    let keep = if ef < count { count } else { ef }
+    let keep = if keep < 1u64 { 1u64 } else { keep }
+    let sc = std.mem.replace(mut vs.scratch, SearchScratch {})
+    let cur = vs.entry
+    let layer = vs.max_level.to_u64()
+    while layer > 0u64 {
+        search_layer(vs, q, cur, keep, layer, mut sc)
+        if sc.results.len() > 0u64 { cur = sc.results[0].node }
+        layer -= 1u64
+    }
+    search_layer(vs, q, cur, keep, 0u64, mut sc)
+    let hits: Vec<Cand> = Vec.with_capacity(if count < 64u64 { count } else { 64u64 })
+    let inspected_limit = if filtered {
+        if filter_ef == 0u64 || filter_ef > sc.results.len() { sc.results.len() } else { filter_ef }
+    } else { sc.results.len() }
+    let i: u64 = 0
+    while i < inspected_limit && hits.len() < count {
+        let n = sc.results[i].node
+        i += 1u64
+        if filtered && !matches_filter(filter, vs, n) { continue }
+        let s = similarity(vs, q, n)
+        if epsilon >= 0.0 && s < 1.0 - epsilon { continue }
+        hits.push(Cand { s: s, node: n })
+    }
+    vs.scratch = move sc
+    hits.sort_by(|a: Cand, b: Cand| -> std.Ordering {
+        if better64(a.s, b.s) { .Less } else if better64(b.s, a.s) { .Greater } else { .Equal }
+    })
+    let out: Vec<u32> = Vec.with_capacity(hits.len())
+    for h in hits { out.push(h.node) }
+    out
+}
+
+/// The neighbors of `slot` for VLINKS, from its top layer down to layer 0.
+pub fn neighbors(vs: VectorSet, slot: u32) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let node = vs.nodes[slot.to_u64()]
+    let l = node.level
+    let kk = l.to_i64()
+    while kk >= 0 {
+        let src = node.links[kk.to_u64()]
+        let one: Vec<u32> = Vec.with_capacity(src.len())
+        let i: u64 = 0
+        while i < src.len() { one.push(src[i].node); i += 1 }
+        out.push(move one)
+        kk -= 1
+    }
+    out
+}
+
+pub fn VectorSet.cardinality(vs: VectorSet) -> u64 { vs.count }
+
+/// Approximate allocated bytes for MEMORY USAGE and eviction.
+pub fn VectorSet.size(vs: VectorSet) -> u64 {
+    let total = pulse.dict.Dict.size(vs.elements) + pulse.zset.ZSet.size(vs.sorted)
+        + vs.nodes.cap() * std.mem.size_of<Node>() + vs.free.cap() * 4
+        + pulse.dict.block_size(vs.f32s.cap() * 4) + pulse.dict.block_size(vs.q8s.cap())
+        + pulse.dict.block_size(vs.bitss.cap())
+        + pulse.dict.block_size(vs.scratch.seen.cap() * 4)
+        + pulse.dict.block_size(vs.scratch.cands.cap() * std.mem.size_of<FC>())
+        + pulse.dict.block_size(vs.scratch.results.cap() * std.mem.size_of<FC>())
+    let i: u64 = 0
+    while i < vs.nodes.len() {
+        let n = vs.nodes[i]
+        if n.alive {
+            total += pulse.dict.block_size(n.name.cap()) + pulse.dict.block_size(n.attrs.cap())
+            let l: u64 = 0
+            while l < n.links.len() {
+                total += pulse.dict.block_size(n.links[l].cap() * std.mem.size_of<Link>())
+                l += 1
+            }
+        }
+        i += 1
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// DUMP/RESTORE support
+
+fn wuint(mut out: Vec<u8>, v: u64) {
+    out.push_byte(2u8)
+    pulse.rdb.push_len(mut out, v)
+}
+
+fn wstr(mut out: Vec<u8>, s: [u8]) {
+    out.push_byte(5u8)
+    pulse.rdb.push_len(mut out, s.len())
+    out.push_bytes(s)
+}
+
+/// Writes the module payload of a vector set in the layout Redis 8.12.2 dumps,
+/// including the HNSW links and the projection matrix.
+pub fn write_dump(vs: VectorSet, mut out: Vec<u8>) {
+    let id = [129u8, 189u8, 231u8, 45u8, 162u8, 187u8, 30u8, 180u8, 0u8]
+    for b in id { out.push_byte(b) }
+    let has_proj = vs.input_dim != 0
+    let has_attrs = vs.attrs_count > 0
+    let mut_flags: u64 = 0
+    if has_proj { mut_flags |= 1u64 }
+    if has_attrs { mut_flags |= 2u64 }
+    wuint(mut out, vs.dim)
+    wuint(mut out, vs.count)
+    wuint(mut out, (vs.m << 8u64) | vs.quant.to_u64())
+    wuint(mut out, mut_flags)
+    if has_proj {
+        wuint(mut out, vs.input_dim)
+        let total = vs.dim * vs.input_dim * 4u64
+        out.push_byte(5u8)
+        pulse.rdb.push_len(mut out, total)
+        let scale: f32 = 1.0f32 / std.f32.sqrt(vs.input_dim.to_f32())
+        let j: u64 = 0
+        while j < vs.dim {
+            let i: u64 = 0
+            while i < vs.input_dim {
+                let w: f32 = if (i & j).popcount() % 2u64 == 0u64 { scale } else { -scale }
+                out.push_u32_le(w.to_bits())
+                i += 1
+            }
+            j += 1
+        }
+    }
+    let n = vs.nodes.len()
+    let idx: u64 = 0
+    while idx < n {
+        let node = vs.nodes[idx]
+        if node.alive {
+            wstr(mut out, node.name.view_of())
+            if has_attrs { wstr(mut out, node.attrs.view_of()) }
+            if vs.quant == Q_F32 {
+                let base = slot_f_base(vs, idx.to_u32())
+                let blob: Vec<u8> = Vec.with_capacity(vs.dim * 4u64)
+                let i: u64 = 0
+                while i < vs.dim { blob.push_u32_le(vs.f32s[base + i].to_bits()); i += 1 }
+                wstr(mut out, blob.view_of())
+            } else if vs.quant == Q_Q8 {
+                let base = slot_q_base(vs, idx.to_u32())
+                let blob: Vec<u8> = Vec.with_capacity(vs.dim)
+                let i: u64 = 0
+                while i < vs.dim { blob.push_byte(vs.q8s[base + i]); i += 1 }
+                wstr(mut out, blob.view_of())
+            } else {
+                let base = slot_b_base(vs, idx.to_u32())
+                let words = (vs.dim + 63u64) / 64u64
+                let blob: Vec<u8> = Vec.with_capacity(words * 8u64)
+                let i: u64 = 0
+                while i < words * 8u64 { blob.push_byte(vs.bitss[base + i]); i += 1 }
+                wstr(mut out, blob.view_of())
+            }
+            let layers = node.level.to_u64() + 1u64
+            let q = query_from_element(vs, idx.to_u32())
+            // Field count: uid, flags, then each layer's count/max/links/worst, then the vector metadata.
+            let fields = 3u64 + layers * 3u64
+            let l: u64 = 0
+            while l < layers {
+                fields += node.links[l].len()
+                l += 1
+            }
+            wuint(mut out, fields)
+            wuint(mut out, node.uid.to_u64())
+            wuint(mut out, 0x0100_0000u64 + node.level.to_u64())
+            l = 0
+            while l < layers {
+                let list = node.links[l]
+                wuint(mut out, list.len())
+                wuint(mut out, if l == 0u64 { vs.m * 2u64 } else { vs.m })
+                let worst: f64 = 0.0
+                let worst_idx = 0u64
+                let k: u64 = 0
+                while k < list.len() {
+                    let nb = list[k].node
+                    let uid = if nb.to_u64() < vs.nodes.len() { vs.nodes[nb.to_u64()].uid } else { 0u32 }
+                    wuint(mut out, uid.to_u64())
+                    let score = score_query(vs, q, nb)
+                    if k == 0u64 || score < worst {
+                        worst = score
+                        worst_idx = k
+                    }
+                    k += 1u64
+                }
+                let high: f32 = if list.len() == 0u64 { 0.0f32 } else { 2.0f32 * (1.0f32 - worst.to_f32()) }
+                let packed_worst = if list.len() == 0u64 { 0u64 } else { (high.to_bits().to_u64() << 32u64) | worst_idx }
+                wuint(mut out, packed_worst)
+                l += 1u64
+            }
+            let packed: u64 = if vs.quant == Q_Q8 {
+                (node.range.to_bits().to_u64() << 32u64) | node.norm.to_bits().to_u64()
+            } else {
+                node.norm.to_bits().to_u64()
+            }
+            wuint(mut out, packed)
+        }
+        idx += 1u64
+    }
+    out.push_byte(0u8)
+}
+
+/// Frees at most `most` nodes of a detached vector set and returns how much it
+/// freed and whether everything is gone. The final call clears the maps and
+/// storage arrays too.
+pub fn clear_some(mut vs: VectorSet, most: u64) -> (u64, bool) {
+    if most == 0u64 { return (0u64, false) }
+    let before = vs.nodes.len()
+    let target = if before > most { before - most } else { 0u64 }
+    while vs.nodes.len() > target { let _ = vs.nodes.pop() ?? Node {} }
+    let done = before - vs.nodes.len()
+    if vs.nodes.len() == 0u64 {
+        let big = vs.nodes.cap() >= 1024u64
+        clear(mut vs)
+        if big { let _ = std.mem.trim_heap() }
+        let work = if done < most { done + 1u64 } else { most }
+        return (if work < 1u64 { 1u64 } else { work }, true)
+    }
+    (if done < 1u64 { 1u64 } else { done }, false)
+}
+
+/// Frees the storage of a detached vector set.
+pub fn clear(mut vs: VectorSet) {
+    vs.nodes = []
+    vs.free = []
+    vs.elements = pulse.dict.Dict.new(vs.key)
+    vs.sorted = pulse.zset.ZSet.new()
+    vs.f32s = []
+    vs.q8s = []
+    vs.bitss = []
+    vs.scratch = SearchScratch {}
+    vs.count = 0
+    vs.entry = NO_SLOT
+    vs.max_level = 0
+    vs.attrs_count = 0
+    vs.last_node_uid = 0
+}
