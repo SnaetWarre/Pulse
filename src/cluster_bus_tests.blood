@@ -1,0 +1,224 @@
+/// Tests for the cluster bus frame codec.
+namespace pulse.cluster_bus
+
+priv fn id_of(c: str) -> str { c.repeat(40) }
+
+test "cluster bus frame layout and roundtrip" {
+    let sender = id_of("a")
+    let slave = id_of("b")
+    let shard = "3".repeat(40)
+    let slots = empty_bitmap()
+    bitmap_set(mut slots, 0u16)
+    bitmap_set(mut slots, 5u16)
+    bitmap_set(mut slots, 5460u16)
+    let host: Vec<u8> = b"node\0\0\0\0\0\0\0\0\0\0\0\0".to_vec()
+    let shard_bytes = std.bytes.of_str(shard)
+    let exts: Vec<Extension> = [
+        Extension { kind: 0u16, data: host },
+        Extension { kind: 3u16, data: shard_bytes },
+    ]
+    let gossip: Vec<GossipEntry> = [
+        GossipEntry { id: slave.clone(), ping_sent: 1700000001u32, pong_recv: 1700000000u32, ip: "10.0.0.2", port: 7001, bus_port: 17001, flags: 9u16 },
+    ]
+    let f = Frame {
+        kind: 2u16, port: 7000, current_epoch: 7, config_epoch: 5, offset: 42,
+        sender: sender.clone(), slots: slots.clone(), slaveof: "", ip: "10.0.0.1",
+        extensions: exts, bus_port: 17000, flags: 17, flags2: 0x0104u16, gossip, payload: [],
+    }
+    let raw = encode(f)
+    assert raw.len() == HEADER + GOSSIP + 24 + 48
+    assert raw[0..4].eq(b"RCmb")
+    assert std.bytes.load_u32_be(raw.view_of(), 4) == raw.len().to_u32()
+    assert std.bytes.load_u16_be(raw.view_of(), 8) == 1u16
+    assert std.bytes.load_u16_be(raw.view_of(), 10) == 7000u16
+    assert std.bytes.load_u16_be(raw.view_of(), 12) == 2u16
+    assert std.bytes.load_u16_be(raw.view_of(), 14) == 1u16
+    assert std.bytes.load_u64_be(raw.view_of(), 16) == 7u64
+    assert std.bytes.load_u64_be(raw.view_of(), 24) == 5u64
+    assert std.bytes.load_u64_be(raw.view_of(), 32) == 42u64
+    assert raw.view_of()[40..80].eq(std.bytes.of_str(sender))
+    // Slot 0 is bit 0 of byte 0, as in Redis frames.
+    assert raw[80] == 0x21u8
+    assert raw[80 + 682] == 0x10u8
+    assert raw[2128] == 0u8
+    assert raw.view_of()[2168..2176].eq(b"10.0.0.1")
+    assert std.bytes.load_u16_be(raw.view_of(), 2214) == 2u16
+    assert std.bytes.load_u16_be(raw.view_of(), 2248) == 17000u16
+    assert std.bytes.load_u16_be(raw.view_of(), 2250) == 17u16
+    assert std.bytes.load_u16_be(raw.view_of(), 2252) == 0x0104u16
+    assert raw[2254] == 0u8 && raw[2255] == 0u8
+    // Gossip entry.
+    let g = HEADER
+    assert raw.view_of()[g..g + 40].eq(std.bytes.of_str(slave))
+    assert std.bytes.load_u32_be(raw.view_of(), g + 40) == 1700000001u32
+    assert std.bytes.load_u32_be(raw.view_of(), g + 44) == 1700000000u32
+    assert raw.view_of()[g + 48..g + 56].eq(b"10.0.0.2")
+    assert std.bytes.load_u16_be(raw.view_of(), g + 94) == 7001u16
+    assert std.bytes.load_u16_be(raw.view_of(), g + 96) == 17001u16
+    assert raw[g + 99] == 9u8
+    // Extensions.
+    let e = HEADER + GOSSIP
+    assert std.bytes.load_u32_be(raw.view_of(), e) == 24u32
+    assert std.bytes.load_u16_be(raw.view_of(), e + 4) == 0u16
+    assert raw.view_of()[e + 8..e + 12].eq(b"node")
+    assert std.bytes.load_u32_be(raw.view_of(), e + 24) == 48u32
+    assert std.bytes.load_u16_be(raw.view_of(), e + 28) == 3u16
+    assert raw.view_of()[e + 32..e + 72].eq(std.bytes.of_str(shard))
+
+    match decode(raw.view_of()) {
+        .Frame { frame, used } => {
+            assert used == raw.len()
+            assert frame.kind == 2u16 && frame.port == 7000u16
+            assert frame.current_epoch == 7u64 && frame.config_epoch == 5u64 && frame.offset == 42u64
+            assert frame.sender == sender && frame.slaveof == ""
+            assert frame.ip == "10.0.0.1" && frame.bus_port == 17000u16
+            assert frame.flags == 17u16 && frame.flags2 == 0x0104u16
+            assert frame.slots.len() == 2048 && bitmap_get(frame.slots, 0u16) && bitmap_get(frame.slots, 5u16)
+            assert bitmap_get(frame.slots, 5460u16) && !bitmap_get(frame.slots, 5461u16)
+            assert frame.extensions.len() == 2
+            assert frame.extensions[0].kind == 0u16 && frame.extensions[0].data.len() == 16
+            assert frame.extensions[1].kind == 3u16 && frame.extensions[1].data.len() == 40
+            assert frame.gossip.len() == 1
+            let ge = frame.gossip[0]
+            assert ge.id == slave && ge.ping_sent == 1700000001u32 && ge.pong_recv == 1700000000u32
+            assert ge.ip == "10.0.0.2" && ge.port == 7001u16 && ge.bus_port == 17001u16 && ge.flags == 9u16
+            assert frame.payload.len() == 0
+        },
+        _ => assert false,
+    }
+}
+
+test "cluster bus payloads" {
+    let pub_b = std.bytes.Bytes.with_capacity(64u64)
+    pub_b.push_u32_be(2u32)
+    pub_b.push_u32_be(5u32)
+    pub_b.push_bytes(b"chhello")
+    match publish_payload(pub_b.view_of()) {
+        .Publish { channel, message } => {
+            assert channel.len() == 2 && channel.view_of().eq(b"ch")
+            assert message.len() == 5 && message.view_of().eq(b"hello")
+        },
+        _ => assert false,
+    }
+    assert publish_payload(b"") is .Bad
+    assert publish_payload(b"\x00\x00\x00\x05\x00\x00\x00\x01abc") is .Bad
+    assert publish_payload(b"\x00\x00\x00\x02\x00\x00\x00\x05abcdef") is .Bad
+
+    let fail_raw = std.bytes.of_str(id_of("c"))
+    match fail_payload(fail_raw) {
+        .Fail { id } => assert id == id_of("c"),
+        _ => assert false,
+    }
+    assert fail_payload(b"short") is .Bad
+    let bad_id: Vec<u8> = Vec.filled(40u64, 'z')
+    assert fail_payload(bad_id) is .Bad
+
+    let up_b = std.bytes.Bytes.with_capacity(2100u64)
+    up_b.push_u64_be(9u64)
+    up_b.push_bytes(std.bytes.of_str(id_of("d")))
+    for _ in 0..2048u64 { up_b.push_byte(0u8) }
+    match update_payload(up_b.view_of()) {
+        .Update { epoch, id, slots } => {
+            assert epoch == 9u64 && id == id_of("d") && slots.len() == 2048
+        },
+        _ => assert false,
+    }
+    assert update_payload(b"short") is .Bad
+    assert update_payload(up_b.view_of()[0..100]) is .Bad
+}
+
+test "cluster bus rejects malformed frames and needs more data" {
+    assert decode([]) is .Need
+    assert decode(b"R") is .Need
+    assert decode(b"RCm") is .Need
+    assert decode(b"XXXX") is .Bad
+    let empty = empty_bitmap()
+    let f = Frame {
+        kind: 0u16, port: 7000, current_epoch: 1, config_epoch: 2, offset: 0,
+        sender: id_of("e"), slots: empty, slaveof: "", ip: "127.0.0.1",
+        extensions: [], bus_port: 17000, flags: 17, flags2: 0x0104u16, gossip: [], payload: [],
+    }
+    let raw = encode(f)
+    assert raw.len() == 2256
+    assert decode(raw.view_of()) is .Frame { .. }
+    // Every proper prefix can still become a valid frame.
+    for n in 0..raw.len() {
+        let got = decode(raw.view_of()[0..n])
+        assert got is .Need
+    }
+    // Wrong total lengths and fields are rejected.
+    let mut_bad = raw.clone()
+    mut_bad[4] = 0x00u8; mut_bad[5] = 0x00u8; mut_bad[6] = 0x08u8; mut_bad[7] = 0xd1u8
+    assert decode(mut_bad.view_of()) is .Need
+    mut_bad[4] = 0xffu8
+    assert decode(mut_bad.view_of()) is .Bad
+    let mut_small = raw.clone()
+    mut_small[4] = 0u8; mut_small[5] = 0u8; mut_small[6] = 0x01u8; mut_small[7] = 0u8
+    assert decode(mut_small.view_of()) is .Bad
+    let mut_ver = raw.clone(); mut_ver[9] = 2u8
+    assert decode(mut_ver.view_of()) is .Bad
+    let mut_id = raw.clone(); mut_id[40] = 'X'
+    assert decode(mut_id.view_of()) is .Bad
+    let mut_g = raw.clone(); mut_g[14] = 0x04u8; mut_g[15] = 0x01u8
+    assert decode(mut_g.view_of()) is .Bad
+    let mut_x = raw.clone(); mut_x[2214] = 0u8; mut_x[2215] = 65u8
+    assert decode(mut_x.view_of()) is .Bad
+    // A declared extension that runs past the frame length.
+    let mut_e3: Vec<u8> = raw.clone()
+    for _ in 0..16u64 { mut_e3.push(0u8) }
+    mut_e3[4] = 0u8; mut_e3[5] = 0u8; mut_e3[6] = 0x08u8; mut_e3[7] = 0xe0u8
+    mut_e3[2214] = 0u8; mut_e3[2215] = 1u8
+    mut_e3[2256] = 0u8; mut_e3[2257] = 0u8; mut_e3[2258] = 0u8; mut_e3[2259] = 24u8
+    assert decode(mut_e3.view_of()) is .Bad
+    // A truncated extension body simply needs more bytes.
+    assert decode(mut_e3.view_of()[0..mut_e3.len() - 4]) is .Need
+
+}
+
+test "cluster bus bitmaps count from slot zero up" {
+    let bits = empty_bitmap()
+    assert bits.len() == 2048
+    assert !bitmap_get(bits, 0u16)
+    let b2 = bits.clone()
+    for s in 0..6u16 { bitmap_set(mut bits, s) }
+    assert bits[0] == 0x3fu8
+    assert bitmap_get(bits, 0u16) && bitmap_get(bits, 5u16) && !bitmap_get(bits, 6u16)
+    bitmap_set(mut bits, 5460u16)
+    assert bits[682] == 0x10u8
+    assert bitmap_get(bits, 5460u16)
+    // Slots past the end are ignored.
+    bitmap_set(mut b2, 0u16)
+    assert b2[0] == 0x01u8
+    assert bitmap_get(bits, 16383u16) == false
+}
+
+priv fn accepted(f: Frame) -> bool { decode(encode(f)) is .Frame { .. } }
+
+test "cluster bus refuses text that nodes.conf can't hold" {
+    let base = Frame { sender: id_of("a"), ip: "10.0.0.1", port: 7000, bus_port: 17000 }
+    let peer = GossipEntry { id: id_of("b"), ip: "10.0.0.2", port: 7001, bus_port: 17001, flags: 1 }
+    assert accepted(base.clone())
+    for ip in ["", "::1", "2001:db8::ff00:42:8329", "node-1.example.com", "x".repeat(45)] {
+        assert accepted(Frame { ip: ip.clone(), ..base.clone() })
+        assert accepted(Frame { gossip: [GossipEntry { ip: ip.clone(), ..peer.clone() }], ..base.clone() })
+    }
+    for ip in ["10.0.0.1 x", "10.0.0.1\nx", "a,b", "a@b", "a=b", "[::1]", "x:y", "a\tb", "é", "x".repeat(46)] {
+        assert !accepted(Frame { ip: ip.clone(), ..base.clone() })
+        assert !accepted(Frame { gossip: [GossipEntry { ip: ip.clone(), ..peer.clone() }], ..base.clone() })
+    }
+    // Every byte in every kind of text.
+    for c in 1..256u64 {
+        let one: Vec<u8> = [97u8, c.to_u8(), 97u8, 0u8]
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46
+        assert accepted(Frame { extensions: [Extension { kind: 0u16, data: one.clone() }], ..base.clone() }) == plain
+        let name = plain || c == 47 || c == 95 || c == 96 || c >= 128
+        assert accepted(Frame { extensions: [Extension { kind: 1u16, data: one.clone() }], ..base.clone() }) == name
+        let id = Vec.filled(40u64, 97u8)
+        id[7] = c.to_u8()
+        let hex = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+        assert accepted(Frame { extensions: [Extension { kind: 3u16, data: id }], ..base.clone() }) == hex
+    }
+    for (kind, len, good) in [(0u16, 255u64, true), (0u16, 256u64, false), (1u16, 1024u64, true), (1u16, 1025u64, false), (3u16, 39u64, false), (3u16, 41u64, false)] {
+        assert accepted(Frame { extensions: [Extension { kind, data: Vec.filled(len, 97u8) }], ..base.clone() }) == good
+    }
+}

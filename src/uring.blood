@@ -41,6 +41,7 @@ priv fn serve_uring(
     ctx.network = "io_uring"
     std.sys.Stdio.eprintln("pulse: using io_uring\npulse: ready on ${pulse.ears.places(ctx)}")
     hear(mut ring, mut ctx, false)
+    if ctx.cluster.on { pulse.cluster_io.arm_uring(mut ring, mut ctx, ctx.now_ms) }
 
     let lim = Limits {}
     let client_count: u64 = 0
@@ -60,11 +61,23 @@ priv fn serve_uring(
         let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() || folding || ctx.save.adding() || ctx.scripts.busy
             || ctx.stream_slots.len() > 0 && streams_pumpable(ctx, conns) { 0 } else { 1 }
         if !timer_set {
+            let wall_ms = std.sys.Clock.wall().ns / 1_000_000
             let base = next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.db.will_fold() || ctx.save.busy(ctx.dirty) || pulse.backup.busy(ctx) { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on() || ctx.tls.handshakes > 0, next_sweep, next_sync, std.sys.Clock.now())
-            let capped = if ctx.next_wake() != 0 {
-                let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+            let mut_capped = if ctx.next_wake() != 0 {
                 cap_blocked_timeout(base, ctx, wall_ms)
             } else { base }
+            if ctx.cluster.on {
+                let cnext = pulse.cluster_io.next_wake(ctx, wall_ms)
+                if cnext != 0 {
+                    let delay = if cnext <= wall_ms { 0u64 } else { (cnext - wall_ms).to_u64() }
+                    let ns = delay * 1_000_000u64
+                    mut_capped = match mut_capped {
+                        .None => .Some(ns),
+                        .Some(t) => .Some(if ns < t { ns } else { t }),
+                    }
+                }
+            }
+            let capped = mut_capped
             match capped {
                 .None => {},
                 .Some(0) => wait_for = 0,
@@ -83,6 +96,7 @@ priv fn serve_uring(
         ctx.now_ms = now_ms
         ctx.db.set_clock(now_ms)
         ctx.now_us = wall_ns / 1000
+        if ctx.cluster.on { pulse.cluster_io.refresh_fast(mut ctx) }
 
         if !ctx.scripts.busy && (ctx.evicting || now_ns >= next_sweep) { ctx.tend_memory() }
         let tick = now_ns >= next_sweep
@@ -94,6 +108,7 @@ priv fn serve_uring(
             expire_tls_handshakes(mut ctx, mut conns, mut touched, now_ms)
             pulse.bounds.tend(mut ctx)
             pulse.cmd_migrate.tend(mut ctx)
+            if ctx.cluster.dirty { let _ = pulse.cluster.save(mut ctx) }
         }
 
         if ctx.db.wasting() { ctx.db.free_some() }
@@ -155,6 +170,14 @@ priv fn serve_uring(
                     queue_send(mut touched, mut conns[done.res.to_u64()])
                     if ctx.ears[e].tls { tls_accepts += 1 }
                 }
+            } else if op == pulse.cluster_io.URING_OP_BUS_POLL {
+                let tok = idx.to_u32()
+                if !more { pulse.cluster_io.mark_unarmed(mut ctx, tok) }
+                pulse.cluster_io.uring_poll_event(mut ctx, tok, now_ms)
+            } else if op == pulse.cluster_io.URING_OP_BUS_CANCEL {
+                // Completion of a poll cancellation; the matching poll CQE is ignored by token.
+            } else if op == pulse.cluster_io.URING_OP_BUS_ACCEPT {
+                pulse.cluster_io.uring_accepted(mut ctx, idx.to_u32(), done.res, now_ms)
             } else if op == OP_SIGNAL {
                 watching_signals = more
                 if std.sys.Signals.try_recv(sig)? is .Some(which) { pulse.save.stop_on(mut ctx, which is .Int) }
@@ -163,6 +186,7 @@ priv fn serve_uring(
             }
         }
 
+        if ctx.cluster.dirty { let _ = pulse.cluster.save(mut ctx) }
         if ctx.io_failed { fail std.sys.io(std.sys.IoKind.Other { code: 28 }, "append-only file") }
         if ctx.stream_slots.len() > 0 { pump_streams(mut ctx, mut conns, mut touched, now_ms, lim) }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
@@ -214,6 +238,12 @@ priv fn serve_uring(
             }
         }
         touched.truncate(left)
+        if ctx.cluster.on {
+            pulse.cluster_io.tend(mut ctx, now_ms)
+            pulse.cluster_io.arm_uring(mut ring, mut ctx, now_ms)
+            pulse.cluster_io.cancel_uring_polls(mut ring, mut ctx)
+            if ctx.cluster.dirty { let _ = pulse.cluster.save(mut ctx) }
+        }
         if ctx.ears_news { hear(mut ring, mut ctx, tls_pending.len() > 0) }
         if !watching_signals {
             watching_signals = push_signal(mut ring, sig_raw)
@@ -222,6 +252,7 @@ priv fn serve_uring(
 
     pulse.cmd_migrate.close_all(mut ctx)
     pulse.repl.shutdown(mut ctx)
+    if ctx.cluster.on { let _ = pulse.cluster.save(mut ctx); pulse.cluster_io.shutdown(mut ctx) }
     if ctx.aof.is_some() {
         sync_aof(mut ctx)?
     }
@@ -297,7 +328,7 @@ priv fn tls_fail_uring(mut ctx: pulse.ctx.Ctx, mut r: Conn) needs { pulse.tls.Op
     }
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops, pulse.tls.Outgoing, pulse.net.Channels, pulse.repl.Spawn, pulse.process.Sys, std.os.Libc } {
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, std.os.Libc, pulse.save.Disk, pulse.ears.Sockets, pulse.tls.Ops, pulse.tls.Outgoing, pulse.net.Channels, pulse.repl.Spawn, pulse.process.Sys } {
     if !more {
         r.receiving = false
         r.cancelling = false

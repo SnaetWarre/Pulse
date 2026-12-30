@@ -92,7 +92,7 @@ priv fn configure_arena(mut ctx: pulse.ctx.Ctx) -> Result<(), str> needs { pulse
     let auth = ctx.config_get(b"tls-auth-clients") ?? "yes"
     let cluster = (ctx.config_get(b"tls-cluster") ?? "no") == "yes"
     let repl = (ctx.config_get(b"tls-replication") ?? "no") == "yes"
-    if tls_on || repl {
+    if tls_on || repl || cluster {
         if cert_file.len == 0 { return .Err("No tls-cert-file configured!") }
         if key_file.len == 0 { return .Err("No tls-key-file configured!") }
         if (pulse.ctx.str_eq_ci(auth, "yes") || pulse.ctx.str_eq_ci(auth, "optional") || cluster || repl) && ca_file.len == 0 && ca_dir.len == 0 {

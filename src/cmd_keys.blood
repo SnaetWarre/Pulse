@@ -299,6 +299,22 @@ priv fn pattern_of(text: [u8]) -> Pattern {
     Pattern { text, star, arrow: n }
 }
 
+/// Whether every key that a SORT BY/GET pattern can form stays in `base_slot`.
+priv fn cluster_pattern_ok(ctx: pulse.ctx.Ctx, base_slot: u16, pat: Pattern) -> bool {
+    if !ctx.cluster.on { return true }
+    let n = pat.arrow
+    let keypart = pat.text[0..n]
+    if pat.star < n {
+        // A wildcard can vary the hash only when a fixed hash tag locks the slot.
+        let open = std.bytes.find_byte(keypart, 0, n, '{')
+        if open >= n { return false }
+        let close = std.bytes.find_byte(keypart, open + 1, n, '}')
+        // An element put in front of the tag could bring a tag of its own.
+        if close >= n || close == open + 1 || pat.star < close { return false }
+    }
+    pulse.crc.key_slot(keypart) == base_slot
+}
+
 /// What `pat` names for the element `elem`. `key` is scratch space.
 priv fn sort_lookup(mut ctx: pulse.ctx.Ctx, pat: Pattern, elem: [u8], now: i64, mut key: Vec<u8>) -> Option<[u8]> from { ctx } {
     let n = pat.text.len()
@@ -393,6 +409,7 @@ fn reads_all(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, b
 
 fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, allow_store: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
+    let base_slot = if ctx.cluster.on { pulse.crc.key_slot(p.arg(buf, 1)) } else { 0u16 }
     let by: Option<Pattern> = .None
     let gets: Vec<Pattern> = []
     let (desc, alpha, nosort) = (false, false, false)
@@ -419,11 +436,18 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             i += 1
             let pat = pattern_of(p.arg(buf, i))
             if pat.star < pat.text.len() && !reads_all(ctx, ses, p, buf, allow_store) { return pulse.cmd.fail_with(mut out, "ERR BY option of SORT denied due to insufficient ACL permissions.") }
-            if pat.star == pat.text.len() { nosort = true } else { by = .Some(pat) }
+            if pat.star == pat.text.len() { nosort = true } else {
+                if !cluster_pattern_ok(ctx, base_slot, pat) { return pulse.cmd.fail_with(mut out, "ERR BY option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.") }
+                by = .Some(pat)
+            }
         } else if left >= 1 && pulse.cmd.name_is(o, "GET") {
             i += 1
             if !reads_all(ctx, ses, p, buf, allow_store) { return pulse.cmd.fail_with(mut out, "ERR GET option of SORT denied due to insufficient ACL permissions.") }
-            gets.push(pattern_of(p.arg(buf, i)))
+            let pat = pattern_of(p.arg(buf, i))
+            if !(pat.text.len == 1 && pat.text[0] == '#') && !cluster_pattern_ok(ctx, base_slot, pat) {
+                return pulse.cmd.fail_with(mut out, "ERR GET option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.")
+            }
+            gets.push(pat)
         } else {
             return pulse.cmd.reply_syntax(mut out)
         }
@@ -855,6 +879,7 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
 fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let d = parse_db_arg(p.arg(buf, 1))
     let .Ok(n) = d else { return db_arg_error(mut out, d) }
+    if ctx.cluster.on && n != 0 { return pulse.cmd.fail_with(mut out, "ERR SELECT is not allowed in cluster mode") }
     if n < 0i64 || n.to_u64() >= ctx.db.databases {
         pulse.resp.error(mut out, "ERR DB index is out of range")
         return .Continue
@@ -869,6 +894,7 @@ fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 }
 
 fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.cluster.on { return pulse.cmd.fail_with(mut out, "ERR SWAPDB is not allowed in cluster mode") }
     let .Ok(a) = parse_db_arg(p.arg(buf, 1)) else { return pulse.cmd.fail_with(mut out, "ERR invalid first DB index") }
     let .Ok(b) = parse_db_arg(p.arg(buf, 2)) else { return pulse.cmd.fail_with(mut out, "ERR invalid second DB index") }
     if a < 0i64 || b < 0i64 || a.to_u64() >= ctx.db.databases || b.to_u64() >= ctx.db.databases {
@@ -883,6 +909,7 @@ fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 }
 
 fn cmd_move(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.cluster.on { return pulse.cmd.fail_with(mut out, "ERR MOVE is not allowed in cluster mode") }
     let d = parse_db_arg(p.arg(buf, 2))
     let .Ok(dst) = d else { return db_arg_error(mut out, d) }
     if dst < 0i64 || dst.to_u64() >= ctx.db.databases {

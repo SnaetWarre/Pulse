@@ -24,26 +24,103 @@ priv fn build_crc16() -> [u16; 256] {
 
 priv const CRC16_T: [u16; 256] = build_crc16()
 
-/// CRC16-XMODEM (polynomial 0x1021, initial value 0).
+/// Eight slicing tables for CRC16-XMODEM. Table `m` is `rem(byte * x^(16 + 8m))`.
+@overflow(wrap)
+priv fn build_crc16_slice() -> [u16; 2048] {
+    let t: [u16; 2048] = [0u16; 2048]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: u16 = CRC16_T[i]
+        t[i] = c
+        let m: u64 = 1u64
+        while m < 8u64 {
+            let v: u16 = c
+            let k: u64 = 0u64
+            while k < 8u64 {
+                if (v & 0x8000u16) != 0u16 { v = (v << 1u16) ^ 0x1021u16 }
+                else { v = v << 1u16 }
+                k += 1u64
+            }
+            t[m * 256u64 + i] = v
+            c = v
+            m += 1u64
+        }
+        i += 1u64
+    }
+    t
+}
+
+priv const CRC16_SLICE: [u16; 2048] = build_crc16_slice()
+
+/// CRC16-XMODEM (polynomial 0x1021, initial value 0), eight bytes at a time.
 @overflow(wrap)
 pub fn crc16(data: [u8]) -> u16 {
     let c: u16 = 0u16
     let i: u64 = 0u64
     let n = data.len()
+    while i + 8u64 <= n {
+        let w = std.bytes.load_u64_be(data, i)
+        let b0 = (w >> 56u64).to_u16()
+        let b1 = (w >> 48u64).to_u16()
+        let b2 = (w >> 40u64).to_u16()
+        let b3 = (w >> 32u64).to_u16()
+        let b4 = (w >> 24u64).to_u16()
+        let b5 = (w >> 16u64).to_u16()
+        let b6 = (w >> 8u64).to_u16()
+        let b7 = w.to_u16()
+        let i0 = (((c >> 8u16) ^ b0) & 0xffu16).to_u64()
+        let i1 = ((c ^ b1) & 0xffu16).to_u64()
+        let i2 = (b2 & 0xffu16).to_u64()
+        let i3 = (b3 & 0xffu16).to_u64()
+        let i4 = (b4 & 0xffu16).to_u64()
+        let i5 = (b5 & 0xffu16).to_u64()
+        let i6 = (b6 & 0xffu16).to_u64()
+        let i7 = (b7 & 0xffu16).to_u64()
+        c = CRC16_SLICE[7u64 * 256u64 + i0] ^ CRC16_SLICE[6u64 * 256u64 + i1]
+            ^ CRC16_SLICE[5u64 * 256u64 + i2] ^ CRC16_SLICE[4u64 * 256u64 + i3]
+            ^ CRC16_SLICE[3u64 * 256u64 + i4] ^ CRC16_SLICE[2u64 * 256u64 + i5]
+            ^ CRC16_SLICE[1u64 * 256u64 + i6] ^ CRC16_SLICE[i7]
+        i += 8u64
+    }
     while i < n {
         let idx = (((c >> 8u16) ^ data[i].to_u16()) & 0xffu16).to_u64()
-        c = (c << 8u16) ^ CRC16_T[idx]
+        c = (c << 8u16) ^ CRC16_SLICE[idx]
         i += 1u64
     }
     c
 }
 
+/// First `{` in `key`, or its length. Scans eight bytes at a time for the common untagged key.
+@inline(always)
+priv fn find_open(key: [u8]) -> u64 {
+    let n = key.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let w = std.bytes.load_u64_le(key, i) ^ 0x7b7b_7b7b_7b7b_7b7bu64
+        if (w.wrapping_sub(0x0101_0101_0101_0101u64) & (w ^ 0xffff_ffff_ffff_ffffu64) & 0x8080_8080_8080_8080u64) != 0u64 {
+            let j: u64 = 0u64
+            while j < 8u64 {
+                if key[i + j] == 123u8 { return i + j }
+                j += 1u64
+            }
+        }
+        i += 8u64
+    }
+    while i < n {
+        if key[i] == 123u8 { return i }
+        i += 1u64
+    }
+    n
+}
+
 /// Redis Cluster hash slot for a key, honoring a non-empty `{...}` hash tag.
 pub fn key_slot(key: [u8]) -> u16 {
     let n = key.len()
-    let open = std.bytes.find_byte(key, 0u64, n, 123u8)
-    let close = if open < n { std.bytes.find_byte(key, open + 1u64, n, 125u8) } else { n }
-    if close < n && close > open + 1u64 { return crc16(key[open + 1u64..close]) & 0x3fffu16 }
+    let open = find_open(key)
+    if open < n {
+        let close = std.bytes.find_byte(key, open + 1u64, n, 125u8)
+        if close < n && close > open + 1u64 { return crc16(key[open + 1u64..close]) & 0x3fffu16 }
+    }
     crc16(key) & 0x3fffu16
 }
 

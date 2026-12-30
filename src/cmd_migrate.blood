@@ -20,6 +20,7 @@ pub struct Job {
     pub username: Option<Vec<u8>> = .None
     pub password: Vec<u8> = []
     pub source_db: u64 = 0
+    pub asking: bool = false
     pub keys: Vec<MoveKey> = []
 }
 
@@ -121,7 +122,7 @@ pub fn cmd_migrate(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
         host: p.arg(buf, 1).to_vec(), port, db,
         timeout_ms: if timeout <= 0 { 1000 } else { timeout },
         copy, replace, has_auth, username, password,
-        source_db: ctx.db.active,
+        source_db: ctx.db.active, asking: ctx.cluster.on,
     }
     for k in names {
         let payload: Vec<u8> = Vec.with_capacity(64)
@@ -225,6 +226,7 @@ fn append_array(mut out: std.bytes.Bytes, n: u64) { pulse.resp.array(mut out, n)
 fn append_bulk(mut out: std.bytes.Bytes, s: [u8]) { pulse.resp.bulk(mut out, s) }
 
 fn build_request(job: Job, sock_db: i64, send_select: bool, mut out: std.bytes.Bytes) {
+    let RCMD: [u8] = if job.asking { b"RESTORE-ASKING" } else { b"RESTORE" }
     if job.has_auth {
         if job.username is .Some(u) {
             append_array(mut out, 3)
@@ -247,7 +249,7 @@ fn build_request(job: Job, sock_db: i64, send_select: bool, mut out: std.bytes.B
     for k in job.keys {
         if job.replace {
             append_array(mut out, 5)
-            append_bulk(mut out, b"RESTORE")
+            append_bulk(mut out, RCMD)
             append_bulk(mut out, k.key.view_of())
             let t = std.bytes.Bytes.new()
             t.push_i64(k.ttl)
@@ -256,7 +258,7 @@ fn build_request(job: Job, sock_db: i64, send_select: bool, mut out: std.bytes.B
             append_bulk(mut out, b"REPLACE")
         } else {
             append_array(mut out, 4)
-            append_bulk(mut out, b"RESTORE")
+            append_bulk(mut out, RCMD)
             append_bulk(mut out, k.key.view_of())
             let t = std.bytes.Bytes.new()
             t.push_i64(k.ttl)
@@ -343,7 +345,7 @@ pub fn fulfil_job(mut ctx: pulse.ctx.Ctx, id: u64, mut out: std.bytes.Bytes) nee
                     }
                     close_cached(mut ctx, old)
                 }
-                ctx.migrate.sockets.push(Cached { host: job.host.clone(), port: job.port, fd, last_db: -1, last_used_ms: now })
+                            ctx.migrate.sockets.push(Cached { host: job.host.clone(), port: job.port, fd, last_db: -1, last_used_ms: now })
                 at = .Some(ctx.migrate.sockets.len() - 1)
             },
             .Err(why) => {

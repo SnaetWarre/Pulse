@@ -70,7 +70,7 @@ Pulse also starts with a Redis configuration file, with settings as options, or 
 ./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
 ```
 
-It refuses a setting that asks for something it can't do yet, such as `cluster-enabled yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port`, `tls-port`, `appendonly` and the other `tls-*` settings Redis allows it to change while Pulse runs.
+It refuses a setting that asks for something it can't do yet, such as `daemonize yes`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one or more IPv4 and IPv6 addresses, and `unixsocket` a path. `CONFIG SET` can change `bind`, `port`, `tls-port`, `appendonly` and the other `tls-*` settings Redis allows it to change while Pulse runs.
 
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
@@ -87,7 +87,7 @@ Set `tls-port` to serve TLS beside the plain port on every `bind` address. Pulse
   --tls-ca-cert-file root.pem --tls-auth-clients yes
 ```
 
-Pulse implements the `tls-*` settings that `CONFIG GET tls-*` lists: certificate and key files (including encrypted keys with `tls-key-file-pass`), CA file and directory, client certificates (`tls-auth-clients` `yes`, `no` or `optional`), TLS 1.2 and 1.3 protocol lists, `tls-ciphers` and `tls-ciphersuites`, `tls-groups`, `tls-prefer-server-ciphers`, DH parameters, session caching and its size and timeout, `tls-port` and `max-new-tls-connections-per-cycle`. Client key settings and `tls-expected-peer-name` configure the outgoing TLS client used by the replica link when `tls-replication` is yes; `MIGRATE` keeps using plain TCP. An outgoing connection always verifies the server's certificate and host name or IP against `tls-ca-cert-file` or `tls-ca-cert-dir`, and refuses to connect when neither is set. `tls-auth-clients-user CN` uses the client certificate's common name as the ACL user when a user of that name exists. `tls-cluster` is accepted and does nothing because clustering is absent.
+Pulse implements the `tls-*` settings that `CONFIG GET tls-*` lists: certificate and key files (including encrypted keys with `tls-key-file-pass`), CA file and directory, client certificates (`tls-auth-clients` `yes`, `no` or `optional`), TLS 1.2 and 1.3 protocol lists, `tls-ciphers` and `tls-ciphersuites`, `tls-groups`, `tls-prefer-server-ciphers`, DH parameters, session caching and its size and timeout, `tls-port` and `max-new-tls-connections-per-cycle`. Client key settings and `tls-expected-peer-name` configure the outgoing TLS client used by the replica link when `tls-replication` is yes; `MIGRATE` keeps using plain TCP. An outgoing connection always verifies the server's certificate and host name or IP against `tls-ca-cert-file` or `tls-ca-cert-dir`, and refuses to connect when neither is set. `tls-auth-clients-user CN` uses the client certificate's common name as the ACL user when a user of that name exists. `tls-replication` uses TLS for the replication link; `tls-cluster` uses TLS for the cluster bus (see below).
 
 A handshake must finish within 5 seconds. Plain-text or truncated input, bad certificates and renegotiation attempts close only that connection; unfinished handshakes count toward `maxclients`. Handshake input and encrypted output count toward Pulse's normal client memory and output limits.
 
@@ -203,7 +203,8 @@ Pulse can be the master or the replica of another Pulse or Redis 8.12.2 server, 
 
 ## Known limitations
 
-- Lua's interactive debugger and clustering are not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
+- Lua's interactive debugger is not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
+- Cluster mode has slots, redirects, `CLUSTER` commands, automatic failover, replica migration, classic slot migration (`SETSLOT` with `MIGRATE`; `redis-cli --cluster reshard` only with a `redis-cli` older than 8.4), sharded pub/sub routing, a persistent `nodes.conf`, a full-mesh cluster bus with membership, gossip, failure detection, replication and TLS, and cross-node publish and sharded publish; cluster details are in [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis). Like Redis 8.12.2, `cluster-enabled yes` refuses to start unless `cluster-bus-port-protected-mode no` or `tls-cluster yes` is set.
 - TLS needs OpenSSL 3 shared libraries on the machine, and Linux/Unix. TLS 1.0 and 1.1 are refused by OpenSSL's default security level. `tls-replication yes` makes the replica link use TLS with certificate and host-name checks; `MIGRATE` keeps using plain TCP as Redis 8.12.2 does even when `tls-replication` is on.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis).
