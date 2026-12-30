@@ -43,3 +43,15 @@ test "lzf rejects hostile streams" {
     let tiny: [u8; 1] = [0u8; 1]
     assert decompress(b"\x01ab", mut tiny) is .None        // output too small
 }
+
+test "lzf compression matches the reference table updates" {
+    let src = std.bytes.of_str("the quick brown fox jumps over the lazy dog, abcabcabcabcabcabcabcabc, the quick brown fox")
+    let want: [u8; 59] = [31, 116, 104, 101, 32, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110, 32, 102, 111, 120, 32, 106, 117, 109, 112, 115, 32, 111, 118, 101, 114, 32, 116, 32, 30, 12, 108, 97, 122, 121, 32, 100, 111, 103, 44, 32, 97, 98, 99, 224, 12, 2, 0, 44, 96, 39, 224, 6, 70]
+    let z = compress(src)
+    assert z.len() == 59u64
+    let i: u64 = 0u64
+    while i < 59u64 {
+        assert z[i] == want[i]
+        i += 1u64
+    }
+}
