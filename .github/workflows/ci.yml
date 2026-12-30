@@ -98,3 +98,9 @@ jobs:
           name: pulse
       - run: chmod +x pulse
       - run: python3 tests/codec_diff.py --pulse ./pulse
+      - name: Use Pulse through Blood's Redis client
+        run: |
+          (cd examples/client && blood build client.main -o client)
+          ./pulse --port 7399 --save "" &
+          for i in $(seq 50); do (: < /dev/tcp/127.0.0.1/7399) 2>/dev/null && break; sleep 0.1; done
+          examples/client/client redis://127.0.0.1:7399
