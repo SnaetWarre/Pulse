@@ -13073,6 +13073,80 @@ def cluster_slot_migration(ctx):
             except OSError: pass
 
 
+@test("cluster_folded_lists", checks=("folded", "index", "replica", "moved", "takeover", "back"), pulse_only=True, timeout=60, alone=True)
+def cluster_folded_lists(ctx):
+    """Small lists that are packed beside their keys move with their slot, and live on in a replica that takes over."""
+    import binascii
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 3, "cfl")
+    a, b, r = conns
+    slot = 30
+    tag = next(t for t in ("{%d}" % j for j in range(200000)) if binascii.crc_hqx(t[1:-1].encode(), 0) & 16383 == slot)
+    names = [f"{tag}l{i}" for i in range(300)]
+    want = {n: [b"a%d" % i, b"", b"7"] for i, n in enumerate(names)}
+
+    def ok(c, *cmd):
+        got = c.command(*cmd)[0]
+        assert got == b"+OK\r\n", (cmd, got)
+
+    def items(c, n):
+        return [v for _, v in c.command("LRANGE", n, "0", "-1")[1][1]]
+
+    def listed(c):
+        return sorted(v.decode() for _, v in c.command("CLUSTER", "GETKEYSINSLOT", str(slot), "1000")[1][1])
+
+    def count(c):
+        return parse_int_reply(c.command("CLUSTER", "COUNTKEYSINSLOT", str(slot))[0])
+
+    def move(src, dst, to):
+        ok(dst, "CLUSTER", "SETSLOT", str(slot), "IMPORTING", _cluster2_myid(src))
+        ok(src, "CLUSTER", "SETSLOT", str(slot), "MIGRATING", _cluster2_myid(dst))
+        while keys := [v.decode() for _, v in src.command("CLUSTER", "GETKEYSINSLOT", str(slot), "37")[1][1]]:
+            ok(src, "MIGRATE", "127.0.0.1", str(cports[to]), "", "0", "5000", "KEYS", *keys)
+        for c in (dst, src):
+            ok(c, "CLUSTER", "SETSLOT", str(slot), "NODE", _cluster2_myid(dst))
+
+    try:
+        ok(a, "CLUSTER", "MEET", "127.0.0.1", str(cports[1]), str(bports[1]))
+        ok(a, "CLUSTER", "MEET", "127.0.0.1", str(cports[2]), str(bports[2]))
+        _cluster2_wait_known(conns, ids)
+        ok(a, "CLUSTER", "ADDSLOTSRANGE", "0", "8191")
+        ok(b, "CLUSTER", "ADDSLOTSRANGE", "8192", "16383")
+        _cluster2_wait_state([a, b], "ok")
+        for n in names:
+            a.command("RPUSH", n, *want[n])
+        size = [parse_int_reply(a.command("MEMORY", "USAGE", n)[0]) for n in (names[0], names[-1])]
+        ctx.check("folded", size[0] < size[1], size)
+        ctx.check("index", listed(a) == sorted(names) and count(a) == 300)
+        ok(r, "CLUSTER", "REPLICATE", ids[1])
+        _cluster2_wait(lambda: b"master_link_status:up" in r.command("INFO", "replication")[0], 8, "replica in sync")
+        move(a, b, 1)
+        # One is opened, one goes, and one is new.
+        b.command("LPUSH", names[0], "new")
+        want[names[0]].insert(0, b"new")
+        b.command("LPOP", names[1], "3")
+        del want[names[1]]
+        b.command("RPUSH", f"{tag}more", "x")
+        want[f"{tag}more"] = [b"x"]
+        got = {n: items(b, n) for n in listed(b)}
+        ctx.check("moved", got == want and count(b) == 300 and count(a) == 0 and listed(a) == [], (count(a), count(b)))
+        ok(r, "READONLY")
+        _cluster2_wait(lambda: listed(r) == sorted(want), 8, "replica slot index")
+        ctx.check("replica", {n: items(r, n) for n in listed(r)} == want and count(r) == 300)
+        ok(r, "CLUSTER", "FAILOVER", "TAKEOVER")
+        _cluster2_wait(lambda: _cluster_slot_in(_cluster2_view(a)[ids[2]], slot), 8, "takeover")
+        r.command("RPUSH", names[2], "z")
+        want[names[2]].append(b"z")
+        ctx.check("takeover", {n: items(r, n) for n in listed(r)} == want and count(r) == 300)
+        move(r, a, 0)
+        ctx.check("back", {n: items(a, n) for n in listed(a)} == want and count(a) == 300 and count(r) == 0, (count(a), count(r)))
+    finally:
+        for c in conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
 @test("cluster_replica_migration", checks=("disabled", "barrier", "migrated"), pulse_only=True, timeout=40, alone=True)
 def cluster_replica_migration(ctx):
     cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 6, "crm")
