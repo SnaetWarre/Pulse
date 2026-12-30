@@ -6754,7 +6754,25 @@ def main():
         sys.exit(2)
 
     passed = failed = skipped = 0
-    tests = sorted((t for t in TESTS[shard - 1::shards] if not ns.only or ns.only in t.name), key=lambda t: t.alone)
+    # Split tests by an estimated cost so a shard doesn't get all the long or all the alone tests.
+    # Timeout is a cheap, stable stand-in for how long a test takes; registration order clusters
+    # related tests. Alone tests run one at a time, so spread those first.
+    if shards == 1:
+        chosen = list(TESTS)
+    else:
+        bins = [[] for _ in range(shards)]
+        loads = [0] * shards
+        alone = sorted((t for t in TESTS if t.alone), key=lambda t: (-t.timeout, t.name))
+        for i, t in enumerate(alone):
+            bins[i % shards].append(t)
+            loads[i % shards] += t.timeout * 4
+        rest = sorted((t for t in TESTS if not t.alone), key=lambda t: (-t.timeout, t.name))
+        for t in rest:
+            at = min(range(shards), key=lambda i: (loads[i], len(bins[i]), i))
+            bins[at].append(t)
+            loads[at] += t.timeout
+        chosen = bins[shard - 1]
+    tests = sorted((t for t in chosen if not ns.only or ns.only in t.name), key=lambda t: t.alone)
     results = run_tests([t for t in tests if PULSE_BIN or not t.pulse_only], ns.jobs)
     # A plain kill has to end the servers too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
