@@ -288,6 +288,8 @@ pub struct Session {
     pub multi_writes: bool = false
     /// Whether a queued command may need more memory.
     pub multi_grows: bool = false
+    /// A queued command went over the query limit, so the server closes this client.
+    pub cut_next: bool = false
     pub in_exec: bool = false
     /// It stands for a script of that client. Then `in_exec` is true as well.
     pub script: bool = false

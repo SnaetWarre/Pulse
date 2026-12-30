@@ -301,7 +301,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
                 let io = pulse.tls.Ops.feed_and_pump(mut ctx, r.tls, rx.view_of(), mut r.inbox, room)
                 pulse.tls.Ops.put_rx(mut ctx, r.tls, move rx)
                 let added = r.inbox.len() - before
-                if added > 0 { count_read(mut r, added); r.fresh = true } else { r.session.traffic.reads += 1 }
+                if added > 0 { count_read(mut r, added); if r.inbox.len() > ctx.bounds.query { check_over_query(mut ctx, mut r) } } else { r.session.traffic.reads += 1 }
                 ring.recycle_buf(buf)
                 if pulse.tls.Ops.take_protected(mut ctx, r.tls) {
                     r.outbox.push_str(PROTECTED)
@@ -333,7 +333,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
             }
             ring.copy_buf_into(buf, done.res.to_u32(), mut r.inbox)
             count_read(mut r, done.res.to_u64())
-            r.fresh = true
+            if r.inbox.len() > ctx.bounds.query { check_over_query(mut ctx, mut r) }
         }
         ring.recycle_buf(buf)
     }

@@ -465,19 +465,28 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
         let len = v.len()
-        if len >= pulse.ctx.STREAM_MIN && !ses.in_exec && !ctx.replay && ses.reply_mode == 0
-            && ses.skip_replies == 0 && !ses.tracking && !ctx.clients[ses.slot].tracking.on
-            && !ses.monitor && !ctx.is_subscriber(ses.slot) {
-            let watch = ctx.db.open_stream(p.arg(buf, 1))
-            pulse.resp.bulk_length(mut out, len)
-            ctx.stream = .Some(pulse.ctx.StreamStart { watch, len })
-            return .Stream
+        if len < pulse.ctx.STREAM_MIN {
+            pulse.resp.bulk(mut out, v)
+            return .Continue
         }
-        pulse.resp.bulk(mut out, v)
+        if begin_stream(mut ctx, mut ses, p, buf, len, mut out) { return .Stream }
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
     }
+    if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) { pulse.resp.bulk(mut out, v) }
     .Continue
+}
+
+/// Starts a streamed GET for a large value when the client can take one.
+@cold
+fn begin_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], len: u64, mut out: std.bytes.Bytes) -> bool {
+    if ses.in_exec || ctx.replay || ses.reply_mode != 0 || ses.skip_replies != 0
+        || ses.tracking || ctx.clients[ses.slot].tracking.on || ses.monitor || ctx.is_subscriber(ses.slot) { return false }
+    let watch = ctx.db.open_stream(p.arg(buf, 1))
+    pulse.resp.bulk_length(mut out, len)
+    ctx.stream = .Some(pulse.ctx.StreamStart { watch, len })
+    true
 }
 
 /// SET with its full option set. The plain three-argument form stays one lookup.

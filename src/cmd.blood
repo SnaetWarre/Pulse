@@ -487,6 +487,15 @@ pub fn is_confirmation(p: pulse.resp.Parser, buf: [u8]) -> bool { confirms(resol
 fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, top: u64) -> Option<u64> {
     let argc = p.argc()
     let id = top
+    if ses.multi && ses.traffic.queued > 0u64 && top != pulse.table.C_MULTI && top != pulse.table.C_EXEC
+        && top != pulse.table.C_DISCARD && top != pulse.table.C_WATCH {
+        let adding: u64 = 0
+        for i in 0..argc { adding = adding.saturating_add(p.arg(buf, i).len()) }
+        if ses.traffic.queued.saturating_add(adding) > ctx.bounds.query {
+            ses.cut_next = true
+            return .None
+        }
+    }
     if pulse.table.SUBS[top] != 0 && argc >= 2 {
         let sub = p.arg(buf, 1)
         let .Some(found) = pulse.table.lookup_sub(top, sub) else {
@@ -594,6 +603,8 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
             }
             act = timed(mut ctx, mut ses, p, buf, now, mut out, id)
             shown = confirms(id) && !(id == pulse.table.C_RESET && skipped)
+        } else if ses.cut_next {
+            return .Close
         } else if ses.postponed {
             ses.block_args = copy_args(p, buf)
             return .Continue

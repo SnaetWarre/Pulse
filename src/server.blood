@@ -73,8 +73,6 @@ priv struct Conn {
     /// With `sending`, how many bytes that send holds.
     in_flight: u64 = 0
     session: pulse.ctx.Session = pulse.ctx.Session.new()
-    /// New bytes arrived since the last turn began, so the query buffer limit is checked before parsing.
-    fresh: bool = false
     /// A large SET value is being received straight into its key+value blob.
     capture: bool = false
     capture_ready: bool = false
@@ -550,10 +548,14 @@ priv fn handle_client_impl(
     }
     if readable {
         if c.session.blocked && c.inbox.len() >= lim.input { return false }
-        let .Some(max) = recv_max(c, lim) else {
-            ctx.bounds.cut_query += 1
-            drop_client(mut ctx, mut c)
-            return false
+        let max = lim.recv
+        if c.inbox.len() > pulse.resp.MAX_BUFFER - 1u64 - max {
+            let .Some(capped) = recv_max(c, lim) else {
+                ctx.bounds.cut_query += 1
+                drop_client(mut ctx, mut c)
+                return false
+            }
+            max = capped
         }
         let got = recv_some(mut ctx, mut c, max)
         if c.tls != 0 {
@@ -565,7 +567,7 @@ priv fn handle_client_impl(
         }
         match got {
             .Data => {
-                c.fresh = true
+                if c.inbox.len() > ctx.bounds.query { check_over_query(mut ctx, mut c) }
                 process(mut c, mut ctx, now, lim)
                 if c.closing && close_ready(ctx, c) {
                     return false
@@ -936,9 +938,31 @@ priv fn streams_pumpable(ctx: pulse.ctx.Ctx, conns: Vec<Conn>) -> bool needs { p
     false
 }
 
+/// Closes a client whose newly read bytes push its query buffer over the limit.
+@cold
+priv fn check_over_query(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
+    if c.closing || c.dropped { return }
+    if c.inbox.len().saturating_add(c.session.traffic.queued) <= ctx.bounds.query { return }
+    let avail = c.inbox.len().saturating_sub(c.parser.pos)
+    let pending = if c.capture {
+        c.inbox.len().saturating_sub(c.cap_key_len)
+    } else if c.parser.bulk is .Some(len) {
+        let need = len.saturating_add(2u64)
+        if avail < need { avail } else { need }
+    } else if c.parser.left == 0u64 && c.parser.args.len() == 0u64 && c.parser.bulk is .None {
+        0u64
+    } else {
+        avail
+    }
+    if pending > 0u64 && pending.saturating_add(c.session.traffic.queued) > ctx.bounds.query {
+        cut_query(mut ctx, mut c)
+    }
+}
+
 /// Closes a client that went over its query limit, after sending the replies it already earned.
 priv fn cut_query(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
     ctx.bounds.cut_query += 1
+    c.session.cut_next = false
     c.closing = true
     c.eof = true
     c.paused = false
@@ -955,44 +979,87 @@ priv fn cut_query(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
 
 /// Runs the commands in `inbox`, up to the end of the client's turn.
 priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets, pulse.save.Disk, pulse.tls.Ops } {
+    if c.capture {
+        process_capture(mut c, mut ctx, now, lim)
+        return
+    }
     if !c.yielded { c.turn_from = c.parser.start }
     c.yielded = false
     c.session.traffic.input = c.inbox.len() - c.parser.start
-    c.session.traffic.input_cap = if c.capture { c.inbox.len() } else { c.inbox.cap() }
-    // A read that makes the unparsed tail plus the commands in MULTI exceed the limit closes the
-    // connection without a reply, as Redis does. Bytes parsed into arguments no longer count.
-    let fresh = c.fresh
-    c.fresh = false
-    if fresh && !c.closing && !c.dropped && c.inbox.len().saturating_add(c.session.traffic.queued) > ctx.bounds.query {
-        let avail = c.inbox.len().saturating_sub(c.parser.pos)
-        let pending = if c.capture {
-            c.inbox.len().saturating_sub(c.cap_key_len)
-        } else if c.parser.bulk is .Some(len) {
-            let need = len.saturating_add(2u64)
-            if avail < need { avail } else { need }
-        } else if c.parser.left == 0u64 && c.parser.args.len() == 0u64 && c.parser.bulk is .None {
-            // Between requests the completed commands are processed before this is checked again.
-            0u64
-        } else {
-            avail
-        }
-        if pending > 0u64 && pending.saturating_add(c.session.traffic.queued) > ctx.bounds.query {
-            cut_query(mut ctx, mut c)
-        }
-    }
+    c.session.traffic.input_cap = c.inbox.cap()
     if c.stream_watch >= 0i64 {
         record(mut c, mut ctx, true)
         return
     }
     if !c.closing { run_inbox(mut c, mut ctx, now, lim) }
-    if !c.closing && !c.dropped && c.session.traffic.queued > 0u64 {
-        let asked = if c.paused || c.yielded { 0u64 } else { c.inbox.len().saturating_sub(c.parser.start) }
-        if asked.saturating_add(c.session.traffic.queued) > ctx.bounds.query { cut_query(mut ctx, mut c) }
-    }
+    if c.session.multi { finish_multi_tail(mut ctx, mut c) }
     let wait = unsent(ctx, c)
     if !c.closing && !c.dropped && wait > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, wait) { drop_client(mut ctx, mut c) }
     record(mut c, mut ctx, true)
-    if c.eof && c.stream_watch < 0i64 && !c.paused && !c.yielded { c.closing = true }
+    if c.eof && !c.paused && !c.yielded { c.closing = true }
+}
+
+/// Checks the unread tail of a client in MULTI against the query limit.
+@cold
+priv fn finish_multi_tail(mut ctx: pulse.ctx.Ctx, mut c: Conn) {
+    if c.closing || c.dropped || c.session.traffic.queued == 0u64 { return }
+    let asked = if c.paused || c.yielded { 0u64 } else { c.inbox.len().saturating_sub(c.parser.start) }
+    if asked.saturating_add(c.session.traffic.queued) > ctx.bounds.query { cut_query(mut ctx, mut c) }
+}
+
+/// The end of a turn for a client receiving or applying a captured SET.
+@cold
+priv fn capture_tail(mut c: Conn, mut ctx: pulse.ctx.Ctx, keep_capture: bool) needs { pulse.tls.Ops } {
+    let wait = unsent(ctx, c)
+    if !c.closing && !c.dropped && wait > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, wait) { drop_client(mut ctx, mut c) }
+    if keep_capture { record_capture(mut c, mut ctx, true) } else { record(mut c, mut ctx, true) }
+    if c.eof && !c.paused && !c.yielded { c.closing = true }
+}
+
+/// Handles a client while a large SET is being received or its command is applied.
+@cold
+priv fn process_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets, pulse.save.Disk, pulse.tls.Ops } {
+    if !c.yielded { c.turn_from = c.parser.start }
+    c.yielded = false
+    c.session.traffic.input = c.inbox.len() - c.parser.start
+    c.session.traffic.input_cap = if c.capture { c.inbox.len() } else { c.inbox.cap() }
+    if c.capture {
+        match capture_advance(mut c) {
+            .Pending => {
+                capture_tail(mut c, mut ctx, true)
+                return
+            },
+            .Ready => {},
+            .Bad => {
+                let before = c.outbox.len()
+                pulse.resp.error(mut c.outbox, "ERR Protocol error: expected CRLF after bulk")
+                pulse.stats.note_error(mut ctx, c.outbox.view_of()[before..c.outbox.len()])
+                c.closing = true
+                capture_tail(mut c, mut ctx, true)
+                return
+            },
+        }
+    }
+    ctx.actor = c.session.id
+    if c.capture_ready {
+        let plain0 = pulse.cmd.is_plain(ctx, c.session)
+        let run0 = pulse.stats.begin()
+        let out_before = c.outbox.len()
+        ctx.db.adopt_begin()
+        ctx.capture_journal = true
+        let act0 = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain0, mut run0)
+        ctx.capture_journal = false
+        let adopted = ctx.db.adopt_done()
+        finish_capture(mut c, mut ctx, adopted, out_before)
+        run0.total += 1
+        pulse.stats.end(mut ctx, mut run0)
+        count_commands(mut ctx, mut c.session, run0.total)
+        if ctx.io_failed { capture_tail(mut c, mut ctx, false); return }
+        if act0 is .Close { c.closing = true; capture_tail(mut c, mut ctx, false); return }
+        if ctx.db.news { c.yielded = true; capture_tail(mut c, mut ctx, false); return }
+    }
+    run_inbox(mut c, mut ctx, now, lim)
+    capture_tail(mut c, mut ctx, false)
 }
 
 priv fn count_read(mut c: Conn, n: u64) {
@@ -1012,50 +1079,63 @@ priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, reque
 /// Tells the registry of clients what this one is like now.
 @inline(never)
 priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) needs { pulse.tls.Ops } {
+    if c.stream_watch >= 0i64 {
+        record_stream(mut c, mut ctx, active)
+        return
+    }
     c.session.traffic.input = c.inbox.len() - c.parser.start
-    c.session.traffic.input_cap = if c.capture { c.inbox.len() } else { c.inbox.cap() }
+    c.session.traffic.input_cap = c.inbox.cap()
     let wait = unsent(ctx, c)
-    let stream_left = if c.stream_watch >= 0i64 && c.stream_off < c.stream_len { c.stream_len - c.stream_off } else { 0u64 }
+    c.session.traffic.output = if c.paused || c.write_wanted || c.sending || wait > 0 || c.in_flight > 0 { wait + c.in_flight } else { 0 }
+    let tls_mem = if c.tls != 0 { pulse.tls.Ops.memory(ctx, c.tls) } else { 0 }
+    c.session.traffic.output_cap = c.outbox.cap() + tls_mem
+    ctx.note(c.session, active)
+}
+
+/// Records a client whose large GET reply is still being sent.
+@cold
+priv fn record_stream(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) needs { pulse.tls.Ops } {
+    c.session.traffic.input = c.inbox.len() - c.parser.start
+    c.session.traffic.input_cap = c.inbox.cap()
+    let wait = unsent(ctx, c)
+    let stream_left = if c.stream_off < c.stream_len { c.stream_len - c.stream_off } else { 0u64 }
     c.session.traffic.output = if c.paused || c.write_wanted || c.sending || wait > 0 || c.in_flight > 0 || stream_left > 0 { wait + c.in_flight + stream_left } else { 0 }
     let tls_mem = if c.tls != 0 { pulse.tls.Ops.memory(ctx, c.tls) } else { 0 }
     c.session.traffic.output_cap = c.outbox.cap() + tls_mem
     ctx.note(c.session, active)
 }
 
+/// Records a client that holds a captured input buffer.
+@cold
+priv fn record_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) needs { pulse.tls.Ops } {
+    c.session.traffic.input = c.inbox.len() - c.parser.start
+    c.session.traffic.input_cap = c.inbox.len()
+    let wait = unsent(ctx, c)
+    c.session.traffic.output = if c.paused || c.write_wanted || c.sending || wait > 0 || c.in_flight > 0 { wait + c.in_flight } else { 0 }
+    let tls_mem = if c.tls != 0 { pulse.tls.Ops.memory(ctx, c.tls) } else { 0 }
+    c.session.traffic.output_cap = c.outbox.cap() + tls_mem
+    ctx.note(c.session, active)
+}
+
+/// Starts capture when an incomplete SET has a large value on the way.
+@cold
+priv fn maybe_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, plain: bool) {
+    if !plain || c.session.multi { return }
+    let p = c.parser
+    if p.left == 1u64 && p.args.len() == 2u64 && p.bulk is .Some(vlen)
+        && vlen >= CAPTURE_MIN && vlen < pulse.resp.MAX_BUFFER && !ctx.db.over() {
+        let buf = c.inbox.view_of()
+        let have = buf.len() - p.pos
+        if pulse.cmd.name_is(p.arg(buf, 0), "SET") && have > 0u64 && have < vlen {
+            let _ = begin_capture(mut c, vlen)
+        }
+    }
+}
+
 @inline(never)
 priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs, pulse.ears.Sockets, pulse.save.Disk, pulse.tls.Ops } {
     if c.session.blocked { return }
-    if c.capture {
-        match capture_advance(mut c) {
-            .Pending => return,
-            .Ready => {},
-            .Bad => {
-                let before = c.outbox.len()
-                pulse.resp.error(mut c.outbox, "ERR Protocol error: expected CRLF after bulk")
-                pulse.stats.note_error(mut ctx, c.outbox.view_of()[before..c.outbox.len()])
-                c.closing = true
-                return
-            },
-        }
-    }
     ctx.actor = c.session.id
-    if c.capture_ready {
-        let plain0 = pulse.cmd.is_plain(ctx, c.session)
-        let run0 = pulse.stats.begin()
-        let out_before = c.outbox.len()
-        ctx.db.adopt_begin()
-        ctx.capture_journal = true
-        let act0 = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain0, mut run0)
-        ctx.capture_journal = false
-        let adopted = ctx.db.adopt_done()
-        finish_capture(mut c, mut ctx, adopted, out_before)
-        run0.total += 1
-        pulse.stats.end(mut ctx, mut run0)
-        count_commands(mut ctx, mut c.session, run0.total)
-        if ctx.io_failed { return }
-        if act0 is .Close { c.closing = true; return }
-        if ctx.db.news { c.yielded = true; return }
-    }
     let from = c.turn_from
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
@@ -1074,35 +1154,10 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
         if step is .Quoted { step = c.parser.unquote(mut c.inbox.slice_mut(0, c.inbox.len())) }
         match step {
             .Need | .Quoted => {
-                if step is .Need && plain && !c.session.multi {
-                    let p = c.parser
-                    if p.left == 1u64 && p.args.len() == 2u64 && p.bulk is .Some(vlen)
-                        && vlen >= CAPTURE_MIN && vlen < pulse.resp.MAX_BUFFER && !ctx.db.over() {
-                        let buf = c.inbox.view_of()
-                        let have = buf.len() - p.pos
-                        if pulse.cmd.name_is(p.arg(buf, 0), "SET") && have > 0u64 && have < vlen {
-                            let _ = begin_capture(mut c, vlen)
-                        }
-                    }
-                }
+                if step is .Need { maybe_capture(mut c, mut ctx, plain) }
                 break
             },
             .Ready => {
-                if c.session.multi && c.session.traffic.queued > 0u64 {
-                    let top = c.parser.command(c.inbox.view_of())
-                    let immediate = if top is .Some(id) {
-                        id == pulse.table.C_MULTI || id == pulse.table.C_EXEC || id == pulse.table.C_DISCARD || id == pulse.table.C_WATCH
-                    } else { false }
-                    if !immediate {
-                        let buf = c.inbox.view_of()
-                        let adding: u64 = 0
-                        for i in 0..c.parser.argc() { adding = adding.saturating_add(c.parser.arg(buf, i).len()) }
-                        if c.session.traffic.queued.saturating_add(adding) > ctx.bounds.query {
-                            cut_query(mut ctx, mut c)
-                            break
-                        }
-                    }
-                }
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
                 c.parser.finish()
                 run.total += 1
@@ -1110,7 +1165,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
                 match action {
                     .Continue => {},
                     .Close => {
-                        c.closing = true
+                        if c.session.cut_next { cut_query(mut ctx, mut c) } else { c.closing = true }
                         break
                     },
                     .Stream => {
@@ -1165,7 +1220,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) ne
             c.inbox.consume(gone)
         }
     }
-    if !c.capture && c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
+    if c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
         let rest = std.bytes.Bytes.with_capacity(c.inbox.len())
         rest.push_bytes(c.inbox.view_of())
         c.inbox = move rest

@@ -1359,13 +1359,36 @@ pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     if expire_ms != 0 || db.entries[i].expire_ms != 0 { note_expiry(mut db, i, expire_ms) }
     db.entries[i].flags &= KEY_NO_EVICT
     if db.entries[i].kind != .Str { replace_collection(mut db, i, k.len()) }
-    if db.views.len() > 0 { let _ = protect_move(mut db, i) }
     let cap = db.entries[i].blob.cap()
     let was = db.entries[i].blob.len()
-    if cap > 64 && cap / 4 > k.len() + v.len() {
-        // Give back the memory of a much longer value.
-        db.entries[i].blob = join(k, v)
+    if cap > 64 {
+        // Only a value large enough to have a reader can be pinned.
+        if cap >= 1_048_576u64 && db.views.len() > 0 {
+            set_pinned(mut db, i, k, v)
+            return
+        }
+        if cap / 4 > k.len() + v.len() {
+            // Give back the memory of a much longer value.
+            db.entries[i].blob = join(k, v)
+        } else {
+            db.entries[i].blob.truncate(k.len())
+            db.entries[i].blob.push_bytes(v)
+        }
     } else {
+        db.entries[i].blob.truncate(k.len())
+        db.entries[i].blob.push_bytes(v)
+    }
+    resized(mut db, i, cap, was)
+    touch(mut db, i)
+}
+
+/// Replaces a large value whose old bytes a reader is still sending.
+@cold
+priv fn set_pinned(mut db: Db, i: u64, k: [u8], v: [u8]) {
+    let _ = protect_move(mut db, i)
+    let cap = db.entries[i].blob.cap()
+    let was = db.entries[i].blob.len()
+    if cap / 4 > k.len() + v.len() { db.entries[i].blob = join(k, v) } else {
         db.entries[i].blob.truncate(k.len())
         db.entries[i].blob.push_bytes(v)
     }
