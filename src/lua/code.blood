@@ -1,0 +1,934 @@
+/// Turns the tree of one function into instructions.
+///
+/// A register is a slot in the window of the running function. Variables have fixed ones and
+/// everything above them is temporary. A variable that a closure captured lives in a cell on the
+/// heap, and its register holds the cell.
+namespace pulse.lua
+
+@derive(Copy, Eq)
+pub enum Op {
+    /// R[a] = R[b]
+    Move,
+    /// R[a] = K[x]
+    LoadK,
+    /// R[a] to R[a + b - 1] = nil
+    LoadNil,
+    /// R[a] = b != 0
+    LoadBool,
+    /// R[a] = captured variable b
+    GetUp,
+    /// captured variable a = R[b]
+    SetUp,
+    /// R[a] = a new cell with R[a]
+    NewCell,
+    /// R[a] = what is in the cell R[b]
+    GetCell,
+    /// the cell R[a] gets R[b]
+    SetCell,
+    /// R[a] = global K[x]
+    GetGlobal,
+    /// global K[x] = R[a]
+    SetGlobal,
+    /// R[a] = R[b][R[c]]
+    GetTable,
+    /// R[a] = R[b][K[x]], where K[x] is a string
+    GetField,
+    /// R[a][R[b]] = R[c]
+    SetTable,
+    /// R[a][K[x]] = R[b]
+    SetField,
+    /// R[a] = {} with room for x values and 2^b fields
+    NewTable,
+    /// R[a + 1] = R[b], R[a] = R[b][K[x]]
+    Method,
+    /// R[a] = R[b] op R[c]
+    Add, Sub, Mul, Div, Mod, Pow,
+    /// R[a] = R[b] op K[x]
+    AddK, SubK, MulK, DivK, ModK, PowK,
+    /// R[a] = op R[b]
+    Neg, Not, Len,
+    /// R[a] = R[b] .. to .. R[b + c - 1]
+    Concat,
+    /// go to x
+    Jump,
+    /// like Jump, for the end of a loop
+    Loop,
+    /// if truth of R[a] == c, go to x
+    Test,
+    /// if (R[a] op R[b]) == c, go to x
+    Eq, Lt, Le,
+    /// if (R[a] op K[b]) == c, go to x
+    EqK, LtK, LeK, GtK, GeK,
+    /// Call R[a] with b - 1 arguments after it, or all up to the top if b is 0. The results go to
+    /// R[a] and up: c - 1 of them, or all if c is 0.
+    Call,
+    /// return R[a](..)
+    TailCall,
+    /// return b - 1 values from R[a], or all up to the top if b is 0
+    Return,
+    /// Checks R[a] to R[a + 2] (start, limit, step), sets R[a + 3], or goes to x if there is nothing to do.
+    ForPrep,
+    /// R[a] += R[a + 2], and back to x if that is not past R[a + 1]
+    ForLoop,
+    /// R[a + 3].. = the c results of R[a](R[a + 1], R[a + 2])
+    ForCall,
+    /// if R[a + 3] is not nil, R[a + 2] = R[a + 3] and back to x
+    ForNext,
+    /// Puts b values (all up to the top if b is 0) from R[a + 1] into the table R[a], from index x.
+    SetList,
+    /// R[a] = closure of prototype x
+    Closure,
+    /// R[a].. = b - 1 of the extra arguments, or all if b is 0
+    Varargs
+}
+
+@derive(Copy)
+pub struct Instr { pub op: Op, pub a: u8 = 0, pub b: u8 = 0, pub c: u8 = 0, pub x: u32 = 0 }
+
+@derive(Copy, Eq)
+pub enum Named { Local, Global, Up, Field, Method }
+
+/// How the source calls an operand, for messages.
+@derive(Copy)
+pub struct Hint {
+    pub pc: u32
+    /// The register of the operand.
+    pub reg: u8
+    pub kind: Named
+    /// `NONE` for a key that is not a constant string.
+    pub name: u32
+}
+
+pub struct Proto {
+    pub code: Vec<Instr>
+    pub consts: Vec<Value>
+    pub lines: Vec<u32>
+    pub protos: Vec<u32>
+    pub ups: Vec<UpDesc>
+    pub hints: Vec<Hint>
+    pub source: u32
+    /// See `Lexer.chunk`.
+    pub chunk: u32
+    pub params: u8
+    pub vararg: bool
+    pub regs: u8
+    pub mark: Mark
+}
+
+pub struct Protos {
+    pub at: Vec<Proto>
+    free: Vec<u32>
+}
+
+pub fn Protos.new() -> Protos { Protos { at: [blank_proto()], free: [] } }
+
+fn blank_proto() -> Proto {
+    Proto {
+        code: [], consts: [], lines: [], protos: [], ups: [], hints: [],
+        source: NONE, chunk: NONE, params: 0, vararg: false, regs: 0, mark: .Free,
+    }
+}
+
+fn Protos.add(mut ps: Protos, move p: Proto) -> u32 {
+    if ps.free.len() > 0 {
+        let id = ps.free.pop() ?? NONE
+        ps.at[id.to_u64()] = move p
+        return id
+    }
+    ps.at.push(move p)
+    (ps.at.len() - 1).to_u32()
+}
+
+pub fn Proto.cost(p: Proto) -> u64 {
+    200 + p.code.cap() * 8 + p.consts.cap() * 16 + p.lines.cap() * 4 + p.protos.cap() * 4 + p.ups.cap() * 12 + p.hints.cap() * 16
+}
+
+/// Frees the prototypes that no function uses. Returns the bytes of the rest.
+pub fn Protos.sweep(mut ps: Protos) -> u64 {
+    let used: u64 = 0
+    for i in 1..ps.at.len() {
+        match ps.at[i].mark {
+            .Black => {
+                ps.at[i].mark = .White
+                used += ps.at[i].cost()
+            },
+            .White => {
+                ps.at[i] = blank_proto()
+                ps.free.push(i.to_u32())
+            },
+            .Free => {},
+        }
+    }
+    used
+}
+
+/// The function that is being written.
+struct Gen {
+    code: Vec<Instr>
+    lines: Vec<u32>
+    consts: Vec<Value>
+    hints: Vec<Hint>
+    /// The register of each variable.
+    regs: Vec<u8>
+    free: u32
+    /// Registers below this hold variables.
+    fixed: u32
+    top: u32
+    line: u32
+    /// The jumps out of each loop around the current statement.
+    breaks: Vec<Vec<u32>>
+    /// Finds number and string constants.
+    known: u32
+}
+
+const MAX_REGS: u32 = 250
+/// How many values a table constructor collects before it stores them.
+const BATCH: u32 = 50
+
+fn Parser.generate(p: Parser, mut h: Heap, mut protos: Protos, body: u32) -> u32 fails { Raise } {
+    let f = p.funcs[p.funcs.len() - 1]
+    let g = Gen {
+        code: [], lines: [], consts: [], hints: [], regs: std.Vec.filled(f.vars.len(), 0u8),
+        free: 0, fixed: 0, top: 2, line: f.line, breaks: [], known: h.table(0, 0)?,
+    }
+    for v in 0..f.params { g.bind(p, mut h, v)? }
+    g.block(p, mut h, body)?
+    g.line = p.lx.line
+    g.emit(Instr { op: .Return, b: 1 })
+    // The functions in this one were written before the registers of this one were known.
+    for id in f.protos {
+        for j in 0..protos.at[id.to_u64()].ups.len() {
+            let u = protos.at[id.to_u64()].ups[j]
+            if u.local { protos.at[id.to_u64()].ups[j].index = g.regs[u.index.to_u64()].to_u32() }
+        }
+    }
+    let proto = Proto {
+        code: tight(g.code), consts: tight(g.consts), lines: tight(g.lines), protos: f.protos.clone(), ups: f.ups.clone(),
+        hints: tight(g.hints), source: p.lx.source, chunk: p.lx.chunk, params: f.params.to_u8(), vararg: f.vararg, regs: g.top.to_u8(),
+        mark: .White,
+    }
+    let cost = proto.cost()
+    h.reserve(cost)?
+    h.used += cost
+    protos.add(move proto)
+}
+
+fn tight<T: std.Copy>(v: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(v.len())
+    out.append_copy(v)
+    out
+}
+
+fn Gen.emit(mut g: Gen, i: Instr) {
+    g.code.push(i)
+    g.lines.push(g.line)
+}
+
+/// Like `emit`, and returns where it is, to set the target of a jump later.
+fn Gen.put(mut g: Gen, i: Instr) -> u32 {
+    g.emit(i)
+    g.here() - 1
+}
+
+fn Gen.here(g: Gen) -> u32 { g.code.len().to_u32() }
+
+fn Gen.patch(mut g: Gen, jumps: Vec<u32>, to: u32) { for j in jumps { g.code[j.to_u64()].x = to } }
+
+/// Takes `n` registers and returns the first.
+fn Gen.alloc(mut g: Gen, p: Parser, mut h: Heap, n: u32) -> u32 fails { Raise } {
+    let r = g.free
+    g.free += n
+    if g.free > MAX_REGS {
+        let msg = "function or expression too complex"
+        let lx = Lexer { at: 0, line: g.line, source: p.lx.source, chunk: p.lx.chunk, lexeme: [] }
+        fail lx.fail(mut h, msg, "")
+    }
+    g.top = std.num.max(g.top, g.free + 1)
+    r
+}
+
+fn Gen.constant(mut g: Gen, mut h: Heap, v: Value) -> u32 fails { Raise } {
+    if h.get(g.known, v) is .Num(i) { return i.to_u32() }
+    g.consts.push(v)
+    let i = (g.consts.len() - 1).to_u32()
+    h.set(g.known, v, .Num(i.to_f64()))?
+    i
+}
+
+/// Gives a variable the next register. Its value is there already.
+fn Gen.bind(mut g: Gen, p: Parser, mut h: Heap, var: u32) fails { Raise } {
+    let r = g.fixed
+    g.fixed += 1
+    if g.free < g.fixed { let _ = g.alloc(p, mut h, g.fixed - g.free)? }
+    g.regs[var.to_u64()] = r.to_u8()
+    if p.captured(var) { g.emit(Instr { op: .NewCell, a: r.to_u8() }) }
+}
+
+fn Parser.captured(p: Parser, var: u32) -> bool { p.funcs[p.funcs.len() - 1].vars[var.to_u64()].captured }
+
+/// Remembers how the source calls the operand in `reg` of the next instruction.
+fn Gen.hint(mut g: Gen, p: Parser, e: u32, reg: u32) {
+    let x = p.exprs[e.to_u64()]
+    let kind: Named = .Local
+    let name = x.a
+    match x.kind {
+        .Local => name = p.funcs[p.funcs.len() - 1].vars[x.a.to_u64()].name,
+        .Up => {
+            kind = .Up
+            name = p.funcs[p.funcs.len() - 1].ups[x.a.to_u64()].name
+        },
+        .Global => kind = .Global,
+        .Index => {
+            kind = .Field
+            let k = p.exprs[x.b.to_u64()]
+            name = if k.kind == .Str { k.a } else { NONE }
+        },
+        _ => return,
+    }
+    g.hints.push(Hint { pc: g.here(), reg: reg.to_u8(), kind, name })
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+fn is_multi(k: Ex) -> bool { k == .Call || k == .Method || k == .Dots }
+
+fn is_compare(k: Ex) -> bool { k == .Eq || k == .Ne || k == .Lt || k == .Le || k == .Gt || k == .Ge }
+
+/// The instruction for an arithmetic operator with a register on the right.
+fn arith_op(k: Ex) -> Op {
+    match k { .Add => .Add, .Sub => .Sub, .Mul => .Mul, .Div => .Div, .Mod => .Mod, _ => .Pow }
+}
+
+fn arith_op_k(k: Ex) -> Op {
+    match k { .Add => .AddK, .Sub => .SubK, .Mul => .MulK, .Div => .DivK, .Mod => .ModK, _ => .PowK }
+}
+
+fn is_arith(k: Ex) -> bool { k == .Add || k == .Sub || k == .Mul || k == .Div || k == .Mod || k == .Pow }
+
+/// The register that has the value of `e`: the one of a variable, or a new one.
+fn Gen.any(mut g: Gen, p: Parser, mut h: Heap, e: u32) -> u32 fails { Raise } {
+    let x = p.exprs[e.to_u64()]
+    if x.kind == .Local && !p.captured(x.a) { return g.regs[x.a.to_u64()].to_u32() }
+    let r = g.alloc(p, mut h, 1)?
+    g.to(p, mut h, e, r)?
+    r
+}
+
+/// Puts one value in a new register at the top.
+fn Gen.push(mut g: Gen, p: Parser, mut h: Heap, e: u32) -> u32 fails { Raise } {
+    let r = g.alloc(p, mut h, 1)?
+    g.to(p, mut h, e, r)?
+    r
+}
+
+/// Puts the value of `e` in register `dst`. It may write `dst` before it has read everything, so
+/// `dst` can only be a variable that `e` does not use.
+fn Gen.to(mut g: Gen, p: Parser, mut h: Heap, e: u32, dst: u32) fails { Raise } {
+    let x = p.exprs[e.to_u64()]
+    let d = dst.to_u8()
+    g.line = x.line
+    match x.kind {
+        .Nil => { g.emit(Instr { op: .LoadNil, a: d, b: 1 }) },
+        .True => { g.emit(Instr { op: .LoadBool, a: d, b: 1 }) },
+        .False => { g.emit(Instr { op: .LoadBool, a: d, b: 0 }) },
+        .Num => {
+            let k = g.constant(mut h, .Num(p.nums[x.a.to_u64()]))?
+            g.emit(Instr { op: .LoadK, a: d, x: k })
+        },
+        .Str => {
+            let k = g.constant(mut h, .Str(x.a))?
+            g.emit(Instr { op: .LoadK, a: d, x: k })
+        },
+        .Func => { g.emit(Instr { op: .Closure, a: d, x: x.a }) },
+        .Local => {
+            let r = g.regs[x.a.to_u64()]
+            if p.captured(x.a) { g.emit(Instr { op: .GetCell, a: d, b: r }) }
+            else if r != d { g.emit(Instr { op: .Move, a: d, b: r }) }
+        },
+        .Up => { g.emit(Instr { op: .GetUp, a: d, b: x.a.to_u8() }) },
+        .Global => {
+            let k = g.constant(mut h, .Str(x.a))?
+            g.emit(Instr { op: .GetGlobal, a: d, x: k })
+        },
+        .Dots => { g.emit(Instr { op: .Varargs, a: d, b: 2 }) },
+        .Paren => g.to(p, mut h, x.a, dst)?,
+        .Index | .Call | .Method => g.suffixes(p, mut h, e, dst)?,
+        .Not | .Neg | .Len => {
+            let save = g.free
+            let r = g.any(p, mut h, x.a)?
+            g.line = x.line
+            if x.kind != .Not { g.hint(p, x.a, r) }
+            g.emit(Instr { op: match x.kind { .Not => .Not, .Neg => .Neg, _ => .Len }, a: d, b: r.to_u8() })
+            g.free = save
+        },
+        .Table => g.table(p, mut h, x, dst)?,
+        .And | .Or => {
+            let parts = p.spine(e, x.kind)
+            let ends: Vec<u32> = []
+            let last = parts.len() - 1
+            for i in 0..last {
+                g.to(p, mut h, parts[i], dst)?
+                ends.push(g.put(Instr { op: .Test, a: d, c: if x.kind == .Or { 1 } else { 0 } }))
+            }
+            g.to(p, mut h, parts[last], dst)?
+            g.patch(ends, g.here())
+        },
+        .Concat => {
+            let save = g.free
+            let first = g.free
+            let count: u32 = 0
+            let at = e
+            loop {
+                let n = p.exprs[at.to_u64()]
+                let part = if n.kind == .Concat { n.a } else { at }
+                let _ = g.push(p, mut h, part)?
+                count += 1
+                if n.kind != .Concat { break }
+                at = n.b
+            }
+            g.line = x.line
+            // The names of the operands, now that all code for them is written.
+            at = e
+            let r = first
+            loop {
+                let n = p.exprs[at.to_u64()]
+                g.hint(p, if n.kind == .Concat { n.a } else { at }, r)
+                r += 1
+                if n.kind != .Concat { break }
+                at = n.b
+            }
+            g.emit(Instr { op: .Concat, a: d, b: first.to_u8(), c: count.to_u8() })
+            g.free = save
+        },
+        _ => g.operators(p, mut h, e, dst)?,
+    }
+}
+
+/// The operands of a chain like `a or b or c`, from left to right.
+fn Parser.spine(p: Parser, e: u32, kind: Ex) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = e
+    while p.exprs[at.to_u64()].kind == kind {
+        out.push(p.exprs[at.to_u64()].b)
+        at = p.exprs[at.to_u64()].a
+    }
+    out.push(at)
+    out.reverse()
+    out
+}
+
+/// Arithmetic and comparisons. A long chain like `1 + a + b` leans to the left, so this walks down
+/// it in a loop instead of calling itself.
+fn Gen.operators(mut g: Gen, p: Parser, mut h: Heap, e: u32, dst: u32) fails { Raise } {
+    let chain: Vec<u32> = []
+    let at = e
+    while is_arith(p.exprs[at.to_u64()].kind) || is_compare(p.exprs[at.to_u64()].kind) {
+        chain.push(at)
+        at = p.exprs[at.to_u64()].a
+    }
+    let save = g.free
+    let left = g.any(p, mut h, at)?
+    let i = chain.len()
+    let keep = g.free
+    while i > 0 {
+        i -= 1
+        let id = chain[i]
+        let x = p.exprs[id.to_u64()]
+        let out = dst
+        if i > 0 {
+            // Intermediate results share one register, above the left operand if that is a variable.
+            if left < save { keep = save + 1 }
+            out = if left < save { save } else { left }
+            if g.free < save + 1 { let _ = g.alloc(p, mut h, save + 1 - g.free)? }
+        }
+        if is_compare(x.kind) {
+            let yes: Vec<u32> = []
+            g.compare(p, mut h, x, left, true, mut yes)?
+            g.emit(Instr { op: .LoadBool, a: out.to_u8(), b: 0 })
+            let skip = g.put(Instr { op: .Jump })
+            g.patch(yes, g.here())
+            g.emit(Instr { op: .LoadBool, a: out.to_u8(), b: 1 })
+            g.code[skip.to_u64()].x = g.here()
+        } else if p.exprs[x.b.to_u64()].kind == .Num {
+            let k = g.constant(mut h, .Num(p.nums[p.exprs[x.b.to_u64()].a.to_u64()]))?
+            g.line = x.line
+            g.hint(p, x.a, left)
+            g.emit(Instr { op: arith_op_k(x.kind), a: out.to_u8(), b: left.to_u8(), x: k })
+        } else {
+            let right = g.any(p, mut h, x.b)?
+            g.line = x.line
+            g.hint(p, x.a, left)
+            g.hint(p, x.b, right)
+            g.emit(Instr { op: arith_op(x.kind), a: out.to_u8(), b: left.to_u8(), c: right.to_u8() })
+        }
+        left = out
+        g.free = keep
+    }
+    g.free = save
+}
+
+/// Emits a comparison that jumps when its result is `want`. The left side is in `left`.
+fn Gen.compare(mut g: Gen, p: Parser, mut h: Heap, x: Expr, left: u32, want: bool, mut jumps: Vec<u32>) fails { Raise } {
+    let save = g.free
+    let r = p.exprs[x.b.to_u64()]
+    let l = left.to_u8()
+    let c: u8 = if want { 1 } else { 0 }
+    if r.kind == .Num || (r.kind == .Str && (x.kind == .Eq || x.kind == .Ne)) {
+        let k = g.constant(mut h, if r.kind == .Num { .Num(p.nums[r.a.to_u64()]) } else { .Str(r.a) })?
+        if k < 256 {
+            g.line = x.line
+            let op: Op = match x.kind { .Lt => .LtK, .Le => .LeK, .Gt => .GtK, .Ge => .GeK, _ => .EqK }
+            jumps.push(g.put(Instr { op, a: l, b: k.to_u8(), c: if x.kind == .Ne { 1 - c } else { c } }))
+            return
+        }
+    }
+    let right = g.any(p, mut h, x.b)?.to_u8()
+    g.line = x.line
+    jumps.push(g.put(match x.kind {
+        .Eq => Instr { op: .Eq, a: l, b: right, c },
+        .Ne => Instr { op: .Eq, a: l, b: right, c: 1 - c },
+        .Lt => Instr { op: .Lt, a: l, b: right, c },
+        .Le => Instr { op: .Le, a: l, b: right, c },
+        .Gt => Instr { op: .Lt, a: right, b: l, c },
+        _ => Instr { op: .Le, a: right, b: l, c },
+    }))
+    g.free = save
+}
+
+/// Jumps when the truth of `e` is `want`, else goes on with the next instruction.
+fn Gen.branch(mut g: Gen, p: Parser, mut h: Heap, e: u32, want: bool, mut jumps: Vec<u32>) fails { Raise } {
+    let x = p.exprs[e.to_u64()]
+    g.line = x.line
+    match x.kind {
+        .Not => g.branch(p, mut h, x.a, !want, mut jumps)?,
+        .Paren => g.branch(p, mut h, x.a, want, mut jumps)?,
+        .True | .Num | .Str => if want { jumps.push(g.put(Instr { op: .Jump })) },
+        .Nil | .False => if !want { jumps.push(g.put(Instr { op: .Jump })) },
+        .And | .Or => {
+            let parts = p.spine(e, x.kind)
+            let last = parts.len() - 1
+            // `and` is settled by the first false part, `or` by the first true one.
+            let settles = x.kind == .Or
+            let skip: Vec<u32> = []
+            for i in 0..last {
+                if settles == want { g.branch(p, mut h, parts[i], settles, mut jumps)? }
+                else { g.branch(p, mut h, parts[i], settles, mut skip)? }
+            }
+            g.branch(p, mut h, parts[last], want, mut jumps)?
+            g.patch(skip, g.here())
+        },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let save = g.free
+            let left = g.any(p, mut h, x.a)?
+            g.compare(p, mut h, x, left, want, mut jumps)?
+            g.free = save
+        },
+        _ => {
+            let save = g.free
+            let r = g.any(p, mut h, e)?
+            jumps.push(g.put(Instr { op: .Test, a: r.to_u8(), c: if want { 1 } else { 0 } }))
+            g.free = save
+        },
+    }
+}
+
+/// Field reads and calls: `a.b(c).d`. Also a chain that leans to the left.
+fn Gen.suffixes(mut g: Gen, p: Parser, mut h: Heap, e: u32, dst: u32) fails { Raise } {
+    let r = g.chain(p, mut h, e, dst, 2)?
+    if r != dst { g.emit(Instr { op: .Move, a: dst.to_u8(), b: r.to_u8() }) }
+}
+
+/// Runs a chain and returns the register of its value. When it ends in a call, `results` is one
+/// more than how many it should leave there, or 0 for all.
+fn Gen.chain(mut g: Gen, p: Parser, mut h: Heap, e: u32, dst: u32, results: u32) -> u32 fails { Raise } {
+    let links: Vec<u32> = []
+    let at = e
+    loop {
+        let k = p.exprs[at.to_u64()].kind
+        if k != .Index && k != .Call && k != .Method { break }
+        links.push(at)
+        at = p.exprs[at.to_u64()].a
+    }
+    let save = g.free
+    // The value so far, and whether it is in the temporary register `base`.
+    let base = if dst + 1 == save && dst >= g.fixed { dst } else { save }
+    let cur: u32 = 0
+    let first = p.exprs[at.to_u64()]
+    if first.kind == .Local && !p.captured(first.a) && p.exprs[links[links.len() - 1].to_u64()].kind != .Call {
+        cur = g.regs[first.a.to_u64()].to_u32()
+    } else {
+        g.free = base
+        cur = g.push(p, mut h, at)?
+    }
+    let i = links.len()
+    while i > 0 {
+        i -= 1
+        let x = p.exprs[links[i].to_u64()]
+        let want = if i == 0 { results } else { 2 }
+        g.free = std.num.max(save, base)
+        if cur == base { g.free = std.num.max(g.free, base + 1) }
+        if x.kind == .Index {
+            let out = if i == 0 { dst } else { base }
+            let k = p.exprs[x.b.to_u64()]
+            if k.kind == .Str {
+                let c = g.constant(mut h, .Str(k.a))?
+                g.line = x.line
+                g.hint(p, x.a, cur)
+                g.emit(Instr { op: .GetField, a: out.to_u8(), b: cur.to_u8(), x: c })
+            } else {
+                let key = g.any(p, mut h, x.b)?
+                g.line = x.line
+                g.hint(p, x.a, cur)
+                g.emit(Instr { op: .GetTable, a: out.to_u8(), b: cur.to_u8(), c: key.to_u8() })
+            }
+            if out == base && g.free < base + 1 { let _ = g.alloc(p, mut h, base + 1 - g.free)? }
+            cur = out
+            continue
+        }
+        let args = x.b
+        if x.kind == .Method {
+            let c = g.constant(mut h, .Str(p.lists[x.b.to_u64()]))?
+            args += 1
+            g.free = base
+            let _ = g.alloc(p, mut h, 2)?
+            g.line = x.line
+            g.hint(p, x.a, cur)
+            g.emit(Instr { op: .Method, a: base.to_u8(), b: cur.to_u8(), x: c })
+        } else {
+            g.free = base + 1
+        }
+        let open = g.values(p, mut h, args, x.c, NO_KEY)?
+        let n = if open { 0 } else { g.free - base }
+        g.line = x.line
+        if x.kind == .Method {
+            g.hints.push(Hint { pc: g.here(), reg: base.to_u8(), kind: .Method, name: p.lists[x.b.to_u64()] })
+        } else { g.hint(p, x.a, base) }
+        g.emit(Instr { op: .Call, a: base.to_u8(), b: n.to_u8(), c: want.to_u8() })
+        g.free = base
+        if want > 2 { let _ = g.alloc(p, mut h, want - 1)? } else { let _ = g.alloc(p, mut h, 1)? }
+        cur = base
+    }
+    g.free = save
+    cur
+}
+
+/// Puts expressions in new registers. `want` is how many values there should be, or `NO_KEY` for
+/// all there are. True if the last expression left an open number of values.
+fn Gen.values(mut g: Gen, p: Parser, mut h: Heap, from: u32, count: u32, want: u32) -> bool fails { Raise } {
+    for i in 0..count {
+        let e = p.lists[(from + i).to_u64()]
+        let x = p.exprs[e.to_u64()]
+        if i + 1 == count && is_multi(x.kind) && (want == NO_KEY || want > count) {
+            let n = if want == NO_KEY { 0 } else { want - i + 1 }
+            let r = g.free
+            if x.kind == .Dots {
+                g.line = x.line
+                g.emit(Instr { op: .Varargs, a: r.to_u8(), b: n.to_u8() })
+            } else {
+                let _ = g.chain(p, mut h, e, r, n)?
+            }
+            if want == NO_KEY {
+                let _ = g.alloc(p, mut h, 1)?
+                return true
+            }
+            let _ = g.alloc(p, mut h, want - i)?
+            return false
+        }
+        if want != NO_KEY && i >= want {
+            // Too many expressions: they still run.
+            let save = g.free
+            let _ = g.push(p, mut h, e)?
+            g.free = save
+        } else { let _ = g.push(p, mut h, e)? }
+    }
+    if want != NO_KEY && want > count {
+        let r = g.alloc(p, mut h, want - count)?
+        g.emit(Instr { op: .LoadNil, a: r.to_u8(), b: (want - count).to_u8() })
+    }
+    false
+}
+
+fn Gen.table(mut g: Gen, p: Parser, mut h: Heap, x: Expr, dst: u32) fails { Raise } {
+    let fields: u32 = 0
+    let from = x.a.to_u64()
+    for i in 0..x.b.to_u64() { if p.lists[from + i * 2] != NO_KEY { fields += 1 } }
+    let listed = x.b - fields
+    let bits: u32 = 0
+    while bits < 26 && (1u32 << bits) < fields { bits += 1 }
+    let save = g.free
+    // The values need the registers after the table.
+    let t = if dst + 1 == save && dst >= g.fixed { dst } else { g.alloc(p, mut h, 1)? }
+    g.emit(Instr { op: .NewTable, a: t.to_u8(), b: if fields == 0 { 0 } else { bits.to_u8() + 1 }, x: listed })
+    let pending: u32 = 0
+    let next: u32 = 1
+    for i in 0..x.b.to_u64() {
+        let key = p.lists[from + i * 2]
+        let val = p.lists[from + i * 2 + 1]
+        if key != NO_KEY {
+            let keep = g.free
+            let k = p.exprs[key.to_u64()]
+            if k.kind == .Str {
+                let v = g.any(p, mut h, val)?
+                let c = g.constant(mut h, .Str(k.a))?
+                g.line = k.line
+                g.emit(Instr { op: .SetField, a: t.to_u8(), b: v.to_u8(), x: c })
+            } else {
+                let kr = g.any(p, mut h, key)?
+                let v = g.any(p, mut h, val)?
+                g.line = k.line
+                g.emit(Instr { op: .SetTable, a: t.to_u8(), b: kr.to_u8(), c: v.to_u8() })
+            }
+            g.free = keep
+            continue
+        }
+        let v = p.exprs[val.to_u64()]
+        if i + 1 == x.b.to_u64() && is_multi(v.kind) {
+            let r = g.free
+            if v.kind == .Dots { g.emit(Instr { op: .Varargs, a: r.to_u8(), b: 0 }) } else { let _ = g.chain(p, mut h, val, r, 0)? }
+            g.line = x.line
+            g.emit(Instr { op: .SetList, a: t.to_u8(), b: 0, x: next })
+            pending = 0
+            break
+        }
+        let _ = g.push(p, mut h, val)?
+        pending += 1
+        if pending == BATCH {
+            g.emit(Instr { op: .SetList, a: t.to_u8(), b: BATCH.to_u8(), x: next })
+            next += pending
+            pending = 0
+            g.free = t + 1
+        }
+    }
+    if pending > 0 { g.emit(Instr { op: .SetList, a: t.to_u8(), b: pending.to_u8(), x: next }) }
+    g.free = save
+    if t != dst { g.emit(Instr { op: .Move, a: dst.to_u8(), b: t.to_u8() }) }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+fn Gen.block(mut g: Gen, p: Parser, mut h: Heap, b: u32) fails { Raise } {
+    let fixed = g.fixed
+    g.statements(p, mut h, b)?
+    g.fixed = fixed
+    g.free = fixed
+}
+
+fn Gen.statements(mut g: Gen, p: Parser, mut h: Heap, b: u32) fails { Raise } {
+    let bl = p.blocks[b.to_u64()]
+    // A loop leaves registers above its variables that its body can use.
+    g.free = g.fixed
+    for i in bl.from..bl.from + bl.count {
+        g.statement(p, mut h, p.stmts[p.order[i.to_u64()].to_u64()])?
+        g.free = g.fixed
+    }
+}
+
+/// True if `e` is done with its operands before it writes its result, so that the result can go
+/// straight to a variable.
+fn writes_last(k: Ex) -> bool { k != .And && k != .Or && k != .Table && k != .Paren }
+
+fn Gen.statement(mut g: Gen, p: Parser, mut h: Heap, s: Stmt) fails { Raise } {
+    g.line = s.line
+    match s.kind {
+        .Local => {
+            let _ = g.values(p, mut h, s.c, s.d, s.b)?
+            g.line = s.line
+            for v in s.a..s.a + s.b { g.bind(p, mut h, v)? }
+        },
+        .LocalFunc => {
+            let r = g.alloc(p, mut h, 1)?
+            if p.captured(s.a) { g.emit(Instr { op: .LoadNil, a: r.to_u8(), b: 1 }) }
+            g.bind(p, mut h, s.a)?
+            if p.captured(s.a) {
+                let f = g.push(p, mut h, s.b)?
+                g.emit(Instr { op: .SetCell, a: r.to_u8(), b: f.to_u8() })
+            } else { g.to(p, mut h, s.b, r)? }
+        },
+        .Call => { let _ = g.chain(p, mut h, s.a, g.free, 1)? },
+        .Assign => g.assign(p, mut h, s)?,
+        .Do => g.block(p, mut h, s.a)?,
+        .While => {
+            let start = g.here()
+            let out: Vec<u32> = []
+            g.branch(p, mut h, s.a, false, mut out)?
+            g.breaks.push(move out)
+            g.block(p, mut h, s.b)?
+            g.emit(Instr { op: .Loop, x: start })
+            g.end_loop()
+        },
+        .Repeat => {
+            let start = g.here()
+            let fixed = g.fixed
+            g.breaks.push([])
+            g.statements(p, mut h, s.b)?
+            let again: Vec<u32> = []
+            g.branch(p, mut h, s.a, true, mut again)?
+            g.emit(Instr { op: .Loop, x: start })
+            g.patch(again, g.here())
+            g.fixed = fixed
+            g.end_loop()
+        },
+        .If => {
+            let ends: Vec<u32> = []
+            for i in 0..s.b {
+                let next: Vec<u32> = []
+                g.branch(p, mut h, p.lists[(s.a + i * 2).to_u64()], false, mut next)?
+                g.free = g.fixed
+                g.block(p, mut h, p.lists[(s.a + i * 2 + 1).to_u64()])?
+                if i + 1 < s.b || s.c != NO_KEY { ends.push(g.put(Instr { op: .Jump })) }
+                g.patch(next, g.here())
+            }
+            if s.c != NO_KEY { g.block(p, mut h, s.c)? }
+            g.patch(ends, g.here())
+        },
+        .ForNum => {
+            let fixed = g.fixed
+            let r = g.free
+            let _ = g.values(p, mut h, s.b, s.c, s.c)?
+            if s.c == 2 {
+                let step = g.alloc(p, mut h, 1)?
+                let k = g.constant(mut h, .Num(1.0))?
+                g.emit(Instr { op: .LoadK, a: step.to_u8(), x: k })
+            }
+            let _ = g.alloc(p, mut h, 1)?
+            g.fixed = r + 3
+            g.line = s.line
+            let prep = g.put(Instr { op: .ForPrep, a: r.to_u8() })
+            let start = g.here()
+            g.breaks.push([])
+            g.bind(p, mut h, s.a)?
+            g.block(p, mut h, s.d)?
+            g.line = s.line
+            g.code[prep.to_u64()].x = g.here() + 1
+            g.emit(Instr { op: .ForLoop, a: r.to_u8(), x: start })
+            g.fixed = fixed
+            g.end_loop()
+        },
+        .ForIn => {
+            let fixed = g.fixed
+            let r = g.free
+            let _ = g.values(p, mut h, s.c, s.d, 3)?
+            let _ = g.alloc(p, mut h, std.num.max(s.b, 3))?
+            g.fixed = r + 3
+            g.line = s.line
+            let jump = g.put(Instr { op: .Jump })
+            let start = g.here()
+            g.breaks.push([])
+            for v in s.a..s.a + s.b { g.bind(p, mut h, v)? }
+            g.block(p, mut h, p.lists[(s.c + s.d).to_u64()])?
+            g.line = s.line
+            g.code[jump.to_u64()].x = g.here()
+            g.emit(Instr { op: .ForCall, a: r.to_u8(), c: s.b.to_u8() })
+            g.emit(Instr { op: .ForNext, a: r.to_u8(), x: start })
+            g.fixed = fixed
+            g.end_loop()
+        },
+        .Return => {
+            if s.b == 1 {
+                let e = p.lists[s.a.to_u64()]
+                let k = p.exprs[e.to_u64()].kind
+                if k == .Call || k == .Method {
+                    let r = g.free
+                    let _ = g.chain(p, mut h, e, r, 0)?
+                    // The call is the last instruction, so its result can only be returned.
+                    g.code[g.code.len() - 1].op = .TailCall
+                    g.emit(Instr { op: .Return, a: r.to_u8(), b: 0 })
+                    return
+                }
+                if k != .Dots {
+                    let r = g.any(p, mut h, e)?
+                    g.line = s.line
+                    g.emit(Instr { op: .Return, a: r.to_u8(), b: 2 })
+                    return
+                }
+            }
+            let r = g.free
+            let open = g.values(p, mut h, s.a, s.b, NO_KEY)?
+            g.line = s.line
+            g.emit(Instr { op: .Return, a: r.to_u8(), b: if open { 0 } else { (g.free - r + 1).to_u8() } })
+        },
+        .Break => {
+            let j = g.put(Instr { op: .Jump })
+            let n = g.breaks.len() - 1
+            g.breaks[n].push(j)
+        },
+    }
+}
+
+fn Gen.end_loop(mut g: Gen) {
+    g.free = g.fixed
+    let at = g.here()
+    let n = g.breaks.len() - 1
+    for i in 0..g.breaks[n].len() { g.code[g.breaks[n][i].to_u64()].x = at }
+    g.breaks.truncate(n)
+}
+
+/// Stores register `r` in a variable, or in a field whose object and key are in registers.
+fn Gen.store(mut g: Gen, p: Parser, mut h: Heap, target: u32, object: u32, key: u32, r: u32) fails { Raise } {
+    let x = p.exprs[target.to_u64()]
+    let v = r.to_u8()
+    match x.kind {
+        .Local => {
+            let to = g.regs[x.a.to_u64()]
+            if p.captured(x.a) { g.emit(Instr { op: .SetCell, a: to, b: v }) }
+            else if to != v { g.emit(Instr { op: .Move, a: to, b: v }) }
+        },
+        .Up => { g.emit(Instr { op: .SetUp, a: x.a.to_u8(), b: v }) },
+        .Global => {
+            let k = g.constant(mut h, .Str(x.a))?
+            g.emit(Instr { op: .SetGlobal, a: v, x: k })
+        },
+        _ => {
+            g.hint(p, x.a, object)
+            if key == NO_KEY {
+                let k = g.constant(mut h, .Str(p.exprs[x.b.to_u64()].a))?
+                g.emit(Instr { op: .SetField, a: object.to_u8(), b: v, x: k })
+            } else { g.emit(Instr { op: .SetTable, a: object.to_u8(), b: key.to_u8(), c: v }) }
+        },
+    }
+}
+
+fn Gen.assign(mut g: Gen, p: Parser, mut h: Heap, s: Stmt) fails { Raise } {
+    if s.b == 1 && s.d == 1 {
+        let target = p.lists[s.a.to_u64()]
+        let e = p.lists[s.c.to_u64()]
+        let x = p.exprs[target.to_u64()]
+        if x.kind == .Local && !p.captured(x.a) && writes_last(p.exprs[e.to_u64()].kind) {
+            g.to(p, mut h, e, g.regs[x.a.to_u64()].to_u32())?
+            return
+        }
+        let object: u32 = 0
+        let key = NO_KEY
+        if x.kind == .Index {
+            object = g.any(p, mut h, x.a)?
+            if p.exprs[x.b.to_u64()].kind != .Str { key = g.any(p, mut h, x.b)? }
+        }
+        let r = g.any(p, mut h, e)?
+        g.line = s.line
+        g.store(p, mut h, target, object, key, r)?
+        return
+    }
+    // With more than one target, everything on the left is read before anything is written.
+    let objects: Vec<u32> = []
+    let keys: Vec<u32> = []
+    for i in 0..s.b {
+        let x = p.exprs[p.lists[(s.a + i).to_u64()].to_u64()]
+        if x.kind != .Index {
+            objects.push(0)
+            keys.push(NO_KEY)
+            continue
+        }
+        objects.push(g.push(p, mut h, x.a)?)
+        keys.push(if p.exprs[x.b.to_u64()].kind == .Str { NO_KEY } else { g.push(p, mut h, x.b)? })
+    }
+    let from = g.free
+    let _ = g.values(p, mut h, s.c, s.d, s.b)?
+    g.line = s.line
+    let i = s.b
+    while i > 0 {
+        i -= 1
+        g.store(p, mut h, p.lists[(s.a + i).to_u64()], objects[i.to_u64()], keys[i.to_u64()], from + i)?
+    }
+}

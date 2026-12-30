@@ -1,0 +1,1634 @@
+/// Runs instructions.
+///
+/// Nothing here calls itself: a call from Lua, a metamethod, `pcall` and a coroutine all become a
+/// `Frame`. So a script can't use up the stack of the process, and it can stop between any two
+/// instructions and go on later. `Vm.run` returns when it needs the server.
+namespace pulse.lua
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A Lua function.
+    Lua,
+    // The rest waits for the results of the function above it.
+    /// `pcall`: puts `true` in front of the results.
+    Pcall,
+    /// `xpcall`: the same. The handler is in the slot `base`.
+    Xpcall,
+    /// The handler of `xpcall`: puts `false` in front of its result.
+    Handler,
+    /// `coroutine.resume` and a function from `coroutine.wrap`: waits for the other thread.
+    Resume, Wrap,
+    /// `tostring`: passes on what `__tostring` returned.
+    Text,
+    // These call a function many times. What they keep meanwhile is in `Vm.jobs`.
+    /// `load`: collects what the reader returns.
+    Load,
+    /// `string.gsub` with a function
+    Gsub,
+    /// `table.sort` with a function or `__lt`
+    Sort,
+    /// `table.foreach` and `table.foreachi`
+    Each,
+    /// A metamethod whose result goes to the slot `x`.
+    Meta,
+    /// `__newindex`, which has no result.
+    Quiet,
+    /// A comparison: goes to `x` if the truth of the result is `flag`.
+    Compare,
+    /// `__concat`: the result replaces operand `x`, and the rest follows.
+    Concat,
+    /// The function of a `for .. in`: `x` results go to the slot `base`.
+    Next
+}
+
+@derive(Copy)
+pub struct Frame {
+    pub kind: Kind = .Lua
+    pub flag: bool = false
+    /// Took the place of the function that called it.
+    pub tail: bool = false
+    /// The first register, or for the other kinds a slot they use.
+    pub base: u32
+    pub pc: u32 = 0
+    pub func: u32 = 0
+    pub proto: u32 = 0
+    /// Where the results go. The function itself is there while it runs.
+    pub at: u32 = 0
+    /// One more than how many results the caller wants, or 0 for all.
+    pub want: u32 = 0
+    /// The arguments that don't have a parameter. They are just below `base`.
+    pub extra: u32 = 0
+    pub x: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Status { Suspended, Running, Normal, Dead }
+
+pub struct Thread {
+    pub stack: Vec<Value>
+    pub frames: Vec<Frame>
+    pub top: u64
+    pub status: Status
+    /// The thread that resumed this one.
+    pub parent: u32
+    /// Has run before, so `at` and `want` tell where a `yield` waits for its results.
+    pub started: bool
+    pub at: u32
+    pub want: u32
+    pub mark: Mark
+}
+
+/// A call of a native function: the function is in the slot `at`, `n` arguments come after it, and
+/// the results go to `at` and up.
+@derive(Copy)
+pub struct Args { pub at: u64, pub n: u64, pub want: u32 }
+
+/// What a native function did. A native function never calls another one: it asks for it here, so
+/// that calls don't nest in Blood.
+@derive(Copy)
+pub enum Did {
+    /// Left this many results in the slots from `at`.
+    Ret(u64),
+    /// Left results in other slots, for a call that wanted `want`.
+    At { at: u64, n: u64, want: u32 },
+    /// Make this call. A frame waits for its results.
+    Call(Args),
+    /// The server has to do it.
+    Host(u32)
+}
+
+/// How a call began.
+@derive(Copy)
+enum Began {
+    /// It is done.
+    Results { at: u64, n: u64, want: u32 },
+    /// A Lua function is ready to run.
+    Running,
+    Exit(Exit)
+}
+
+/// Why `run` returned.
+@derive(Copy)
+pub enum Exit {
+    /// The first `n` slots are the results.
+    Done(u64),
+    /// The error is in `heap.err`.
+    Failed,
+    /// Ran for `SLICE` steps. Call `run` again to go on.
+    Tick,
+    /// Do this host function, and then call `host_done` or `host_failed`.
+    Host { id: u32, args: Args }
+}
+
+pub struct Vm {
+    pub heap: Heap
+    pub protos: Protos
+    /// The stack, frames and top of the current thread. For the others they are in `threads`.
+    pub stack: Vec<Value>
+    pub frames: Vec<Frame>
+    /// The end of the values, after an instruction that leaves an open number of them.
+    pub top: u64
+    pub threads: Vec<Thread>
+    pub current: u32
+    pub globals: u32
+    /// The metatable that makes reading a missing field an error.
+    pub no_global: u32
+    /// The metatable of all strings.
+    pub string_meta: u32
+    pub names: Names
+    /// Values the host keeps, such as compiled scripts.
+    pub roots: Vec<Value>
+    free_roots: Vec<u32>
+    /// Calls that would be nested calls in C. More than 200 is an error, as in Lua.
+    pub nested: u32
+    /// The `string` table, and the functions that `pairs` and `ipairs` return.
+    pub strings: u32
+    pub next: Value
+    pub inext: Value
+    pub random: u64
+    /// Has the stacks of all threads.
+    stack_bytes: u64
+    pub jobs: Vec<Job>
+    pub json: Json
+    /// Where the last error came up.
+    pub failed: Place
+    /// The field with the message in an error that is a table, `NONE` when they have no such field.
+    pub err: u32
+    /// The seconds `os.clock` returns. The host sets it.
+    pub clock: f64
+    /// Tests collect before every instruction and native call, to find missing roots.
+    pub gc_stress: bool = false
+    /// A tiny Lua function the interpreter calls to let the host check its turn during
+    /// long native work such as a sort without a comparator.
+    pub yield_fn: Value
+}
+
+/// A line of a chunk.
+@derive(Copy)
+pub struct Place { pub chunk: u32, pub line: u32 }
+
+/// Steps between two times that the host is asked.
+pub const SLICE: i64 = 20_000
+const MAX_FRAMES: u64 = 20_000
+const MAX_NESTED: u32 = 200
+const MAX_STACK: u64 = 1_000_000
+const WINDOW: u64 = 256
+/// Free slots above the window of a function. A metamethod gets its arguments there.
+const SPARE: u64 = 300
+const MAIN: u32 = 0
+
+/// The strings that name metamethods.
+@derive(Copy)
+pub struct Names {
+    pub index: u32, pub newindex: u32, pub call: u32, pub tostring: u32, pub metatable: u32,
+    pub add: u32, pub sub: u32, pub mul: u32, pub div: u32, pub modulo: u32, pub pow: u32, pub unm: u32,
+    pub concat: u32, pub eq: u32, pub lt: u32, pub le: u32
+}
+
+fn Names.new(mut h: Heap) -> Names {
+    Names {
+        index: h.intern("__index"), newindex: h.intern("__newindex"), call: h.intern("__call"),
+        tostring: h.intern("__tostring"), metatable: h.intern("__metatable"),
+        add: h.intern("__add"), sub: h.intern("__sub"), mul: h.intern("__mul"), div: h.intern("__div"),
+        modulo: h.intern("__mod"), pow: h.intern("__pow"), unm: h.intern("__unm"),
+        concat: h.intern("__concat"), eq: h.intern("__eq"), lt: h.intern("__lt"), le: h.intern("__le"),
+    }
+}
+
+fn blank_thread(status: Status) -> Thread {
+    Thread { stack: [], frames: [], top: 0, status, parent: MAIN, started: false, at: 0, want: 0, mark: .White }
+}
+
+/// A VM with all libraries.
+pub fn Vm.new(seed: u64) -> Vm fails { Raise } {
+    let heap = Heap.new(seed)
+    let names = Names.new(mut heap)
+    let globals = heap.table(0, 0)?
+    let string_meta = heap.table(0, 0)?
+    let vm = Vm {
+        heap: move heap, protos: Protos.new(), stack: [], frames: [], top: 0,
+        threads: [blank_thread(.Running)], current: MAIN, globals, no_global: NONE, string_meta, names,
+        roots: [], free_roots: [], nested: 0, strings: NONE, next: .Nil, inext: .Nil, random: 0x1234_abcd_330e, stack_bytes: 0,
+        jobs: [], err: NONE, json: Json {}, clock: 0.0, failed: Place { chunk: NONE, line: 0 }, gc_stress: false,
+        yield_fn: .Nil,
+    }
+    vm.room(0)?
+    vm.open_libs()?
+    let ys = vm.heap.intern_limited("=yield")?
+    let yp = compile(mut vm.heap, mut vm.protos, b"local x=0 while x<1 do x=x+1 end return 1", ys, ys)?
+    vm.yield_fn = .Func(vm.heap.closure(yp, [])?)
+    vm.collect()
+    vm
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+
+/// Makes sure that the slots up to `n`, a window and the spare room exist.
+@inline(always)
+fn Vm.room(mut vm: Vm, n: u64) fails { Raise } {
+    if vm.stack.len() < n + WINDOW + SPARE { vm.grow(n)? }
+}
+
+@cold
+fn Vm.grow(mut vm: Vm, n: u64) fails { Raise } {
+    if n > MAX_STACK { fail vm.heap.fail("stack overflow") }
+    let size: u64 = 1024
+    while size < n + WINDOW + SPARE { size *= 2 }
+    let more = (size - vm.stack.len()) * 16
+    vm.heap.reserve(more)?
+    vm.heap.used += more
+    vm.stack_bytes += more
+    vm.stack.reserve(size - vm.stack.len())
+    while vm.stack.len() < size { vm.stack.push(.Nil) }
+}
+
+/// Keeps a value alive for the host. Returns a handle for `root` and `unpin`.
+pub fn Vm.pin(mut vm: Vm, v: Value) -> u32 {
+    if vm.free_roots.len() > 0 {
+        let i = vm.free_roots.pop() ?? 0
+        vm.roots[i.to_u64()] = v
+        return i
+    }
+    vm.roots.push(v)
+    (vm.roots.len() - 1).to_u32()
+}
+
+pub fn Vm.root(vm: Vm, i: u32) -> Value { vm.roots[i.to_u64()] }
+
+pub fn Vm.unpin(mut vm: Vm, i: u32) {
+    vm.roots[i.to_u64()] = .Nil
+    vm.free_roots.push(i)
+}
+
+fn Vm.mark(mut vm: Vm, v: Value, mut todo: Vec<Value>) {
+    match v {
+        // An unused register can hold an old id. It may be free by now, or in use again.
+        .Str(id) => {
+            let i = id.to_u64()
+            if i < vm.heap.strs.len() && vm.heap.strs[i].mark == .White { vm.heap.strs[i].mark = .Black }
+        },
+        .Table(id) => {
+            let i = id.to_u64()
+            if i < vm.heap.tables.len() && vm.heap.tables[i].mark == .White {
+                vm.heap.tables[i].mark = .Black
+                todo.push(v)
+            }
+        },
+        .Func(id) => {
+            let i = id.to_u64()
+            if i < vm.heap.funcs.len() && vm.heap.funcs[i].mark == .White {
+                vm.heap.funcs[i].mark = .Black
+                todo.push(v)
+            }
+        },
+        .Thread(id) => {
+            let i = id.to_u64()
+            if i < vm.threads.len() && vm.threads[i].mark == .White {
+                vm.threads[i].mark = .Black
+                todo.push(v)
+            }
+        },
+        .Cell(id) => {
+            let i = id.to_u64()
+            if i < vm.heap.cells.len() && vm.heap.cells[i].mark == .White {
+                vm.heap.cells[i].mark = .Black
+                // The cell's value must be marked through Vm.mark: pushing a table or function
+                // straight to `todo` would walk it without making it black, and sweep frees it.
+                vm.mark(vm.heap.cells[i].value, mut todo)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn Vm.mark_string(mut vm: Vm, id: u32) { vm.heap.strs[id.to_u64()].mark = .Black }
+
+fn Vm.mark_proto(mut vm: Vm, first: u32) {
+    let todo: Vec<u32> = [first]
+    while todo.len() > 0 {
+        let id = (todo.pop() ?? NONE).to_u64()
+        if id == 0 || vm.protos.at[id].mark != .White { continue }
+        vm.protos.at[id].mark = .Black
+        vm.mark_string(vm.protos.at[id].source)
+        vm.mark_string(vm.protos.at[id].chunk)
+        for i in 0..vm.protos.at[id].consts.len() { if vm.protos.at[id].consts[i] is .Str(s) { vm.mark_string(s) } }
+        for i in 0..vm.protos.at[id].hints.len() { vm.mark_string(vm.protos.at[id].hints[i].name) }
+        for i in 0..vm.protos.at[id].ups.len() { vm.mark_string(vm.protos.at[id].ups[i].name) }
+        for i in 0..vm.protos.at[id].protos.len() { todo.push(vm.protos.at[id].protos[i]) }
+    }
+}
+
+/// How far the stack is in use.
+fn stack_end(frames: Vec<Frame>, protos: Protos, top: u64) -> u64 {
+    let end = top
+    for f in frames {
+        let regs: u64 = if f.kind == .Lua { protos.at[f.proto.to_u64()].regs.to_u64() } else { 4 }
+        end = std.num.max(end, f.base.to_u64() + regs)
+    }
+    end
+}
+
+/// Frees everything that can't be reached. Only call it between two instructions.
+///
+/// What is reached, and why:
+/// - the current globals table, the string metatable and the string table (Method lookup);
+/// - the names the VM tests in bytecode, the error, the chunk name of the error and the
+///   functions that `pairs` and `ipairs` return;
+/// - pinned roots: compiled scripts and functions, the other globals tables, the cjson
+///   array metatable and the constant strings of the VM's `Words`;
+/// - the values that `table.sort`, `string.gsub` and `load` keep in jobs while they wait
+///   for a callback, and the iteration keys `table.foreach` keeps in its frame;
+/// - the current and main threads, every reachable coroutine's stack and frames, including
+///   open arguments and varargs; a running coroutine's parent too;
+/// - each table's metatable, array values, and node keys and values (removed keys remain
+///   reachable through their nodes);
+/// - each function's bound value, prototype (code constants, strings, hints, upvalue names
+///   and nested prototypes) and upvalue cells; a cell reaches its value recursively through
+///   `Vm.mark`, which is what makes an upvalue table or function black before it is walked;
+/// - values held by native code in progress: arguments are in the caller's registers or the
+///   spare slots above the frames, and callback results stay in those slots until stored.
+/// Strings hold no references. Prototypes in use are reached through functions; PROTOS
+/// without a function are collected by `Protos.sweep`.
+pub fn Vm.collect(mut vm: Vm) {
+    let todo: Vec<Value> = []
+    let n = vm.names
+    for id in [n.index, n.newindex, n.call, n.tostring, n.metatable, n.add, n.sub, n.mul, n.div, n.modulo, n.pow, n.unm, n.concat, n.eq, n.lt, n.le] {
+        vm.mark_string(id)
+    }
+    vm.mark(.Table(vm.globals), mut todo)
+    vm.mark(.Table(vm.string_meta), mut todo)
+    if vm.strings != NONE { vm.mark(.Table(vm.strings), mut todo) }
+    if vm.err != NONE { vm.mark(.Str(vm.err), mut todo) }
+    vm.mark(vm.heap.err, mut todo)
+    vm.mark(vm.yield_fn, mut todo)
+    if vm.failed.chunk != NONE { vm.mark_string(vm.failed.chunk) }
+    vm.mark(vm.next, mut todo)
+    vm.mark(vm.inext, mut todo)
+    for i in 0..vm.jobs.len() {
+        for j in 0..vm.jobs[i].from.len() { vm.mark(vm.jobs[i].from[j], mut todo) }
+        for j in 0..vm.jobs[i].to.len() { vm.mark(vm.jobs[i].to[j], mut todo) }
+    }
+    for i in 0..vm.roots.len() { vm.mark(vm.roots[i], mut todo) }
+    vm.mark(.Thread(vm.current), mut todo)
+    vm.mark(.Thread(MAIN), mut todo)
+    // The slots above the frames can hold arguments that are on their way, including native
+    // arguments, metamethod arguments and results of callbacks not stored yet.
+    let end = std.num.min(stack_end(vm.frames, vm.protos, vm.top) + SPARE, vm.stack.len())
+    for i in 0..end { vm.mark(vm.stack[i], mut todo) }
+    for i in 0..vm.frames.len() { vm.mark(.Func(vm.frames[i].func), mut todo) }
+    while todo.len() > 0 {
+        match todo.pop() ?? .Nil {
+            .Table(id) => {
+                let t = id.to_u64()
+                let meta = vm.heap.tables[t].meta
+                if meta != NONE { vm.mark(.Table(meta), mut todo) }
+                for i in 0..vm.heap.tables[t].array.len() { vm.mark(vm.heap.tables[t].array[i], mut todo) }
+                for i in 0..vm.heap.tables[t].nodes.len() {
+                    // A removed key keeps its node, so its key must stay valid too.
+                    vm.mark(vm.heap.tables[t].nodes[i].key, mut todo)
+                    vm.mark(vm.heap.tables[t].nodes[i].val, mut todo)
+                }
+            },
+            .Func(id) => {
+                let f = id.to_u64()
+                vm.mark(vm.heap.funcs[f].bound, mut todo)
+                vm.mark_proto(vm.heap.funcs[f].proto)
+                for i in 0..vm.heap.funcs[f].ups.len() { vm.mark(.Cell(vm.heap.funcs[f].ups[i]), mut todo) }
+            },
+            .Thread(id) => {
+                let t = id.to_u64()
+                if vm.threads[t].status == .Normal || vm.threads[t].status == .Running { vm.mark(.Thread(vm.threads[t].parent), mut todo) }
+                let last = std.num.min(stack_end(vm.threads[t].frames, vm.protos, vm.threads[t].top) + SPARE, vm.threads[t].stack.len())
+                for i in 0..last { vm.mark(vm.threads[t].stack[i], mut todo) }
+                for i in 0..vm.threads[t].frames.len() { vm.mark(.Func(vm.threads[t].frames[i].func), mut todo) }
+            },
+            other => vm.mark(other, mut todo),
+        }
+    }
+    vm.heap.sweep()
+    let extra = vm.protos.sweep()
+    vm.stack_bytes = vm.stack.len() * 16
+    for i in 1..vm.threads.len() {
+        match vm.threads[i].mark {
+            .Black => {
+                vm.threads[i].mark = .White
+                vm.stack_bytes += vm.threads[i].stack.len() * 16 + 200
+            },
+            .White => {
+                vm.threads[i] = blank_thread(.Dead)
+                vm.threads[i].mark = .Free
+            },
+            .Free => {},
+        }
+    }
+    vm.threads[MAIN.to_u64()].mark = .White
+    let text: u64 = 0
+    for j in vm.jobs { text += j.text.cap() + (j.from.cap() + j.to.cap()) * 16 }
+    vm.heap.set_threshold(extra + vm.stack_bytes + text)
+}
+
+// ---------------------------------------------------------------------------
+// The loop
+
+/// Runs until the script is done or needs the server.
+pub fn Vm.run(mut vm: Vm) -> Exit {
+    // The host may have used it up.
+    let slice = if vm.gc_stress { 200 } else { SLICE }
+    if vm.heap.fuel <= 0 { vm.heap.fuel = slice; return .Tick }
+    loop {
+        let r: Option<Exit> = try { .Some(vm.exec()?) } catch { Raise {} => .None }
+        if r is .Some(e) {
+            if e is .Tick { vm.heap.fuel = slice }
+            return e
+        }
+        if vm.unwind() is .Some(e) { return e }
+    }
+}
+
+/// Runs instructions until something needs `run` or the host.
+fn Vm.exec(mut vm: Vm) -> Exit fails { Raise } {
+    loop {
+        let depth = vm.frames.len() - 1
+        let fr = vm.frames[depth]
+        let base = fr.base.to_u64()
+        let pc = fr.pc.to_u64()
+        let i = Instr { op: .Move }
+        let once = vm.gc_stress
+        let ran_fast = false
+        if once { vm.collect() }
+        {
+            let proto = vm.protos.at[fr.proto.to_u64()]
+            let code: [Instr] = proto.code.view_of()
+            let k: [Value] = proto.consts.view_of()
+            let r: [Value] = vm.stack.slice_mut(base, base + WINDOW)
+            loop {
+                i = code[pc]
+                pc += 1
+                let a = i.a.to_u64()
+                match i.op {
+                    .Move => r[a] = r[i.b.to_u64()],
+                    .LoadK => r[a] = k[i.x.to_u64()],
+                    .LoadNil => {
+                        let j = a
+                        let end = std.num.min(a + i.b.to_u64(), WINDOW)
+                        while j < end {
+                            r[j] = .Nil
+                            j += 1
+                        }
+                    },
+                    .LoadBool => r[a] = .Bool(i.b != 0),
+                    .GetUp => {
+                        let c = vm.heap.funcs[fr.func.to_u64()].ups[i.b.to_u64()]
+                        r[a] = vm.heap.cells[c.to_u64()].value
+                    },
+                    .SetUp => {
+                        let c = vm.heap.funcs[fr.func.to_u64()].ups[a]
+                        vm.heap.cells[c.to_u64()].value = r[i.b.to_u64()]
+                    },
+                    .GetCell => {
+                        if r[i.b.to_u64()] is .Cell(c) { r[a] = vm.heap.cells[c.to_u64()].value }
+                    },
+                    .SetCell => {
+                        if r[a] is .Cell(c) { vm.heap.cells[c.to_u64()].value = r[i.b.to_u64()] }
+                    },
+                    .GetGlobal => {
+                        let .Str(key) = k[i.x.to_u64()] else { break }
+                        let v = vm.heap.get_str(vm.globals, key)
+                        if v is .Nil { break }
+                        r[a] = v
+                    },
+                    .GetField => {
+                        let .Str(key) = k[i.x.to_u64()] else { break }
+                        let .Table(t) = r[i.b.to_u64()] else { break }
+                        let v = vm.heap.get_str(t, key)
+                        if v is .Nil && vm.heap.tables[t.to_u64()].meta != NONE { break }
+                        r[a] = v
+                    },
+                    .GetTable => {
+                        let .Table(t) = r[i.b.to_u64()] else { break }
+                        let key = r[i.c.to_u64()]
+                        let v: Value = match key {
+                            .Num(x) => vm.heap.get_num(t, x),
+                            .Str(s) => vm.heap.get_str(t, s),
+                            _ => break,
+                        }
+                        if v is .Nil && vm.heap.tables[t.to_u64()].meta != NONE { break }
+                        r[a] = v
+                    },
+                    .SetField => {
+                        let .Table(t) = r[a] else { break }
+                        let tb = vm.heap.tables[t.to_u64()]
+                        if tb.readonly || tb.meta != NONE { break }
+                        if !vm.heap.replace(t, k[i.x.to_u64()], r[i.b.to_u64()]) { break }
+                    },
+                    .SetTable => {
+                        let .Table(t) = r[a] else { break }
+                        let tb = vm.heap.tables[t.to_u64()]
+                        if tb.readonly || tb.meta != NONE { break }
+                        if !vm.heap.replace(t, r[i.b.to_u64()], r[i.c.to_u64()]) { break }
+                    },
+                    .Method => {
+                        let .Str(key) = k[i.x.to_u64()] else { break }
+                        let object = r[i.b.to_u64()]
+                        let v: Value = match object {
+                            .Table(t) => vm.heap.get_str(t, key),
+                            .Str(_) => vm.heap.get_str(vm.strings, key),
+                            _ => break,
+                        }
+                        if v is .Nil { break }
+                        r[a + 1] = object
+                        r[a] = v
+                    },
+                    .Add => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = r[i.c.to_u64()] else { break }
+                        r[a] = .Num(x + y)
+                    },
+                    .Sub => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = r[i.c.to_u64()] else { break }
+                        r[a] = .Num(x - y)
+                    },
+                    .Mul => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = r[i.c.to_u64()] else { break }
+                        r[a] = .Num(x * y)
+                    },
+                    .Div => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = r[i.c.to_u64()] else { break }
+                        r[a] = .Num(x / y)
+                    },
+                    .Mod => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = r[i.c.to_u64()] else { break }
+                        r[a] = .Num(modulo(x, y))
+                    },
+                    .AddK => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = k[i.x.to_u64()] else { break }
+                        r[a] = .Num(x + y)
+                    },
+                    .SubK => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = k[i.x.to_u64()] else { break }
+                        r[a] = .Num(x - y)
+                    },
+                    .MulK => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = k[i.x.to_u64()] else { break }
+                        r[a] = .Num(x * y)
+                    },
+                    .DivK => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = k[i.x.to_u64()] else { break }
+                        r[a] = .Num(x / y)
+                    },
+                    .ModK => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        let .Num(y) = k[i.x.to_u64()] else { break }
+                        r[a] = .Num(modulo(x, y))
+                    },
+                    .Neg => {
+                        let .Num(x) = r[i.b.to_u64()] else { break }
+                        r[a] = .Num(-x)
+                    },
+                    .Not => r[a] = .Bool(!truthy(r[i.b.to_u64()])),
+                    .Len => {
+                        match r[i.b.to_u64()] {
+                            .Table(t) => r[a] = .Num(vm.heap.length(t).to_f64()),
+                            .Str(s) => r[a] = .Num(vm.heap.bytes(s).len().to_f64()),
+                            _ => break,
+                        }
+                    },
+                    .Jump => pc = i.x.to_u64(),
+                    .Loop => {
+                        pc = i.x.to_u64()
+                        vm.heap.fuel -= 1
+                        if vm.heap.fuel <= 0 { break }
+                    },
+                    .Test => if truthy(r[a]) == (i.c != 0) { pc = i.x.to_u64() },
+                    .Eq => {
+                        let x = r[a]
+                        let y = r[i.b.to_u64()]
+                        let equal = same(x, y)
+                        // Only two different tables can still be equal, through `__eq`.
+                        if !equal && x is .Table(_) && y is .Table(_) { break }
+                        if equal == (i.c != 0) { pc = i.x.to_u64() }
+                    },
+                    .EqK => if same(r[a], k[i.b.to_u64()]) == (i.c != 0) { pc = i.x.to_u64() },
+                    .Lt => {
+                        let .Num(x) = r[a] else { break }
+                        let .Num(y) = r[i.b.to_u64()] else { break }
+                        if (x < y) == (i.c != 0) { pc = i.x.to_u64() }
+                    },
+                    .Le => {
+                        let .Num(x) = r[a] else { break }
+                        let .Num(y) = r[i.b.to_u64()] else { break }
+                        if (x <= y) == (i.c != 0) { pc = i.x.to_u64() }
+                    },
+                    .LtK => {
+                        let .Num(x) = r[a] else { break }
+                        let .Num(y) = k[i.b.to_u64()] else { break }
+                        if (x < y) == (i.c != 0) { pc = i.x.to_u64() }
+                    },
+                    .LeK => {
+                        let .Num(x) = r[a] else { break }
+                        let .Num(y) = k[i.b.to_u64()] else { break }
+                        if (x <= y) == (i.c != 0) { pc = i.x.to_u64() }
+                    },
+                    .GtK => {
+                        let .Num(x) = r[a] else { break }
+                        let .Num(y) = k[i.b.to_u64()] else { break }
+                        if (x > y) == (i.c != 0) { pc = i.x.to_u64() }
+                    },
+                    .GeK => {
+                        let .Num(x) = r[a] else { break }
+                        let .Num(y) = k[i.b.to_u64()] else { break }
+                        if (x >= y) == (i.c != 0) { pc = i.x.to_u64() }
+                    },
+                    .ForPrep => {
+                        let .Num(start) = r[a] else { break }
+                        let .Num(limit) = r[a + 1] else { break }
+                        let .Num(step) = r[a + 2] else { break }
+                        if step > 0.0 && start <= limit || step <= 0.0 && start >= limit { r[a + 3] = .Num(start) } else { pc = i.x.to_u64() }
+                    },
+                    .ForLoop => {
+                        let .Num(x) = r[a] else { break }
+                        let .Num(limit) = r[a + 1] else { break }
+                        let .Num(step) = r[a + 2] else { break }
+                        let n = x + step
+                        if step > 0.0 && n <= limit || step <= 0.0 && n >= limit {
+                            r[a] = .Num(n)
+                            r[a + 3] = .Num(n)
+                            pc = i.x.to_u64()
+                            vm.heap.fuel -= 1
+                            if vm.heap.fuel <= 0 { break }
+                        }
+                    },
+                    .ForCall => {
+                        // `next` and the function of `ipairs` don't need a call.
+                        let .Func(f) = r[a] else { break }
+                        let .Table(t) = r[a + 1] else { break }
+                        let id = vm.heap.funcs[f.to_u64()].native
+                        if id == NAT_NEXT {
+                            match vm.heap.next(t, r[a + 2])? {
+                                .Some((_, key, v)) => {
+                                    r[a + 3] = key
+                                    r[a + 4] = v
+                                },
+                                .None => {
+                                    r[a + 3] = .Nil
+                                    r[a + 4] = .Nil
+                                },
+                            }
+                        } else if id == NAT_INEXT {
+                            let .Num(x) = r[a + 2] else { break }
+                            let v = vm.heap.get_num(t, x + 1.0)
+                            r[a + 3] = if v is .Nil { .Nil } else { .Num(x + 1.0) }
+                            r[a + 4] = v
+                        } else { break }
+                        let j: u64 = 2
+                        while j < i.c.to_u64() {
+                            r[a + 3 + j] = .Nil
+                            j += 1
+                        }
+                    },
+                    .ForNext => {
+                        if !(r[a + 3] is .Nil) {
+                            r[a + 2] = r[a + 3]
+                            pc = i.x.to_u64()
+                            vm.heap.fuel -= 1
+                            if vm.heap.fuel <= 0 { break }
+                        }
+                    },
+                    _ => break,
+                }
+                if once {
+                    ran_fast = true
+                    break
+                }
+            }
+        }
+        vm.frames[depth].pc = pc.to_u32()
+        if ran_fast { continue }
+        let a = base + i.a.to_u64()
+        match i.op {
+            .Loop | .ForNext => return .Tick,
+            .Call => {
+                let n = if i.b == 0 { vm.top - a - 1 } else { i.b.to_u64() - 1 }
+                if vm.call(Args { at: a, n, want: i.c.to_u32() }, false)? is .Some(e) { return e }
+                vm.heap.fuel -= 1
+                if vm.heap.fuel <= 0 { return .Tick }
+            },
+            .TailCall => {
+                let n = if i.b == 0 { vm.top - a - 1 } else { i.b.to_u64() - 1 }
+                if vm.call(Args { at: a, n, want: 0 }, true)? is .Some(e) { return e }
+                vm.heap.fuel -= 1
+                if vm.heap.fuel <= 0 { return .Tick }
+            },
+            .Return => {
+                let n = if i.b == 0 { vm.top - a } else { i.b.to_u64() - 1 }
+                let at = fr.at.to_u64()
+                let s: [Value] = vm.stack.view_of_mut()
+                let j: u64 = 0
+                while j < n {
+                    s[at + j] = s[a + j]
+                    j += 1
+                }
+                vm.frames.truncate(depth)
+                if depth > 0 && vm.frames[depth - 1].kind == .Lua {
+                    if fr.want == 0 {
+                        vm.top = at + n
+                    } else {
+                        let want = fr.want.to_u64() - 1
+                        while j < want {
+                            s[at + j] = .Nil
+                            j += 1
+                        }
+                    }
+                } else if vm.settle(at, n, fr.want)? is .Some(e) { return e }
+            },
+            _ => {
+                if vm.heap.wants_gc() { vm.collect() }
+                if vm.slow(i, base)? is .Some(e) { return e }
+                if i.op == .ForLoop { return .Tick }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+/// Calls the value in the slot `c.at`. Returns when a native function is done or a Lua function is
+/// ready to run.
+fn Vm.call(mut vm: Vm, c: Args, tail: bool) -> Option<Exit> fails { Raise } {
+    match vm.begin(c, tail)? {
+        .Results { at, n, want } => vm.settle(at, n, want)?,
+        .Running => .None,
+        .Exit(e) => .Some(e),
+    }
+}
+
+fn Vm.begin(mut vm: Vm, args: Args, tail: bool) -> Began fails { Raise } {
+    let c = args
+    loop {
+        let id: u32 = NONE
+        if vm.stack[c.at] is .Func(f) { id = f } else {
+            let .Func(f) = vm.meta_of(vm.stack[c.at], vm.names.call) else { fail vm.type_error("call", c.at) }
+            // The object becomes the first argument.
+            vm.room(c.at + c.n + 1)?
+            let j = c.at + c.n + 1
+            while j > c.at {
+                vm.stack[j] = vm.stack[j - 1]
+                j -= 1
+            }
+            vm.stack[c.at] = .Func(f)
+            c.n += 1
+            id = f
+        }
+        let native = vm.heap.funcs[id.to_u64()].native
+        if native == NONE {
+            vm.enter(id, c, tail && c.at == args.at)?
+            return .Running
+        }
+        if vm.gc_stress || vm.heap.wants_gc() {
+            // The arguments may be above the registers of the frame.
+            let top = vm.top
+            vm.top = std.num.max(top, c.at + c.n + 1)
+            vm.collect()
+            vm.top = top
+        }
+        vm.room(c.at + c.n)?
+        match vm.native(native, c)? {
+            .Ret(n) => return .Results { at: c.at, n, want: c.want },
+            .At { at, n, want } => return .Results { at, n, want },
+            .Host(h) => return .Exit(.Host { id: h, args: c }),
+            .Call(next) => c = next,
+        }
+    }
+}
+
+/// Makes a frame for a Lua function.
+@inline
+fn Vm.enter(mut vm: Vm, id: u32, args: Args, tail: bool) fails { Raise } {
+    let c = args
+    let proto = vm.heap.funcs[id.to_u64()].proto
+    let params = vm.protos.at[proto.to_u64()].params.to_u64()
+    let vararg = vm.protos.at[proto.to_u64()].vararg
+    if tail {
+        // The caller is done, so its slots are free.
+        vm.heap.work(c.n / 8)
+        let fr = vm.frames[vm.frames.len() - 1]
+        let to = fr.at.to_u64()
+        let j: u64 = 0
+        while j <= c.n {
+            vm.stack[to + j] = vm.stack[c.at + j]
+            j += 1
+        }
+        c = Args { at: to, n: c.n, want: fr.want }
+        vm.frames.truncate(vm.frames.len() - 1)
+    } else if vm.frames.len() >= MAX_FRAMES { fail vm.heap.fail("stack overflow") }
+    vm.room(c.at + c.n + params + 1)?
+    let base = c.at + 1
+    let extra: u64 = 0
+    let s: [Value] = vm.stack.view_of_mut()
+    let j = c.n
+    while j < params {
+        s[base + j] = .Nil
+        j += 1
+    }
+    if vararg && c.n > params {
+        // The parameters move above the extra arguments.
+        extra = c.n - params
+        base += c.n
+        for p in 0..params { s[base + p] = s[c.at + 1 + p] }
+        // `at + 1 + params` up to `base` are the extra ones.
+    }
+    vm.frames.push(Frame {
+        tail, base: base.to_u32(), func: id, proto, at: c.at.to_u32(), want: c.want, extra: extra.to_u32(),
+    })
+}
+
+/// Hands `n` results in the slots from `at` to whatever waits for them. `want` is what the call
+/// asked for.
+fn Vm.settle(mut vm: Vm, from: u64, count: u64, wanted: u32) -> Option<Exit> fails { Raise } {
+    let at = from
+    let n = count
+    let want = wanted
+    loop {
+        if vm.frames.len() == 0 {
+            if vm.current == MAIN { return .Some(.Done(n)) }
+            // A coroutine is done. `resume` or `wrap` waits in the thread that started it.
+            let t = vm.current.to_u64()
+            let parent = vm.threads[t].parent
+            let values: Vec<Value> = []
+            for i in 0..n { values.push(vm.stack[at + i]) }
+            vm.switch(parent, .Dead)
+            let f = vm.pop()
+            at = f.at.to_u64()
+            n = vm.give(at, f.kind == .Resume, values)?
+            want = f.want
+            continue
+        }
+        let f = vm.frames[vm.frames.len() - 1]
+        let base = f.base.to_u64()
+        match f.kind {
+            .Lua => {
+                if want == 0 {
+                    vm.top = at + n
+                } else {
+                    let j = n
+                    while j < want.to_u64() - 1 {
+                        vm.stack[at + j] = .Nil
+                        j += 1
+                    }
+                }
+                return .None
+            },
+            .Pcall | .Xpcall => {
+                let _ = vm.pop()
+                vm.stack[base] = .Bool(true)
+                at = base
+                n += 1
+                want = f.want
+            },
+            .Handler => {
+                let _ = vm.pop()
+                if n == 0 { vm.stack[base + 1] = .Nil }
+                vm.stack[base] = .Bool(false)
+                at = base
+                n = 2
+                want = f.want
+            },
+            .Text => {
+                let _ = vm.pop()
+                vm.stack[base] = if n == 0 { .Nil } else { vm.stack[at] }
+                at = base
+                let ok = vm.stack[at] is .Str(_) || vm.stack[at] is .Num(_)
+                if !ok { fail vm.heap.fail("'tostring' must return a string to 'print'") }
+                n = 1
+                want = f.want
+            },
+            .Load | .Gsub | .Sort | .Each => {
+                let v: Value = if n == 0 { .Nil } else { vm.stack[at] }
+                // The next call, or the results in the slots from `base`.
+                match (match f.kind {
+                    .Load => vm.load_step(f, v)?,
+                    .Gsub => vm.gsub_step(f, v)?,
+                    .Sort => vm.sort_step(f, v)?,
+                    _ => vm.each_step(f, v)?,
+                }) {
+                    .Call(next) => match vm.begin(next, false)? {
+                        .Results { at: a2, n: n2, want: w2 } => {
+                            at = a2
+                            n = n2
+                            want = w2
+                        },
+                        .Running => return .None,
+                        .Exit(e) => return .Some(e),
+                    },
+                    .Ret(done) => {
+                        let _ = vm.pop()
+                        vm.drop_job()
+                        at = base
+                        n = done
+                        want = f.want
+                    },
+                    _ => return .None,
+                }
+            },
+            .Meta => {
+                let _ = vm.pop()
+                vm.stack[f.x.to_u64()] = if n == 0 { .Nil } else { vm.stack[at] }
+                return .None
+            },
+            .Quiet => {
+                let _ = vm.pop()
+                return .None
+            },
+            .Compare => {
+                let _ = vm.pop()
+                let yes = n > 0 && truthy(vm.stack[at])
+                if yes == f.flag { vm.frames[vm.frames.len() - 1].pc = f.x }
+                return .None
+            },
+            .Concat => {
+                let _ = vm.pop()
+                vm.stack[base + f.x.to_u64()] = if n == 0 { .Nil } else { vm.stack[at] }
+                return vm.concat(base, f.x.to_u64() + 1, f.at.to_u64())?
+            },
+            .Next => {
+                let _ = vm.pop()
+                for i in 0..f.x.to_u64() { vm.stack[base + i] = if i < n { vm.stack[at + i] } else { .Nil } }
+                return .None
+            },
+            .Resume | .Wrap => fail vm.heap.fail_plain("cannot resume non-suspended coroutine"),
+        }
+    }
+}
+
+/// The host did what it was asked for and left `n` results.
+pub fn Vm.host_done(mut vm: Vm, args: Args, n: u64) -> Option<Exit> {
+    let r: Option<Option<Exit>> = try { .Some(vm.settle(args.at, n, args.want)?) } catch { Raise {} => .None }
+    if r is .Some(e) { return e }
+    vm.unwind()
+}
+
+/// The host function raised the error in `heap.err`.
+pub fn Vm.host_failed(mut vm: Vm) -> Option<Exit> { vm.unwind() }
+
+/// Starts a frame that waits for a call.
+fn Vm.wait(mut vm: Vm, f: Frame) fails { Raise } {
+    if vm.nested >= MAX_NESTED {
+        let plain = is_native_kind(f.kind)
+        fail if plain { vm.heap.fail_plain("C stack overflow") } else { vm.heap.fail("C stack overflow") }
+    }
+    vm.nested += 1
+    vm.frames.push(f)
+}
+
+/// Removes the top frame, which is not a Lua function.
+fn Vm.pop(mut vm: Vm) -> Frame {
+    let f = vm.frames[vm.frames.len() - 1]
+    vm.frames.truncate(vm.frames.len() - 1)
+    vm.nested -= 1
+    f
+}
+
+/// True for frames that stand for a native function. The others belong to an instruction.
+fn is_native_kind(k: Kind) -> bool {
+    match k {
+        .Pcall | .Xpcall | .Handler | .Resume | .Wrap | .Text | .Load | .Gsub | .Sort | .Each => true,
+        _ => false,
+    }
+}
+
+/// Calls a metamethod for the current instruction. `f` says what happens with its results.
+fn Vm.meta_call(mut vm: Vm, func: Value, args: [Value], f: Frame) -> Option<Exit> fails { Raise } {
+    let fr = vm.frames[vm.frames.len() - 1]
+    let at = fr.base.to_u64() + vm.protos.at[fr.proto.to_u64()].regs.to_u64()
+    vm.room(at + args.len())?
+    vm.stack[at] = func
+    for i in 0..args.len() { vm.stack[at + 1 + i] = args[i] }
+    vm.wait(f)?
+    let want: u32 = if f.kind == .Quiet { 1 } else if f.kind == .Next { 0 } else { 2 }
+    vm.call(Args { at, n: args.len(), want }, false)?
+}
+
+// ---------------------------------------------------------------------------
+// Coroutines
+
+/// Makes `to` the current thread.
+fn Vm.switch(mut vm: Vm, to: u32, leave: Status) {
+    let a = vm.current.to_u64()
+    let b = to.to_u64()
+    std.mem.swap(mut vm.stack, mut vm.threads[a].stack)
+    std.mem.swap(mut vm.frames, mut vm.threads[a].frames)
+    vm.threads[a].top = vm.top
+    vm.threads[a].status = leave
+    std.mem.swap(mut vm.stack, mut vm.threads[b].stack)
+    std.mem.swap(mut vm.frames, mut vm.threads[b].frames)
+    vm.top = vm.threads[b].top
+    vm.threads[b].status = .Running
+    vm.current = to
+    if leave == .Dead {
+        vm.threads[a].stack = []
+        vm.threads[a].frames = []
+    }
+}
+
+/// Puts values in the slots from `at`, after `true` if `ok`. Returns how many there are.
+fn Vm.give(mut vm: Vm, at: u64, ok: bool, values: Vec<Value>) -> u64 fails { Raise } {
+    vm.room(at + values.len() + 1)?
+    let j = at
+    if ok {
+        vm.stack[j] = .Bool(true)
+        j += 1
+    }
+    for v in values {
+        vm.stack[j] = v
+        j += 1
+    }
+    j - at
+}
+
+pub fn Vm.new_thread(mut vm: Vm, func: Value) -> Value fails { Raise } {
+    vm.heap.reserve(1000)?
+    vm.heap.used += 1000
+    let t = blank_thread(.Suspended)
+    t.stack.push(func)
+    t.top = 1
+    for i in 1..vm.threads.len() {
+        // Free ones are at the front in practice, and a script can't have many.
+        if vm.threads[i].mark == .Free {
+            vm.threads[i] = move t
+            return .Thread(i.to_u32())
+        }
+        if i > 64 { break }
+    }
+    vm.threads.push(move t)
+    .Thread((vm.threads.len() - 1).to_u32())
+}
+
+/// `coroutine.resume` and calls of a function from `coroutine.wrap`. The arguments for the
+/// coroutine are in the slots from `first`.
+pub fn Vm.resume(mut vm: Vm, id: u32, c: Args, first: u64, kind: Kind) -> Did fails { Raise } {
+    let t = id.to_u64()
+    let status = vm.threads[t].status
+    if status != .Suspended {
+        let msg = match status {
+            .Dead => "cannot resume dead coroutine",
+            .Running => "cannot resume running coroutine",
+            .Normal => "cannot resume normal coroutine",
+            _ => "cannot resume non-suspended coroutine",
+        }
+        if kind == .Wrap { fail vm.heap.fail(msg) }
+        vm.stack[c.at] = .Bool(false)
+        vm.stack[c.at + 1] = .Str(vm.heap.intern(msg))
+        return .Ret(2)
+    }
+    let values: Vec<Value> = []
+    for i in first..c.at + 1 + c.n { values.push(vm.stack[i]) }
+    if vm.nested >= MAX_NESTED - 1 {
+        vm.stack[c.at] = .Bool(false)
+        if kind == .Wrap { fail vm.heap.fail("C stack overflow") }
+        vm.stack[c.at + 1] = .Str(vm.heap.intern("C stack overflow"))
+        return .Ret(2)
+    }
+    vm.wait(Frame { kind, base: c.at.to_u32(), at: c.at.to_u32(), want: c.want })?
+    let parent = vm.current
+    vm.switch(id, .Normal)
+    vm.threads[t].parent = parent
+    if vm.threads[t].started {
+        let at = vm.threads[t].at.to_u64()
+        let n = vm.give(at, false, values)?
+        return .At { at, n, want: vm.threads[t].want }
+    }
+    vm.threads[t].started = true
+    vm.room(values.len() + 1)?
+    let n = vm.give(1, false, values)?
+    .Call(Args { at: 0, n, want: 0 })
+}
+
+/// `coroutine.yield`
+pub fn Vm.yield_values(mut vm: Vm, c: Args) -> Did fails { Raise } {
+    let ok = vm.current != MAIN
+    for f in vm.frames { if f.kind != .Lua { ok = false } }
+    if !ok { fail vm.heap.fail_plain("attempt to yield across metamethod/C-call boundary") }
+    let t = vm.current.to_u64()
+    vm.threads[t].at = c.at.to_u32()
+    vm.threads[t].want = c.want
+    let values: Vec<Value> = []
+    for i in 0..c.n { values.push(vm.stack[c.at + 1 + i]) }
+    vm.switch(vm.threads[t].parent, .Suspended)
+    let f = vm.pop()
+    let at = f.at.to_u64()
+    let n = vm.give(at, f.kind == .Resume, values)?
+    .At { at, n, want: f.want }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+
+/// The position at `level`, looking only at the first `from` frames.
+fn Vm.position_upto(vm: Vm, level: u64, from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let left = level
+    let i = from
+    while i > 0 {
+        i -= 1
+        let f = vm.frames[i]
+        if f.kind != .Lua && !is_native_kind(f.kind) { continue }
+        left -= 1
+        if left == 0 {
+            if f.kind != .Lua { return out }
+            let p = vm.protos.at[f.proto.to_u64()]
+            out.push_bytes(vm.heap.bytes(p.source))
+            out.push(':')
+            push_int(mut out, p.lines[std.num.max(f.pc, 1).to_u64() - 1].to_i64())
+            out.push_bytes(": ")
+            return out
+        }
+        if f.tail {
+            left -= 1
+            if left == 0 { return out }
+        }
+    }
+    out
+}
+
+/// The position of a function in the call stack: level 1 is the one that runs, or that called the
+/// native function that runs. Empty for a native function.
+fn Vm.position(vm: Vm, level: u64) -> Vec<u8> { vm.position_upto(level, vm.frames.len()) }
+
+/// The position of the Lua code that is running or waiting for the current native step.
+fn Vm.lua_place(vm: Vm) -> Vec<u8> {
+    let n = vm.frames.len()
+    if n > 0 {
+        let k = vm.frames[n - 1].kind
+        if k == .Gsub || k == .Sort || k == .Each || k == .Load { return vm.position_upto(1, n - 1) }
+    }
+    vm.position(1)
+}
+
+/// Takes the error in `heap.err` to the function that catches it. Returns if there is none.
+fn Vm.unwind(mut vm: Vm) -> Option<Exit> {
+    loop {
+        vm.failed = vm.place()
+        if vm.heap.err_at {
+            vm.heap.err_at = false
+            if vm.heap.err is .Str(id) {
+                let text = vm.lua_place()
+                text.push_bytes(vm.heap.bytes(id))
+                vm.heap.err = .Str(vm.heap.intern(text))
+            }
+        }
+        let err = vm.heap.err
+        let caught: Option<Frame> = .None
+        while vm.frames.len() > 0 {
+            let f = vm.frames[vm.frames.len() - 1]
+            if f.kind == .Lua {
+                vm.frames.truncate(vm.frames.len() - 1)
+                continue
+            }
+            let _ = vm.pop()
+            if f.kind == .Load || f.kind == .Gsub || f.kind == .Sort || f.kind == .Each { vm.drop_job() }
+            // `load` returns the error of its reader.
+            if f.kind == .Pcall || f.kind == .Xpcall || f.kind == .Handler || f.kind == .Load {
+                caught = .Some(f)
+                break
+            }
+        }
+        let next: Option<Option<Exit>> = try { .Some(vm.catch_error(caught, err)?) } catch { Raise {} => .None }
+        // Another error came up on the way: go on with that one.
+        if next is .Some(e) { return e }
+    }
+}
+
+fn Vm.catch_error(mut vm: Vm, caught: Option<Frame>, thrown: Value) -> Option<Exit> fails { Raise } {
+    let err = thrown
+    if caught is .Some(f) {
+        let base = f.base.to_u64()
+        if f.kind == .Xpcall {
+            let handler = vm.stack[base]
+            vm.wait(Frame { kind: .Handler, base: f.base, at: f.at, want: f.want })?
+            vm.stack[base + 1] = handler
+            vm.stack[base + 2] = err
+            return vm.call(Args { at: base + 1, n: 1, want: 2 }, false)?
+        }
+        // `pcall` gets the message of an error with fields.
+        if f.kind == .Pcall && vm.err != NONE && err is .Table(t) {
+            let text = vm.field(t, vm.err)
+            if text is .Str(_) || text is .Num(_) { err = text }
+        }
+        vm.stack[base] = if f.kind == .Load { .Nil } else { .Bool(false) }
+        vm.stack[base + 1] = if f.kind == .Handler { .Str(vm.heap.intern("error in error handling")) } else { err }
+        return vm.settle(base, 2, f.want)?
+    }
+    if vm.current == MAIN { return .Some(.Failed) }
+    let parent = vm.threads[vm.current.to_u64()].parent
+    vm.switch(parent, .Dead)
+    let f = vm.pop()
+    if f.kind == .Wrap {
+        vm.heap.err = err
+        vm.heap.err_at = err is .Str(_)
+        fail Raise {}
+    }
+    let at = f.at.to_u64()
+    vm.stack[at] = .Bool(false)
+    vm.stack[at + 1] = err
+    vm.settle(at, 2, f.want)?
+}
+
+/// How the source calls the value in a slot, as in "local 'x'".
+fn Vm.describe(vm: Vm, slot: u64) -> Option<Hint> {
+    if vm.frames.len() == 0 { return .None }
+    let f = vm.frames[vm.frames.len() - 1]
+    if f.kind != .Lua || slot < f.base.to_u64() || f.pc == 0 { return .None }
+    let p = vm.protos.at[f.proto.to_u64()]
+    for h in p.hints { if h.pc == f.pc - 1 && h.reg.to_u64() == slot - f.base.to_u64() { return .Some(h) } }
+    .None
+}
+
+/// "attempt to <what> <name> (a <type> value)" for the value in a slot.
+fn Vm.type_error(mut vm: Vm, what: str, slot: u64) -> Raise {
+    let kind = type_name(vm.stack[slot])
+    if vm.describe(slot) is .Some(h) {
+        let name = vm.name_text(h.name)
+        let word = match h.kind { .Local => "local", .Global => "global", .Up => "upvalue", .Field => "field", .Method => "method" }
+        return vm.heap.fail("attempt to $what $word '$name' (a $kind value)")
+    }
+    vm.heap.fail("attempt to $what a $kind value")
+}
+
+fn Vm.name_text(vm: Vm, id: u32) -> str {
+    if id == NONE { return "?" }
+    std.text.from_utf8_lossy(vm.heap.bytes(id))
+}
+
+/// "bad argument" with the name that the call used.
+@cold
+pub fn Vm.bad_arg(mut vm: Vm, c: Args, index: u64, msg: str) -> Raise {
+    let n = index
+    let name = "?"
+    if vm.describe(c.at) is .Some(h) {
+        name = vm.name_text(h.name)
+        if h.kind == .Method {
+            n -= 1
+            if n == 0 { return vm.heap.fail("calling '$name' on bad self ($msg)") }
+        }
+    }
+    vm.heap.fail("bad argument #$n to '$name' ($msg)")
+}
+
+// ---------------------------------------------------------------------------
+// Metamethods and the instructions that may need one
+
+/// The metamethod `name` of a value, or nil.
+pub fn Vm.meta_of(vm: Vm, v: Value, name: u32) -> Value {
+    let m = match v {
+        .Table(t) => vm.heap.tables[t.to_u64()].meta,
+        .Str(_) => vm.string_meta,
+        _ => NONE,
+    }
+    if m == NONE { .Nil } else { vm.heap.get_str(m, name) }
+}
+
+/// Reads `object[key]` into the slot `dst`. The object is in `slot`, for messages.
+fn Vm.index(mut vm: Vm, first: Value, key: Value, dst: u64, slot: u64) -> Option<Exit> fails { Raise } {
+    let object = first
+    for round in 0..100 {
+        let handler: Value = .Nil
+        if object is .Table(t) {
+            let v = vm.heap.get(t, key)
+            if !(v is .Nil) {
+                vm.stack[dst] = v
+                return .None
+            }
+            handler = vm.meta_of(object, vm.names.index)
+            if handler is .Nil {
+                vm.stack[dst] = .Nil
+                return .None
+            }
+        } else {
+            handler = vm.meta_of(object, vm.names.index)
+            if handler is .Nil {
+                if round == 0 { fail vm.type_error("index", slot) }
+                let kind = type_name(object)
+                fail vm.heap.fail("attempt to index a $kind value")
+            }
+        }
+        if handler is .Func(_) {
+            return vm.meta_call(handler, [object, key], Frame { kind: .Meta, base: 0, x: dst.to_u32() })?
+        }
+        object = handler
+    }
+    fail vm.heap.fail("loop in gettable")
+}
+
+/// `object[key] = val`
+fn Vm.set_index(mut vm: Vm, first: Value, key: Value, val: Value, slot: u64) -> Option<Exit> fails { Raise } {
+    let object = first
+    for round in 0..100 {
+        let handler: Value = .Nil
+        if object is .Table(t) {
+            let meta = vm.heap.tables[t.to_u64()].meta
+            if meta != NONE && vm.heap.get(t, key) is .Nil { handler = vm.heap.get_str(meta, vm.names.newindex) }
+            if handler is .Nil {
+                if vm.heap.tables[t.to_u64()].readonly { fail vm.heap.fail("Attempt to modify a readonly table") }
+                vm.heap.set(t, key, val)?
+                return .None
+            }
+        } else {
+            handler = vm.meta_of(object, vm.names.newindex)
+            if handler is .Nil {
+                if round == 0 { fail vm.type_error("index", slot) }
+                let kind = type_name(object)
+                fail vm.heap.fail("attempt to index a $kind value")
+            }
+        }
+        if handler is .Func(_) {
+            return vm.meta_call(handler, [object, key, val], Frame { kind: .Quiet, base: 0 })?
+        }
+        object = handler
+    }
+    fail vm.heap.fail("loop in settable")
+}
+
+/// Arithmetic with strings or metamethods.
+fn Vm.arith(mut vm: Vm, op: Op, a: Value, b: Value, dst: u64, left: u64, right: u64) -> Option<Exit> fails { Raise } {
+    let x = vm.heap.number(a)
+    let y = vm.heap.number(b)
+    if x is .Some(p) && y is .Some(q) {
+        vm.stack[dst] = .Num(match op {
+            .Add | .AddK => p + q,
+            .Sub | .SubK => p - q,
+            .Mul | .MulK => p * q,
+            .Div | .DivK => p / q,
+            .Mod | .ModK => modulo(p, q),
+            .Pow | .PowK => power(p, q),
+            _ => -p,
+        })
+        return .None
+    }
+    let name = match op {
+        .Add | .AddK => vm.names.add,
+        .Sub | .SubK => vm.names.sub,
+        .Mul | .MulK => vm.names.mul,
+        .Div | .DivK => vm.names.div,
+        .Mod | .ModK => vm.names.modulo,
+        .Pow | .PowK => vm.names.pow,
+        _ => vm.names.unm,
+    }
+    let f = vm.meta_of(a, name)
+    if f is .Nil { f = vm.meta_of(b, name) }
+    if f is .Nil {
+        if x is .None { fail vm.type_error("perform arithmetic on", left) }
+        fail vm.type_error("perform arithmetic on", right)
+    }
+    vm.meta_call(f, [a, b], Frame { kind: .Meta, base: 0, x: dst.to_u32() })?
+}
+
+fn less_bytes(a: [u8], b: [u8], or_equal: bool) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i += 1
+    }
+    if or_equal { a.len() <= b.len() } else { a.len() < b.len() }
+}
+
+/// `a < b` or `a <= b` when it needs no metamethod.
+pub fn Heap.less(h: Heap, a: Value, b: Value, or_equal: bool) -> Option<bool> {
+    if a is .Num(x) && b is .Num(y) { return .Some(if or_equal { x <= y } else { x < y }) }
+    if a is .Str(x) && b is .Str(y) { return .Some(less_bytes(h.bytes(x), h.bytes(y), or_equal)) }
+    .None
+}
+
+pub fn Vm.compare_error(mut vm: Vm, a: Value, b: Value) -> str {
+    let x = type_name(a)
+    let y = type_name(b)
+    if x == y { "attempt to compare two $x values" } else { "attempt to compare $x with $y" }
+}
+
+/// The handler both values share, or nil. Two objects only compare with the same one.
+fn Vm.shared_meta(vm: Vm, a: Value, b: Value, name: u32) -> Value {
+    let f = vm.meta_of(a, name)
+    if f is .Nil || !same(f, vm.meta_of(b, name)) { .Nil } else { f }
+}
+
+/// A comparison that jumps to `x` when its result is `want`.
+fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, want: bool, x: u32) -> Option<Exit> fails { Raise } {
+    if vm.heap.less(a, b, or_equal) is .Some(r) {
+        if r == want { vm.frames[vm.frames.len() - 1].pc = x }
+        return .None
+    }
+    let same_type = type_name(a) == type_name(b)
+    if same_type {
+        let f = vm.shared_meta(a, b, if or_equal { vm.names.le } else { vm.names.lt })
+        if !(f is .Nil) {
+            return vm.meta_call(f, [a, b], Frame { kind: .Compare, base: 0, flag: want, x })?
+        }
+        if or_equal {
+            // a <= b is not (b < a).
+            let g = vm.shared_meta(b, a, vm.names.lt)
+            if !(g is .Nil) {
+                return vm.meta_call(g, [b, a], Frame { kind: .Compare, base: 0, flag: !want, x })?
+            }
+        }
+    }
+    let msg = vm.compare_error(a, b)
+    fail vm.heap.fail(msg)
+}
+
+/// Joins the `count` values from the slot `first` into the slot `dst`, from right to left.
+fn Vm.concat(mut vm: Vm, first: u64, count: u64, dst: u64) -> Option<Exit> fails { Raise } {
+    let n = count
+    while n > 1 {
+        // The run of strings and numbers at the end.
+        let run: u64 = 0
+        let size: u64 = 0
+        while run < n {
+            match vm.stack[first + n - 1 - run] {
+                .Str(id) => size += vm.heap.bytes(id).len(),
+                .Num(_) => size += 24,
+                _ => break,
+            }
+            run += 1
+        }
+        if run < 2 {
+            let a = vm.stack[first + n - 2]
+            let b = vm.stack[first + n - 1]
+            let f = vm.meta_of(a, vm.names.concat)
+            if f is .Nil { f = vm.meta_of(b, vm.names.concat) }
+            if f is .Nil {
+                let left = a is .Str(_) || a is .Num(_)
+                fail vm.type_error("concatenate", if left { first + n - 1 } else { first + n - 2 })
+            }
+            return vm.meta_call(f, [a, b], Frame { kind: .Concat, base: first.to_u32(), x: (n - 2).to_u32(), at: dst.to_u32() })?
+        }
+        vm.heap.reserve(size + 64)?
+        vm.heap.work(size / 64)
+        let out: Vec<u8> = Vec.with_capacity(size)
+        for i in n - run..n {
+            match vm.stack[first + i] {
+                .Str(id) => out.push_bytes(vm.heap.bytes(id)),
+                .Num(x) => push_number(mut out, x),
+                _ => {},
+            }
+        }
+        n = n - run + 1
+        vm.stack[first + n - 1] = vm.heap.str_move(move out)?
+    }
+    vm.stack[dst] = vm.stack[first]
+    .None
+}
+
+/// The instructions that `exec` doesn't do itself, or not with these operands.
+fn Vm.slow(mut vm: Vm, i: Instr, base: u64) -> Option<Exit> fails { Raise } {
+    let fr = vm.frames[vm.frames.len() - 1]
+    let a = base + i.a.to_u64()
+    let b = base + i.b.to_u64()
+    let c = base + i.c.to_u64()
+    let x = i.x.to_u64()
+    let p = fr.proto.to_u64()
+    match i.op {
+        .NewCell => vm.stack[a] = .Cell(vm.heap.cell(vm.stack[a])?),
+        .GetGlobal => return vm.index(.Table(vm.globals), vm.protos.at[p].consts[x], a, a)?,
+        .SetGlobal => return vm.set_index(.Table(vm.globals), vm.protos.at[p].consts[x], vm.stack[a], a)?,
+        .GetTable => return vm.index(vm.stack[b], vm.stack[c], a, b)?,
+        .GetField => return vm.index(vm.stack[b], vm.protos.at[p].consts[x], a, b)?,
+        .SetTable => return vm.set_index(vm.stack[a], vm.stack[b], vm.stack[c], a)?,
+        .SetField => return vm.set_index(vm.stack[a], vm.protos.at[p].consts[x], vm.stack[b], a)?,
+        .NewTable => {
+            let fields: u64 = if i.b == 0 { 0 } else { 1u64 << (i.b.to_u64() - 1) }
+            vm.stack[a] = .Table(vm.heap.table(x, fields)?)
+        },
+        .Method => {
+            let object = vm.stack[b]
+            vm.stack[a + 1] = object
+            return vm.index(object, vm.protos.at[p].consts[x], a, b)?
+        },
+        .Add | .Sub | .Mul | .Div | .Mod | .Pow => return vm.arith(i.op, vm.stack[b], vm.stack[c], a, b, c)?,
+        .AddK | .SubK | .MulK | .DivK | .ModK | .PowK => return vm.arith(i.op, vm.stack[b], vm.protos.at[p].consts[x], a, b, b)?,
+        .Neg => return vm.arith(i.op, vm.stack[b], vm.stack[b], a, b, b)?,
+        .Len => fail vm.type_error("get length of", b),
+        .Concat => return vm.concat(b, i.c.to_u64(), a)?,
+        .Eq => {
+            let f = vm.shared_meta(vm.stack[a], vm.stack[b], vm.names.eq)
+            let want = i.c != 0
+            if f is .Nil {
+                if !want { vm.frames[vm.frames.len() - 1].pc = i.x }
+            } else { return vm.meta_call(f, [vm.stack[a], vm.stack[b]], Frame { kind: .Compare, base: 0, flag: want, x: i.x })? }
+        },
+        .Lt => return vm.compare(vm.stack[a], vm.stack[b], false, i.c != 0, i.x)?,
+        .Le => return vm.compare(vm.stack[a], vm.stack[b], true, i.c != 0, i.x)?,
+        .LtK => return vm.compare(vm.stack[a], vm.protos.at[p].consts[i.b.to_u64()], false, i.c != 0, i.x)?,
+        .LeK => return vm.compare(vm.stack[a], vm.protos.at[p].consts[i.b.to_u64()], true, i.c != 0, i.x)?,
+        .GtK => return vm.compare(vm.protos.at[p].consts[i.b.to_u64()], vm.stack[a], false, i.c != 0, i.x)?,
+        .GeK => return vm.compare(vm.protos.at[p].consts[i.b.to_u64()], vm.stack[a], true, i.c != 0, i.x)?,
+        .ForPrep => {
+            let start = vm.heap.number(vm.stack[a])
+            let limit = vm.heap.number(vm.stack[a + 1])
+            let step = vm.heap.number(vm.stack[a + 2])
+            let .Some(s) = start else { fail vm.heap.fail("'for' initial value must be a number") }
+            let .Some(l) = limit else { fail vm.heap.fail("'for' limit must be a number") }
+            let .Some(t) = step else { fail vm.heap.fail("'for' step must be a number") }
+            vm.stack[a] = .Num(s)
+            vm.stack[a + 1] = .Num(l)
+            vm.stack[a + 2] = .Num(t)
+            // Now it can be done the usual way.
+            vm.frames[vm.frames.len() - 1].pc -= 1
+        },
+        .ForCall => {
+            let f = vm.stack[a]
+            let ok = f is .Func(_) || !(vm.meta_of(f, vm.names.call) is .Nil)
+            if !ok { fail vm.type_error("call", a) }
+            return vm.meta_call(f, [vm.stack[a + 1], vm.stack[a + 2]], Frame { kind: .Next, base: (a + 3).to_u32(), x: i.c.to_u32() })?
+        },
+        .SetList => {
+            let .Table(t) = vm.stack[a] else { return .None }
+            let n = if i.b == 0 { vm.top - a - 1 } else { i.b.to_u64() }
+            let end = x + n - 1
+            let have = vm.heap.tables[t.to_u64()].array.len()
+            if n > 0 && end > have { vm.heap.resize(t, end, vm.heap.tables[t.to_u64()].room.to_u64())? }
+            for j in 0..n { vm.heap.tables[t.to_u64()].array[x - 1 + j] = vm.stack[a + 1 + j] }
+        },
+        .Closure => {
+            let id = vm.protos.at[p].protos[x]
+            let n = vm.protos.at[id.to_u64()].ups.len()
+            let ups: Vec<u32> = Vec.with_capacity(n)
+            for j in 0..n {
+                let d = vm.protos.at[id.to_u64()].ups[j]
+                if !d.local { ups.push(vm.heap.funcs[fr.func.to_u64()].ups[d.index.to_u64()]) }
+                else if vm.stack[base + d.index.to_u64()] is .Cell(cell) { ups.push(cell) }
+            }
+            vm.stack[a] = .Func(vm.heap.closure(id, move ups)?)
+        },
+        .Varargs => {
+            let have = fr.extra.to_u64()
+            let n = if i.b == 0 { have } else { i.b.to_u64() - 1 }
+            vm.room(a + n)?
+            vm.heap.work(n / 8)
+            for j in 0..n { vm.stack[a + j] = if j < have { vm.stack[base - have + j] } else { .Nil } }
+            if i.b == 0 { vm.top = a + n }
+        },
+        _ => {},
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// The host's side
+
+/// Compiles a chunk into a function. The name is how messages call it.
+pub fn Vm.load(mut vm: Vm, src: [u8], name: str) -> Value fails { Raise } {
+    let source = vm.heap.intern(name)
+    let chunk = vm.heap.intern("@$name")
+    let proto = compile(mut vm.heap, mut vm.protos, src, source, chunk)?
+    .Func(vm.heap.closure(proto, [])?)
+}
+
+/// Prepares a call. `run` does it. Nothing else may be running.
+pub fn Vm.start(mut vm: Vm, func: Value, args: [Value]) fails { Raise } {
+    vm.frames.clear()
+    vm.nested = 0
+    vm.room(args.len() + 1)?
+    vm.stack[0] = func
+    for i in 0..args.len() { vm.stack[1 + i] = args[i] }
+    vm.top = args.len() + 1
+    let .Func(id) = func else { return }
+    if vm.heap.wants_gc() { vm.collect() }
+    vm.enter(id, Args { at: 0, n: args.len(), want: 0 }, false)?
+}
+
+/// Collects after a script, when nothing that it left on the stack is in use.
+pub fn Vm.clean(mut vm: Vm) {
+    for slot in mut vm.stack { slot = .Nil }
+    vm.collect()
+    vm.heap.kept = vm.heap.used
+}
+
+/// Drops whatever is running, for the end of a script or a kill.
+pub fn Vm.stop(mut vm: Vm) {
+    if vm.current != MAIN {
+        let from = vm.current
+        vm.switch(MAIN, .Dead)
+        let _ = from
+    }
+    vm.frames.clear()
+    for j in vm.jobs { vm.heap.untemp(j.cost) }
+    vm.jobs.clear()
+    vm.nested = 0
+    vm.top = 0
+    vm.heap.err = .Nil
+    if vm.stack.len() > 65_536 {
+        vm.stack = []
+        vm.collect()
+        let _ = try { vm.room(0)? } catch { Raise {} => { vm.top = 0 } }
+    }
+}

@@ -1,0 +1,119 @@
+/// Lua values and the objects they point to.
+namespace pulse.lua
+
+/// A value. Everything but the plain ones is an index into a pool of the `Heap`.
+@derive(Copy)
+pub enum Value {
+    Nil
+    Bool(bool)
+    Num(f64)
+    Str(u32)
+    Table(u32)
+    Func(u32)
+    Thread(u32)
+    /// `cjson.null`, the only userdata there is.
+    Null
+    /// Only in a register: a local that a closure captured. It never reaches a script.
+    Cell(u32)
+}
+
+/// A Lua error is on its way. The value is in `Heap.err`.
+@derive(Copy)
+pub struct Raise {}
+
+/// No object. Index 0 of every pool is unused.
+pub const NONE: u32 = 0u32
+
+@derive(Copy, Eq)
+pub enum Mark { Free, White, Black }
+
+/// Every string is stored once, so two strings are equal when their ids are.
+pub struct StrObj {
+    pub bytes: Vec<u8>
+    pub hash: u32
+    /// The next string in the same bucket, or the next free slot.
+    pub next: u32
+    pub mark: Mark
+}
+
+@derive(Copy)
+pub struct Node {
+    pub key: Value
+    pub val: Value
+}
+
+pub struct TableObj {
+    /// The values of the keys 1 to `array.len()`.
+    pub array: Vec<Value>
+    /// All other keys, in the order they came. A removed key stays with the value nil until the
+    /// next rehash, so a script can clear fields while it walks the table.
+    pub nodes: Vec<Node>
+    /// Finds a node by hash once there are more than `SCAN` of them. Holds index + 1.
+    pub slots: Vec<u32>
+    /// How many nodes fit before a rehash: 0 or a power of two.
+    pub room: u32
+    /// The metatable, or `NONE`.
+    pub meta: u32
+    /// Where the last `next` stopped.
+    pub hint: u32
+    pub readonly: bool
+    pub mark: Mark
+}
+
+pub struct FuncObj {
+    /// For a native function its id, else `NONE`.
+    pub native: u32
+    pub proto: u32
+    /// The captured locals, as cells. A native function can keep one value in `bound`.
+    pub ups: Vec<u32>
+    pub bound: Value
+    pub mark: Mark
+}
+
+@derive(Copy)
+pub struct CellObj {
+    pub value: Value
+    pub mark: Mark
+}
+
+pub fn type_name(v: Value) -> str {
+    match v {
+        .Nil => "nil",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Table(_) => "table",
+        .Func(_) => "function",
+        .Thread(_) => "thread",
+        .Null => "userdata",
+        .Cell(_) => "nil",
+    }
+}
+
+@inline(always)
+pub fn truthy(v: Value) -> bool {
+    match v {
+        .Nil => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+@inline(always)
+pub fn is_nil(v: Value) -> bool { v is .Nil }
+
+/// Equal without metamethods.
+@inline(always)
+pub fn same(a: Value, b: Value) -> bool {
+    match a {
+        .Nil => b is .Nil,
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Num(x) => match b { .Num(y) => x == y, _ => false },
+        .Str(x) => match b { .Str(y) => x == y, _ => false },
+        .Table(x) => match b { .Table(y) => x == y, _ => false },
+        .Func(x) => match b { .Func(y) => x == y, _ => false },
+        .Thread(x) => match b { .Thread(y) => x == y, _ => false },
+        .Null => b is .Null,
+        .Cell(x) => match b { .Cell(y) => x == y, _ => false },
+    }
+}

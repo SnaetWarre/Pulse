@@ -160,7 +160,7 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("expired_subkeys:${ctx.db.expired_subkeys}\r\nexpired_subkeys_active:${ctx.db.swept_subkeys}\r\n")
     b.push_str("expired_keys:${ctx.db.expired_keys}\r\nexpired_keys_active:${ctx.db.swept_keys}\r\nexpired_stale_perc:0.00\r\n")
     push_zeros(mut b, "expired_time_cap_reached_count expire_cycle_cpu_milliseconds")
-    b.push_str("evicted_keys:${ctx.db.evicted}\r\nblessed_keys:${ctx.db.blessed}\r\nevicted_clients:${ctx.bounds.evicted}\r\nevicted_scripts:0\r\n")
+    b.push_str("evicted_keys:${ctx.db.evicted}\r\nblessed_keys:${ctx.db.blessed}\r\nevicted_clients:${ctx.bounds.evicted}\r\nevicted_scripts:${ctx.scripts.evicted}\r\n")
     let exceeded = if ctx.over_since == 0 { 0 } else { ctx.now_ms - ctx.over_since }
     b.push_str("total_eviction_exceeded_time:${ctx.over_ms + exceeded}\r\ncurrent_eviction_exceeded_time:$exceeded\r\n")
     b.push_str("keyspace_hits:${ctx.db.hits}\r\nkeyspace_misses:${ctx.db.misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")

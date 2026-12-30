@@ -17,7 +17,7 @@
 Pulse is a small in-memory data store that speaks the Redis protocol. It is written in [Blood](https://blood-lang.org), a new systems language from Anomaly.
 
 - **Works with Redis clients.** Pulse speaks RESP2 and RESP3, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it.
-- **Behaves like Redis 8.12.2.** It has [239 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, places, HyperLogLog and keys. We send the same bytes to both servers and compare the replies.
+- **Behaves like Redis 8.12.2.** It has [239 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams, arrays, places, HyperLogLog and keys, and runs Lua scripts and functions. We send the same bytes to both servers and compare the replies.
 - **TLS 1.2 and 1.3 when asked.** `tls-port` beside the plain port, with Redis's `tls-*` settings, certificate verification and client certificates, through the system's OpenSSL 3 loaded only when TLS is configured.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart if you ask.** `--aof <path>` writes every change to an append-only file and replays it on startup.
@@ -110,6 +110,7 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Transactions | 5 | 32 of 32 |
 | Pub/sub, with shard channels | 9 | 138 of 138 |
 | Connections, with client-side caching | 6 | 154 of 154 |
+| Scripting, with functions | 23 | 122 of 122 |
 
 A case is one request or a short series, in RESP2 and RESP3. The 2 that differ need `MIGRATE`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
 
@@ -181,7 +182,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ## Known limitations
 
-- Vector sets, Lua, replication and clustering are not supported yet.
+- Vector sets, Lua's interactive debugger, replication and clustering are not supported yet. Lua scripts, functions and the cjson, cmsgpack, struct and bit libraries work; [docs/redis-8.md](docs/redis-8.md#what-differs-from-redis) lists the small differences.
 - TLS needs OpenSSL 3 shared libraries on the machine, and Linux/Unix. The outgoing TLS client is implemented and unit-tested but no command uses it yet; TLS 1.0 and 1.1 are refused by OpenSSL's default security level.
 - Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
@@ -206,6 +207,8 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 blood check && blood lint && blood test
 python3 tests/integration.py --pulse ./pulse --network io_uring
 python3 tests/integration.py --pulse ./pulse --network epoll
+python3 tests/lua_diff.py
+python3 tests/scripting_diff.py --pulse ./pulse --calls 20000
 ```
 
 The integration tests need Python 3, `openssl` and a C compiler, and `redis-server` and `redis-cli` 8.12.2. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts with `--aof`, shutdown, and TLS over both networks with certificates made at test time. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone. [`tests/compat`](tests/compat/README.md) holds the larger comparison behind the table under [Commands](#commands).

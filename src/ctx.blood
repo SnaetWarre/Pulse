@@ -256,6 +256,8 @@ pub struct Session {
     /// Its place in `Ctx.users`.
     pub user: u64 = 0
     pub restricted_pubsub: bool = false
+    /// SCRIPT DEBUG YES or SYNC on this connection.
+    pub script_debug: bool = false
     /// Blocking state.
     pub blocked: bool = false
     /// The blocked command gets no reply, because of CLIENT REPLY.
@@ -275,6 +277,8 @@ pub struct Session {
     /// Whether a queued command may need more memory.
     pub multi_grows: bool = false
     pub in_exec: bool = false
+    /// It stands for a script of that client. Then `in_exec` is true as well.
+    pub script: bool = false
     /// How many commands EXEC is running.
     pub exec_len: u64 = 0
     pub block_args: Vec<Vec<u8>> = []
@@ -413,6 +417,11 @@ pub struct Ctx {
     pub loading: bool = false
     pub shutdown: bool = false
     pub users: pulse.acl.Users = pulse.acl.Users {}
+    pub scripts: pulse.script.Scripts = pulse.script.Scripts {}
+    /// How long a script may run before others get BUSY, 0 for as long as it likes.
+    pub busy_ns: u64 = 5_000_000_000
+    /// Collect Lua garbage before every instruction and native call, for tests.
+    pub lua_gc_stress: bool = false
     /// What ACL GENPASS makes passwords from: random bytes that never leave the server, and a count.
     pub secret: [u8; 32] = [0; 32]
     pub secrets_made: u64 = 0
@@ -567,6 +576,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
+    if eq_ci(name, "busy-reply-threshold") { ctx.busy_ns = ctx.config_u64(name).saturating_mul(1_000_000) }
     if eq_ci(name, "array-slice-size") { ctx.shape.slice = ctx.config_u64(name) }
     if eq_ci(name, "array-sparse-kmin") { ctx.shape.kmin = ctx.config_u64(name) }
     if eq_ci(name, "array-sparse-kmax") { ctx.shape.kmax = ctx.config_u64(name) }

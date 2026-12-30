@@ -16,6 +16,7 @@ import os
 import random
 import re
 import resource
+import select
 import shutil
 import signal
 import ssl
@@ -402,10 +403,10 @@ class Conn:
         except ConnClosed:
             raise ConnClosed("connection closed before reply")
         raw.extend(first)
-        if first in (b"+", b"-", b":"):
+        if first in (b"+", b"-", b":", b",", b"#", b"("):
             line = self._read_line(raw)
             return bytes(raw), (first, line)
-        if first == b"$":
+        if first in (b"$", b"="):
             line = self._read_line(raw)
             try:
                 n = int(line)
@@ -3046,6 +3047,342 @@ def unread_replies_with_events(ctx):
         ctx.check("memory", used < 150_000_000, f"{used} bytes in use")
         want = reply_bulk(value)
         ctx.check("replies", all(c.read_reply_raw()[0] == want for _ in range(n)))
+
+
+# Some answers of scripts are arrays in arrays, 8000 deep.
+sys.setrecursionlimit(50_000)
+
+
+def script_words(text):
+    """The words of a line of scripts.txt, where quotes hold words with spaces together."""
+    escapes = {"n": b"\n", "r": b"\r", "t": b"\t"}
+    out = []
+    for m in re.finditer(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'|(\S+)', text):
+        if m[1] is None:
+            out.append((m[2] if m[2] is not None else m[3]).encode())
+            continue
+        out.append(b"".join(
+            bytes([int(x[1], 16)]) if x[1] else escapes.get(x[2], x[2].encode()) if x[2] else x[0].encode()
+            for x in re.finditer(r"\\x([0-9a-f]{2})|\\(.)|[^\\]+", m[1])))
+    return out
+
+
+def resp_items(raw):
+    """Splits a RESP array reply into the raw bytes of its items."""
+    def span(at):
+        tag = raw[at:at + 1]
+        end = raw.index(b"\r\n", at) + 2
+        if tag in (b"*", b"~", b">", b"%"):
+            n = int(raw[at + 1:end - 2])
+            if n < 0:
+                return end
+            for _ in range(n * (2 if tag == b"%" else 1)):
+                end = span(end)
+            return end
+        if tag in (b"$", b"!", b"="):
+            n = int(raw[at + 1:end - 2])
+            return end if n < 0 else end + n + 2
+        return end
+    if not raw.startswith(b"*"):
+        return None
+    end = raw.index(b"\r\n") + 2
+    n = int(raw[1:end - 2])
+    if n < 0:
+        return None
+    items = []
+    for _ in range(n):
+        nxt = span(end)
+        items.append(raw[end:nxt])
+        end = nxt
+    return items
+
+
+def run_script_lines(ctx, srv, lines):
+    """Runs a block of scripts.txt. Returns each line with its answer."""
+    clients = {}
+    out = []
+    for line in lines:
+        m = re.match(r"(\w+): ?(.*)", line)
+        name, text = m.groups() if m else ("", line)
+        if text.startswith("sleep "):
+            time.sleep(float(text[6:]))
+            continue
+        if name not in clients:
+            clients[name] = Conn(srv.host, srv.port, timeout=10)
+        c = clients[name]
+        if text == "close":
+            clients.pop(name).close()
+        elif text == "??":
+            c.settimeout(0.5)
+            got = b""
+            try:
+                while True:
+                    got += c.read_reply_raw()[0]
+            except TimeoutError:
+                c.settimeout(10)
+            out.append((line, got))
+        else:
+            if text != "?":
+                c.send(resp(*script_words(text.removeprefix("! "))))
+            if text.startswith("! "):
+                time.sleep(0.05)
+            else:
+                try:
+                    raw = c.read_reply_raw()[0]
+                except TimeoutError:
+                    raise AssertionError(f"no answer to {line} on port {srv.port}")
+                # Client numbers differ.
+                raw = re.sub(rb"(\r\nid\r\n):\d+", rb"\1:N", raw)
+                # The order of libraries that FUNCTION LIST returns is unspecified.
+                words = script_words(text)
+                if len(words) >= 2 and words[0].upper() == b"FUNCTION" and words[1].upper() == b"LIST":
+                    items = resp_items(raw)
+                    if items is not None:
+                        head_end = raw.index(b"\r\n") + 2
+                        raw = raw[:head_end] + b"".join(sorted(items))
+                out.append((line, raw))
+    for c in clients.values():
+        c.close()
+    return out
+
+
+@test("script_answers", checks=("same",), timeout=120)
+def script_answers(ctx):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts.txt")) as f:
+        blocks = [[l for l in b.splitlines() if not l.startswith("#")] for b in f.read().split("\n\n")]
+    blocks = list(filter(None, blocks))
+    pairs = [(ctx.start_target(), ctx.start_redis()) for _ in blocks]
+
+    def run(job):
+        pair, lines = job
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            ours, theirs = pool.map(lambda srv: run_script_lines(ctx, srv, lines), pair)
+        for a, b in zip(ours, theirs):
+            ctx.check("same", a == b, f"pulse {a!r} redis {b!r}")
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(run, zip(pairs, blocks)))
+
+
+@test("script_limit_fixes", checks=("clock", "dump", "compile", "sort", "memory"), pulse_only=True, timeout=60)
+def script_limit_fixes(ctx):
+    srv = ctx.start_pulse(extra_args=["--busy-reply-threshold", "50"])
+    base = read_rss_bytes(srv.proc.pid)
+    with ctx.conn(srv, timeout=20) as c:
+        raw = c.command("EVAL", "local a=os.clock() local s=0 for i=1,100000 do s=s+i end return {a>0,a<60,os.clock()>=a}", "0")[0]
+        ctx.check("clock", raw == b"*3\r\n:1\r\n:1\r\n:1\r\n", repr(raw))
+        raw = c.command("EVAL", "local ok,r=pcall(string.dump,function() return 1 end) return {ok,tostring(r)}", "0")[0]
+        ctx.check("dump", b"unable to dump given function" in raw and raw.startswith(b"*2\r\n$-1\r\n"), repr(raw))
+        t0 = time.monotonic()
+        raw = c.command("EVAL", "local s=string.rep('do end ',11000000) local f,e=loadstring(s) return {type(f),tostring(e)}", "0")[0]
+        ctx.check("compile", time.monotonic() - t0 < 3 and b"not enough memory" in raw and raw.startswith(b"*2\r\n$3\r\nnil"), repr(raw))
+        grown = read_rss_bytes(srv.proc.pid) - base
+        ctx.check("memory", grown < 450 << 20, f"grew {grown} bytes")
+        raw = c.command("EVAL", "local t={} for i=1,400000 do t[i]=400000-i end local d=0 local function cmp(a,b) d=d+1 if d<199 then table.sort(t,cmp) else error('stop') end return a<b end local ok,e=pcall(table.sort,t,cmp) return {ok,tostring(e)}", "0")[0]
+        ctx.check("sort", b"C stack overflow" in raw, repr(raw))
+        grown = read_rss_bytes(srv.proc.pid) - base
+        ctx.check("memory", grown < 450 << 20, f"grew {grown} bytes")
+
+
+@test("script_takes_long", checks=("busy", "kill", "orphan", "waits", "stop"), pulse_only=True)
+def script_takes_long(ctx):
+    path = os.path.join(ctx.tmpdir, "long.aof")
+    srv = ctx.start_pulse(aof=path, extra_args=["--busy-reply-threshold", "30"])
+    forever = "redis.call('get','x') while true do end"
+    with ctx.conn(srv) as a, ctx.conn(srv) as b, ctx.conn(srv) as w:
+        # What was sent behind the script waits for it, and the others hear at once that they can't have anything.
+        a.send(resp("EVAL", forever, "0") + resp("PING"))
+        time.sleep(0.15)
+        for _ in range(50):
+            t0 = time.monotonic()
+            raw = b.command("GET", "x")[0]
+            ctx.check("busy", raw.startswith(b"-BUSY ") and time.monotonic() - t0 < 1, repr(raw))
+        ctx.check("kill", b.command("SCRIPT", "KILL")[0] == b"+OK\r\n")
+        raw = a.read_reply_raw()[0]
+        ctx.check("kill", raw.startswith(b"-ERR Script killed by user"), repr(raw))
+        ctx.check("kill", a.read_reply_raw()[0] == b"+PONG\r\n")
+        # A script goes on without its client.
+        gone = Conn(srv.host, srv.port)
+        gone.send(resp("EVAL", forever, "0"))
+        time.sleep(0.15)
+        gone.close()
+        time.sleep(0.1)
+        ctx.check("orphan", b.command("PING")[0].startswith(b"-BUSY "))
+        ctx.check("orphan", b.command("SCRIPT", "KILL")[0] == b"+OK\r\n")
+        wait_until(lambda: b.command("PING")[0] == b"+PONG\r\n")
+        # A client that waits for a key gets it only after the script, and an EXEC goes on behind one.
+        w.send(resp("BLPOP", "list", "0"))
+        time.sleep(0.05)
+        slow = "redis.call('rpush','list','a') for i=1,20000000 do end redis.call('rpush','list','b') return redis.call('llen','list')"
+        a.send(b"".join(resp(*x) for x in (("MULTI",), ("SET", "x", "1"), ("EVAL", slow, "0"), ("INCR", "x"), ("EXEC",))))
+        for _ in range(4):
+            a.read_reply_raw()
+        raw = a.read_reply_raw()[0]
+        ctx.check("waits", raw == b"*3\r\n+OK\r\n:2\r\n:2\r\n", repr(raw))
+        ctx.check("waits", w.read_reply_raw()[1][1][1] == (b"$", b"a"))
+        # What a script did before the server stopped is not in the log, because it was not done.
+        a.send(resp("EVAL", "redis.call('set','half',1) while true do end", "0"))
+        time.sleep(0.15)
+        ctx.check("stop", b.command("SCRIPT", "KILL")[0].startswith(b"-UNKILLABLE "))
+        ctx.check("stop", b.command("SHUTDOWN")[0].startswith(b"-BUSY "))
+        b.send(resp("SHUTDOWN", "NOSAVE"))
+        wait_until(lambda: srv.proc.poll() is not None)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("stop", c.command("MGET", "x", "half")[1][1] == [(b"$", b"2"), (b"$", None)])
+
+
+@test("script_log", checks=("whole", "single", "functions", "cut", "damaged"), pulse_only=True)
+def script_log(ctx):
+    path = os.path.join(ctx.tmpdir, "script.aof")
+    library = "#!lua name=lib\nredis.register_function('both',function(k) redis.call('set',k[1],1) return redis.call('set',k[2],1) end)"
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        c.command("EVAL", "redis.call('set','a',1) redis.call('incr','a')", "0")
+        c.command("EVAL", "redis.call('set','b',1)", "0")
+        c.command("EVAL", "redis.set_repl(redis.REPL_NONE) redis.call('set','quiet',1)", "0")
+        c.command("FUNCTION", "LOAD", library)
+        c.command("FCALL", "both", "2", "c", "d")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    with open(path, "rb") as f:
+        log = f.read()
+    multi, end = resp("MULTI"), resp("EXEC")
+    ctx.check("whole", multi in log and multi + resp("set", "a", "1") not in b"" and resp("set", "a", "1") + resp("incr", "a") + end in log, repr(log))
+    ctx.check("single", end + resp("set", "b", "1") + resp("FUNCTION", "LOAD", library) + multi in log, repr(log))
+    ctx.check("single", b"quiet" not in log and b"EVAL" not in log)
+    ctx.check("whole", log.endswith(resp("set", "c", "1") + resp("set", "d", "1") + end), repr(log))
+
+    def start_with(data):
+        with open(path, "wb") as f:
+            f.write(data)
+        return ctx.start_pulse(aof=path)
+
+    srv = start_with(log)
+    with ctx.conn(srv) as c:
+        ctx.check("functions", c.command("FCALL", "both", "2", "e", "f")[0] == b"+OK\r\n")
+        ctx.check("functions", c.command("DBSIZE")[0] == b":6\r\n")
+    srv.stop()
+    # Without its end nothing of a transaction counts, wherever the file stops.
+    last = log.rindex(multi)
+    for cut in (len(log) - 1, len(log) - len(end), len(log) - len(end) - 5, last + len(multi) + 3, last + len(multi), last + 4):
+        srv = start_with(log[:cut])
+        with ctx.conn(srv) as c:
+            raw = c.command("MGET", "a", "b", "c", "d")[1][1]
+            ctx.check("cut", raw == [(b"$", b"2"), (b"$", b"1"), (b"$", None), (b"$", None)], f"{cut}: {raw!r}")
+            ctx.check("cut", c.command("FCALL", "both", "2", "e", "f")[0] == b"+OK\r\n")
+        srv.stop()
+        with open(path, "rb") as f:
+            ctx.check("cut", f.read() == log[:last] + multi + resp("set", "e", "1") + resp("set", "f", "1") + end)
+    # Damage anywhere else is not something to guess about.
+    for bad in (multi + multi + end, end, log[:last] + multi + multi + end + log):
+        with open(path, "wb") as f:
+            f.write(bad)
+        failed = False
+        try:
+            ctx.start_pulse(aof=path).stop()
+        except RuntimeError as e:
+            failed = "exited" in str(e)
+        ctx.check("damaged", failed, repr(bad[:80]))
+
+
+@test("script_aof_restart", checks=("error", "data", "libs", "gone"), pulse_only=True, timeout=60)
+def script_aof_restart(ctx):
+    """A script that fails keeps its writes, and function changes come back with the log."""
+    path = os.path.join(ctx.tmpdir, "script_restart.aof")
+    lib1 = "#!lua name=one\nredis.register_function('g',function() return 2 end)\nredis.register_function('f',function(k) redis.call('set',k[1],'v') return 1 end)"
+    lib2 = "#!lua name=two\nredis.register_function('h',function() return 3 end)"
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        raw = c.command("EVAL", "redis.call('set','a',1) redis.call('incr','a') error('boom')", "0")[0]
+        ctx.check("error", raw.startswith(b"-ERR ") and b"boom" in raw, repr(raw))
+        c.command("EVAL", "redis.call('select',1) redis.call('set','b',2) redis.call('set','c',3)", "0")
+        c.command("SELECT", "0")
+        c.command("FUNCTION", "LOAD", lib1)
+        c.command("FUNCTION", "LOAD", lib2)
+        payload = c.command("FUNCTION", "DUMP")[1][1]
+        c.command("FCALL", "f", "1", "k1")
+        c.command("FUNCTION", "DELETE", "one")
+        c.command("FUNCTION", "FLUSH")
+        c.command("FUNCTION", "RESTORE", payload)
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("data", c.command("GET", "a")[0] == b"$1\r\n2\r\n")
+        ctx.check("data", c.command("SELECT", "1")[0] == b"+OK\r\n" and c.command("GET", "b")[0] == b"$1\r\n2\r\n"
+                  and c.command("GET", "c")[0] == b"$1\r\n3\r\n")
+        c.command("SELECT", "0")
+        ctx.check("libs", c.command("FCALL", "g", "0")[0] == b":2\r\n" and c.command("FCALL", "h", "0")[0] == b":3\r\n")
+        ctx.check("data", c.command("GET", "k1")[0] == b"$1\r\nv\r\n")
+        ctx.check("libs", c.command("FUNCTION", "LIST", "LIBRARYNAME", "missing")[0] == b"*0\r\n")
+        c.command("FUNCTION", "DELETE", "one")
+        c.command("FUNCTION", "DELETE", "two")
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        ctx.check("gone", c.command("FCALL", "g", "0")[0].startswith(b"-ERR Function not found"))
+        ctx.check("data", c.command("GET", "a")[0] == b"$1\r\n2\r\n")
+
+
+@test("script_limits", checks=("answers", "alive", "memory", "hidden"), pulse_only=True, timeout=120)
+def script_limits(ctx):
+    hostile = [
+        "local t={} while true do t[#t+1]=('x'):rep(100000)..#t end",
+        "local s='x' while true do s=s..s end",
+        "local t={} for i=1,1e9 do t[i]={i} end",
+        "local function f() return f()+1 end return f()",
+        "local function f(...) return f(1,...) end return f()",
+        "return ('x'):rep(1e10)",
+        "return ('x'):rep(1000):rep(1000):rep(1000)",
+        "local s=('x'):rep(1e6) local t={} for i=1,1000 do t[i]=s end return t",
+        "local s=('x'):rep(1e6) local t={} for i=1,1000 do t[i]=s end return #table.concat(t)",
+        "local s=('x'):rep(1e8) return redis.call('mset',s,s,s,s,s,s,s,s)",
+        "local t={} t[1]=t return t",
+        "local t={} for i=1,1e5 do t={t} end return t",
+        "local t={} for i=1,1e5 do t={t} end return cjson.encode(t)",
+        "return cjson.decode(('['):rep(1e6))",
+        "return cmsgpack.unpack(('\\145'):rep(1e6))",
+        "return string.format('%'..('0'):rep(1000)..'d',1)",
+        "return table.concat({},'x',1,1e9)",
+        "return {unpack({},1,1e8)}",
+        "return loadstring(('('):rep(1e5)..'1'..(')'):rep(1e5))()",
+        "return loadstring('return '..('-'):rep(1e5)..'1')",
+        "local c c=coroutine.wrap(function() return coroutine.wrap(c)() end) return c()",
+        "local t=setmetatable({},{__index=function(t,k) return t[k] end}) return t.x",
+        "local t={} setmetatable(t,{__index=t}) return t.x",
+        "return string.rep('a',1e6):find(('a*'):rep(100)..'b')",
+    ]
+
+    def end(srv, src):
+        with Conn(srv.host, srv.port, timeout=60) as c, Conn(srv.host, srv.port, timeout=60) as other:
+            c.send(resp("EVAL", src, "0"))
+            # Anything that takes long can be ended.
+            if not select.select([c.sock], [], [], 3)[0]:
+                other.command("SCRIPT", "KILL")
+            return c.read_reply_raw()[0]
+
+    def run(part):
+        srv = ctx.start_pulse(extra_args=["--busy-reply-threshold", "100"])
+        before = read_rss_bytes(srv.proc.pid)
+        for src in hostile[part::4]:
+            raw = end(srv, src)
+            ctx.check("answers", raw[:1] in (b"-", b"$", b":", b"*"), f"{src}: {raw[:200]!r}")
+            with ctx.conn(srv) as c:
+                raw = c.command("EVAL", "return 1", "0")[0]
+                ctx.check("alive", raw == b":1\r\n", f"{src}: {raw!r}")
+        after = read_rss_bytes(srv.proc.pid)
+        ctx.check("memory", after < before + 200_000_000, f"{before} {after}")
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(run, range(4)))
+    srv = ctx.start_pulse()
+    # A script keeps nothing for the next one, and reaches nothing outside.
+    with ctx.conn(srv) as c:
+        for src in ("x=1", "string.x=1", "redis.call=nil", "_G.x=1", "getmetatable('').__index=nil", "setmetatable(_G,{})", "rawset(_G,'x',1)", "rawset(string,'x',1)", "table.insert(redis,1)"):
+            raw = c.command("EVAL", src, "0")[0]
+            ctx.check("hidden", raw.startswith(b"-ERR "), f"{src}: {raw!r}")
+        for name in ("io", "require", "dofile", "loadfile", "package", "debug", "print", "os.execute", "os.getenv", "getfenv", "setfenv", "newproxy", "module"):
+            raw = c.command("EVAL", f"return type({name})", "0")[0]
+            ctx.check("hidden", raw.startswith(b"-ERR ") or raw == b"$3\r\nnil\r\n", f"{name}: {raw!r}")
 
 
 @test("aof_wait_for_disk", checks=("reply", "timeout", "synced"), pulse_only=True, timeout=60)
@@ -6128,19 +6465,35 @@ def tls_failed_config_no_leak(ctx):
     port, tls_port = two_ports()
     srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
     admin = ctx.conn(srv)
-    bad_key = os.path.join(os.path.dirname(files["root.pem"]), "missing-key.pem")
-    args = ("CONFIG", "SET", "tls-client-cert-file", files["client.pem"], "tls-client-key-file", bad_key)
-    raw, _ = admin.command(*args)
-    assert raw.startswith(b"-ERR CONFIG SET failed"), raw
-    time.sleep(0.05)
-    before = read_rss_bytes(srv.proc.pid)
-    for _ in range(1000):
+    missing_dir = os.path.dirname(files["root.pem"])
+    cases = (
+        ("cert", ("CONFIG", "SET", "tls-cert-file", os.path.join(missing_dir, "missing-cert.pem"))),
+        ("client", ("CONFIG", "SET", "tls-client-cert-file", files["client.pem"],
+                    "tls-client-key-file", os.path.join(missing_dir, "missing-key.pem"))),
+    )
+    ok = True
+    detail = []
+    for label, args in cases:
         raw, _ = admin.command(*args)
-        if not raw.startswith(b"-ERR CONFIG SET failed"):
-            raise AssertionError(f"unexpected reply: {raw!r}")
-    after = read_rss_bytes(srv.proc.pid)
-    # Without freeing the rebuilt context this grows by about 70 MiB.
-    ctx.check("bounded", after - before < 45 * 1024 * 1024, f"grew {after - before} bytes (before {before}, after {after})")
+        assert raw.startswith(b"-ERR CONFIG SET failed"), raw
+        # Warm one stretch, then compare the next stretch with it. A CStr arena slot leaked
+        # per path string would add about 4 KiB per call, or 4 MiB over 1000 calls.
+        for _ in range(1000):
+            raw, _ = admin.command(*args)
+            if not raw.startswith(b"-ERR CONFIG SET failed"):
+                raise AssertionError(f"unexpected reply: {raw!r}")
+        time.sleep(0.05)
+        before = read_rss_bytes(srv.proc.pid)
+        for _ in range(1000):
+            raw, _ = admin.command(*args)
+            if not raw.startswith(b"-ERR CONFIG SET failed"):
+                raise AssertionError(f"unexpected reply: {raw!r}")
+        time.sleep(0.05)
+        after = read_rss_bytes(srv.proc.pid)
+        detail.append(f"{label} grew {after - before} bytes (before {before}, after {after})")
+        if after - before >= 1024 * 1024:
+            ok = False
+    ctx.check("bounded", ok, "; ".join(detail))
     assert tls_ping(ctx, tls_port)
     ctx.check("still_works", True)
     admin.close()
