@@ -211,6 +211,8 @@ pub enum Push {
     Lost(Receiver, u64)
     /// A line for everyone that sent MONITOR.
     Shown(Vec<u8>)
+    /// A shard channel left with its slot.
+    Unsub { to: Receiver, channel: Vec<u8>, count: u64 }
 }
 
 /// A message queued by PUBLISH and the keyspace event hook, with everyone it goes to.
@@ -257,6 +259,8 @@ pub enum Errand {
     Unblock
     /// A WAIT or WAITAOF whose replicas caught up.
     ReplWait
+    /// Its slot moved to another node: reply -MOVED with the slot and owner index.
+    Moved(u16, u16)
 }
 
 /// One connection's state. Owned by the connection, passed to command handlers.
@@ -278,8 +282,6 @@ pub struct Session {
     /// What a command under CLIENT REPLY OFF or SKIP sends all the same.
     pub loud: std.bytes.Bytes = std.bytes.Bytes.new()
     pub authenticated: bool = true
-    /// Authenticated as a cluster internal connection (SYNCSLOTS).
-    pub internal_conn: bool = false
     /// Its place in `Ctx.users`.
     pub user: u64 = 0
     pub restricted_pubsub: bool = false
@@ -1310,6 +1312,41 @@ pub fn Ctx.kill(mut ctx: Ctx, slot: u64) {
     ctx.db.news = true
     ctx.orders.push_front(Order { fd: ctx.clients[slot].fd, sid: ctx.clients[slot].id, what: .Kill })
     ctx.remove_client(slot, ctx.clients[slot].id)
+}
+
+/// Reacts to changed slot ownership: blocked clients on lost slots get -MOVED and
+/// sharded subscribers of lost slots are unsubscribed.
+pub fn Ctx.cluster_slot_change(mut ctx: Ctx) {
+    if !ctx.cluster.on { return }
+    let touched = false
+    for slot in 0..ctx.clients.len() {
+        let c = ctx.clients[slot]
+        if !c.blocked || c.postponed || c.id == 0 || c.wait.turn == 0 || c.wait.keys.len() == 0 { continue }
+        let s = pulse.crc.key_slot(c.wait.keys[0].view_of())
+        let owner = ctx.cluster.owners[s.to_u64()]
+        if owner != pulse.cluster.NONE && !ctx.cluster.slot_local(s) {
+            let before = ctx.orders.len()
+            ctx.order(slot, .Moved(s, owner))
+            if ctx.orders.len() != before { touched = true }
+        }
+    }
+    for slot in 1..ctx.clients.len() {
+        if ctx.clients[slot].id == 0 || ctx.clients[slot].subs.len() == 0 || ctx.clients[slot].subs[SHARD].len() == 0 { continue }
+        let names = ctx.clients[slot].subs[SHARD].keys_view().to_vec()
+        for name in names {
+            let owned: Vec<u8> = name.clone()
+            let s = pulse.crc.key_slot(owned.view_of())
+            if ctx.cluster.slot_local(s) { continue }
+            let sid = ctx.clients[slot].id
+            let fd = ctx.clients[slot].fd
+            let _ = ctx.leave_topic(sid, owned.view_of(), SHARD)
+            let _ = ctx.clients[slot].subs[SHARD].remove(owned.clone())
+            let left = ctx.sub_count(slot, SHARD)
+            ctx.pushes.push_back(.Unsub { to: Receiver { sid, fd }, channel: owned, count: left })
+            touched = true
+        }
+    }
+    if touched { ctx.db.news = true }
 }
 
 /// Holds back the current command of `ses` until the pause ends.

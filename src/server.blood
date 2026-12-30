@@ -399,7 +399,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
 
     // The counter only goes up, so what loading adds to it must be taken off again.
     let unloaded = std.perf.heap_bytes()
-    pulse.cluster.init(mut ctx, ctx.now_ms)
+    pulse.cluster.init(mut ctx, ctx.now_ms)?
     if ctx.cluster.on {
         let _ = ctx.config_set(b"databases", "1")
         if pulse.cluster_io.start(mut ctx, ctx.now_ms) is .Some(why) {
@@ -451,12 +451,23 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Unix, std.sy
             || ctx.stream_slots.len() > 0 && streams_pumpable(ctx, conns) {
             .Some(0)
         } else {
-            next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.db.will_fold() || ctx.save.busy(ctx.dirty) || pulse.backup.busy(ctx) { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on() || ctx.tls.handshakes > 0 || ctx.cluster.on, next_sweep, next_sync, std.sys.Clock.now())
+            next_timeout(ctx.aof.is_some(), if ctx.db.expiring() || ctx.db.will_fold() || ctx.save.busy(ctx.dirty) || pulse.backup.busy(ctx) { 1u64 } else { 0u64 }, ears_failed(ctx) || ctx.bounds.on() || ctx.tls.handshakes > 0, next_sweep, next_sync, std.sys.Clock.now())
         }
+        let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
         let timeout = if ctx.next_wake() != 0 {
-            let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
         } else { base_timeout }
+        let timeout: Option<u64> = if ctx.cluster.on {
+            let cnext = pulse.cluster_io.next_wake(ctx, wall_now_ms)
+            if cnext == 0 { timeout } else {
+                let delay = if cnext <= wall_now_ms { 0u64 } else { (cnext - wall_now_ms).to_u64() }
+                let ns = delay * 1_000_000u64
+                match timeout {
+                    .None => Option.Some(ns),
+                    .Some(t) => Option.Some(if ns < t { ns } else { t }),
+                }
+            }
+        } else { timeout }
         let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
         let now_ns = std.sys.Clock.now()
         let wall_ns = std.sys.Clock.wall().ns
@@ -1918,6 +1929,17 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
         let .Some(i) = slot_of(conns, o.fd, o.sid) else { continue }
         match o.what {
             .Kill => drop_client(mut ctx, mut conns[i]),
+            .Moved(slot, owner) => {
+                let from = conns[i].outbox.len()
+                let silent = conns[i].session.silent_wait
+                let ep = pulse.cluster.redirect_to(ctx.cluster, owner.to_u64())
+                let text = std.bytes.Bytes.new()
+                text.push_str("MOVED $slot $ep")
+                pulse.resp.error(mut conns[i].outbox, text.view_of())
+                end_wait(mut ctx, mut conns[i], from)
+                if silent { conns[i].outbox.truncate(from) }
+                served.push_back(i)
+            },
             .GiveUp | .Unblock | .ReplWait => {
                 let from = conns[i].outbox.len()
                 let silent = conns[i].session.silent_wait
@@ -2092,6 +2114,15 @@ priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
                     conns[i].outbox.push_bytes(line.view_of())
                     pushed(mut ctx, mut conns[i], mut list, lim)
                 }
+            },
+            .Unsub { to, channel, count } => {
+                let .Some(i) = slot_of(conns, to.fd, to.sid) else { continue }
+                pulse.resp.push(mut conns[i].outbox, conns[i].session.resp, 3u64)
+                pulse.resp.bulk(mut conns[i].outbox, "sunsubscribe")
+                pulse.resp.bulk(mut conns[i].outbox, channel.view_of())
+                pulse.resp.integer(mut conns[i].outbox, count.to_i64())
+                ctx.refresh_pubsub_mode(mut conns[i].session)
+                pushed(mut ctx, mut conns[i], mut list, lim)
             },
         }
     }

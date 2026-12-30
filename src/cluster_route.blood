@@ -134,10 +134,6 @@ pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     }
     let self_is_master = st.nodes[0].is_master()
     if owner == 0 {
-        if write && ctx.cluster_io.write_fence.len() == pulse.cluster.SLOTS
-            && ctx.cluster_io.write_fence[slot.to_u64()] != 0 {
-            return reply_error(mut out, "TRYAGAIN Slot is being migrated")
-        }
         // Migrating slots: existing keys stay here, missing ones are asked for at the target.
         let target = st.migrating[slot.to_u64()]
         if target != pulse.cluster.NONE {
@@ -158,6 +154,9 @@ pub fn before_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     // The slot belongs to another node.
     let importing = st.importing[slot.to_u64()] != pulse.cluster.NONE
     if importing && (asking || pulse.table.FLAGS[id] & pulse.table.FLAG_ASKING != 0) {
+        if keys.len() > 1 {
+            return reply_error(mut out, "TRYAGAIN Multiple keys request during rehashing of slot")
+        }
         return allow(mut ctx, slot)
     }
     // A replica serves reads of its master's slots when the client said READONLY, and always
@@ -231,10 +230,6 @@ pub fn script_check(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], id:
         return .Some(b"ERR Script attempted to access a non local key in a cluster node".to_vec())
     }
     let write = is_write(p, buf, id)
-    if write && ctx.cluster_io.write_fence.len() == pulse.cluster.SLOTS
-        && ctx.cluster_io.write_fence[slot.to_u64()] != 0 {
-        return .Some(b"TRYAGAIN Slot is being migrated".to_vec())
-    }
     let serving_master = st.nodes[0].is_master() && pulse.cluster_io.owned_by_node(ctx, 0) > 0
     if serving_master && !pulse.cluster_io.majority_healthy(ctx) {
         if !(st.allow_reads_when_down && !write) {

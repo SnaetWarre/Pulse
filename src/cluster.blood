@@ -98,7 +98,6 @@ pub struct State {
     pub endpoint_kind: u8 = 0
     /// Claims that must be saved, so the event loop writes nodes.conf.
     pub dirty: bool = false
-    /// The cluster secret sent in the bus extension, for internal connections.
     pub my_shard_id: str = ""
     pub require_full: bool = true
     pub allow_reads_when_down: bool = false
@@ -110,7 +109,6 @@ pub struct State {
     pub fast_dirty: bool = true
     /// All checks a normal local command needs: master, healthy state and majority.
     pub fast_ok: bool = false
-    pub secret: str = ""
 }
 
 pub fn new_state() -> State {
@@ -491,68 +489,45 @@ fn parse_u64_bytes(s: [u8]) -> Option<u64> {
     .Some(n)
 }
 
-fn parse_i64_bytes(s: [u8]) -> i64 {
-    pulse.cmd.parse_int(s) ?? 0
+fn parse_u64_str(s: str) -> Option<u64> {
+    parse_u64_bytes(std.bytes.of_str(s))
 }
 
-/// Parses one node line. Returns its node, slot ownership ranges and annotations.
+fn valid_hex_id(s: [u8]) -> bool {
+    if s.len != 40 { return false }
+    for c in s {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+fn parse_port_str(s: str) -> Option<u16> {
+    let .Some(n) = parse_u64_str(s) else { return .None }
+    if n > 65535u64 { return .None }
+    .Some(n.to_u16())
+}
+
 fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, str, bool)>) -> Option<u64> {
     let text = pulse.ctx.bytes_to_str(line)
     let parts = text.split(" ")
     if parts.len() < 8 { return .None }
+    for p in parts { if p.len == 0 { return .None } }
     let id = parts[0].clone()
+    if !valid_hex_id(std.bytes.of_str(id)) { return .None }
+    for n in st.nodes { if n.id == id { return .None } }
     let addr = parts[1].clone()
-    let flags = parts[2].clone()
+    let flags_text = parts[2].clone()
     let master = parts[3].clone()
-    let ping = pulse.cmd.parse_int(std.bytes.of_str(parts[4])) ?? 0
-    let pong = pulse.cmd.parse_int(std.bytes.of_str(parts[5])) ?? 0
-    let epoch = parse_u64_bytes(std.bytes.of_str(parts[6])) ?? 0
-    let link = parts[7] == "connected"
-    // Address and metadata: ip:port@busport,hostname,tls-port=...,nodename=...,shard-id=...
-    let comma = std.bytes.find_byte(std.bytes.of_str(addr), 0, addr.len, ',')
-    let core = if comma < addr.len { addr[0..comma].clone() } else { addr.clone() }
-    let at_colon: u64 = 0
-    // IPv6 is bracketed in the form Redis writes; accept that too.
-    if core.starts_with("[") {
-        let close = std.bytes.find_byte(std.bytes.of_str(core), 0, core.len, ']')
-        if close < core.len { at_colon = close + 1 } else { at_colon = 0 }
-    } else {
-        // Find the last colon before '@' so that IPv6 without brackets still works.
-        let at = std.bytes.find_byte(std.bytes.of_str(core), 0, core.len, '@')
-        let end = if at < core.len { at } else { core.len }
-        let i: u64 = 0
-        while i < end { if core.byte(i) == ':' { at_colon = i }; i += 1 }
-    }
-    let ip = if at_colon > 0 {
-        let raw = core[0..at_colon].clone()
-        if core.byte(0) == '[' && raw.len >= 2 { raw[1..raw.len - 1].clone() } else if core.byte(0) == '[' { raw } else { raw }
-    } else { "" }
-    let after_colon = if at_colon < core.len { core[at_colon + 1..core.len].clone() } else { "" }
-    let at_at = std.bytes.find_byte(std.bytes.of_str(after_colon), 0, after_colon.len, '@')
-    let port_text = if at_at < after_colon.len { after_colon[0..at_at].clone() } else { after_colon.clone() }
-    let bus_text = if at_at < after_colon.len { after_colon[at_at + 1..after_colon.len].clone() } else { "" }
-    let port = (pulse.cmd.parse_int(std.bytes.of_str(port_text)) ?? 0).to_u16()
-    let bus_port = (pulse.cmd.parse_int(std.bytes.of_str(bus_text)) ?? 0).to_u16()
-    let hostname = ""
-    let nodename = ""
-    let tls_port: u16 = 0
-    let shard_id = ""
-    if comma < addr.len {
-        let metas = addr[comma + 1..addr.len].clone()
-        for part in metas.split(",") {
-            if part.starts_with("tls-port=") {
-                tls_port = (pulse.cmd.parse_int(std.bytes.of_str(part[9..part.len])) ?? 0).to_u16()
-            } else if part.starts_with("nodename=") {
-                nodename = part[9..part.len].clone()
-            } else if part.starts_with("shard-id=") {
-                shard_id = part[9..part.len].clone()
-            } else if part.len > 0 {
-                hostname = part.clone()
-            }
-        }
-    }
+    let .Some(ping_n) = parse_u64_str(parts[4]) else { return .None }
+    let .Some(pong_n) = parse_u64_str(parts[5]) else { return .None }
+    if ping_n > std.i64.MAX.to_u64() || pong_n > std.i64.MAX.to_u64() { return .None }
+    let .Some(epoch) = parse_u64_str(parts[6]) else { return .None }
+    let link = if parts[7] == "connected" { true } else if parts[7] == "disconnected" { false } else { return .None }
+    // Flags must be a comma separated set of known flags with a valid role.
     let f: u16 = 0
-    for word in flags.split(",") {
+    for word in flags_text.split(",") {
+        if word.len == 0 { return .None }
         if word == "myself" { f = f | MYSELF }
         else if word == "master" { f = f | MASTER }
         else if word == "slave" || word == "replica" { f = f | SLAVE }
@@ -561,43 +536,110 @@ fn parse_node_line(line: [u8], idx: u64, mut st: State, mut brackets: Vec<(u16, 
         else if word == "handshake" { f = f | HANDSHAKE }
         else if word == "noaddr" { f = f | NOADDR }
         else if word == "nofailover" { f = f | NOFAILOVER }
+        else { return .None }
     }
-    let master_id = if f & SLAVE != 0 && master != "-" { master.clone() } else { "" }
+    if (f & MASTER) != 0 && (f & SLAVE) != 0 { return .None }
+    if (f & (MASTER | SLAVE | HANDSHAKE)) == 0 { return .None }
+    if (f & SLAVE) != 0 {
+        if !valid_hex_id(std.bytes.of_str(master)) { return .None }
+    } else if master != "-" {
+        return .None
+    }
+    // Address and metadata: ip:port@busport,hostname,tls-port=...,nodename=...,shard-id=...
+    let addr_b = std.bytes.of_str(addr)
+    let comma = std.bytes.find_byte(addr_b, 0, addr_b.len(), ',')
+    let core = if comma < addr_b.len() { addr[0..comma].clone() } else { addr.clone() }
+    let at = std.bytes.find_byte(std.bytes.of_str(core), 0, core.len, '@')
+    if at == core.len { return .None }
+    let host_port = core[0..at].clone()
+    let bus_text = core[at + 1..core.len].clone()
+    if host_port.len == 0 || bus_text.len == 0 { return .None }
+    let colon: u64 = 0
+    if host_port.starts_with("[") {
+        let close = std.bytes.find_byte(std.bytes.of_str(host_port), 0, host_port.len, ']')
+        if close >= host_port.len || close + 1 >= host_port.len || host_port.byte(close + 1) != ':' { return .None }
+        colon = close + 1
+    } else {
+        let i: u64 = 0
+        while i < host_port.len { if host_port.byte(i) == ':' { colon = i }; i += 1 }
+        if colon == 0 && (host_port.len == 0 || host_port.byte(0) != ':') { return .None }
+    }
+    let ip = if host_port.starts_with("[") {
+        let close = std.bytes.find_byte(std.bytes.of_str(host_port), 0, host_port.len, ']')
+        if close < 2 { return .None }
+        host_port[1..close].clone()
+    } else {
+        host_port[0..colon].clone()
+    }
+    let .Some(port) = parse_port_str(host_port[colon + 1..host_port.len]) else { return .None }
+    let .Some(bus_port) = parse_port_str(bus_text) else { return .None }
+    let hostname = ""
+    let nodename = ""
+    let tls_port: u16 = 0
+    let shard_id = ""
+    if comma < addr_b.len() {
+        let metas = addr[comma + 1..addr.len].clone()
+        for part in metas.split(",") {
+            if part.starts_with("tls-port=") {
+                let .Some(tp) = parse_port_str(part[9..part.len]) else { return .None }
+                tls_port = tp
+            } else if part.starts_with("nodename=") {
+                nodename = part[9..part.len].clone()
+            } else if part.starts_with("shard-id=") {
+                shard_id = part[9..part.len].clone()
+                if shard_id.len > 0 && !valid_hex_id(std.bytes.of_str(shard_id)) { return .None }
+            } else if part.len > 0 {
+                if hostname.len > 0 { return .None }
+                hostname = part.clone()
+            }
+        }
+    }
+    let master_id = if f & SLAVE != 0 { master.clone() } else { "" }
     let node = Node {
         id, shard_id, ip, port, bus_port, tls_port, hostname, nodename,
-        flags: f, master_id, ping_sent: ping, pong_recv: pong, config_epoch: epoch,
-        link_state: if link { 1 } else { 0 },
+        flags: f, master_id, ping_sent: ping_n.to_i64(), pong_recv: pong_n.to_i64(),
+        config_epoch: epoch, link_state: if link { 1 } else { 0 },
     }
     st.nodes.push(node)
-    // Ownership and importing/migrating brackets.
     for i in 8..parts.len() {
-        let tok = parts[i]
-        if tok.starts_with("[") && tok.ends_with("]") {
+        let tok = parts[i].clone()
+        if tok.starts_with("[") {
+            if !tok.ends_with("]") { return .None }
             let inner = tok[1..tok.len - 1].clone()
             if inner.contains("->-") {
                 let cut = inner.find("->-") ?? 99999u64
-                let sl = parse_u64_bytes(std.bytes.of_str(inner[0..cut])) ?? 99999
+                if cut == 99999u64 { return .None }
+                let .Some(sl) = parse_u64_str(inner[0..cut]) else { return .None }
                 let target = inner[cut + 3..inner.len].clone()
-                if sl < SLOTS { brackets.push((sl.to_u16(), target, true)) }
+                if sl >= SLOTS || !valid_hex_id(std.bytes.of_str(target)) { return .None }
+                brackets.push((sl.to_u16(), target, true))
             } else if inner.contains("-<-") {
                 let cut = inner.find("-<-") ?? 99999u64
-                let sl = parse_u64_bytes(std.bytes.of_str(inner[0..cut])) ?? 99999
+                if cut == 99999u64 { return .None }
+                let .Some(sl) = parse_u64_str(inner[0..cut]) else { return .None }
                 let source = inner[cut + 3..inner.len].clone()
-                if sl < SLOTS { brackets.push((sl.to_u16(), source, false)) }
-            }
+                if sl >= SLOTS || !valid_hex_id(std.bytes.of_str(source)) { return .None }
+                brackets.push((sl.to_u16(), source, false))
+            } else { return .None }
             continue
         }
         let dash = std.bytes.find_byte(std.bytes.of_str(tok), 0, tok.len, '-')
         if dash < tok.len {
-            let a = parse_u64_bytes(std.bytes.of_str(tok[0..dash])) ?? 99999
-            let b = parse_u64_bytes(std.bytes.of_str(tok[dash + 1..tok.len])) ?? 99999
-            if a <= b && b < SLOTS {
-                let s = a
-                while s <= b { if st.owners[s] == NONE { st.owners[s] = idx.to_u16() }; s += 1 }
+            let .Some(a) = parse_u64_str(tok[0..dash]) else { return .None }
+            let rest = tok[dash + 1..tok.len].clone()
+            if std.bytes.find_byte(std.bytes.of_str(rest), 0, rest.len, '-') < rest.len { return .None }
+            let .Some(b) = parse_u64_str(rest) else { return .None }
+            if a > b || b >= SLOTS { return .None }
+            let s = a
+            while s <= b {
+                if st.owners[s] != NONE { return .None }
+                st.owners[s] = idx.to_u16()
+                s += 1
             }
         } else {
-            let a = parse_u64_bytes(std.bytes.of_str(tok)) ?? 99999
-            if a < SLOTS && st.owners[a] == NONE { st.owners[a] = idx.to_u16() }
+            let .Some(a) = parse_u64_str(tok) else { return .None }
+            if a >= SLOTS || st.owners[a] != NONE { return .None }
+            st.owners[a] = idx.to_u16()
         }
     }
     .Some(idx)
@@ -610,54 +652,65 @@ fn swap_ref(x: u16, si: u64) -> u16 {
     x
 }
 
-/// Loads nodes.conf text into `st`. Returns false when there is no self node line.
+/// Loads nodes.conf text into `st`. Returns false for any missing or malformed part.
 pub fn State.parse_config(mut st: State, text: [u8]) -> bool {
     st.init_slots()
+    st.nodes.clear()
+    st.owners = Vec.filled(SLOTS, NONE)
+    st.migrating = Vec.filled(SLOTS, NONE)
+    st.importing = Vec.filled(SLOTS, NONE)
+    st.current_epoch = 0
+    st.last_vote_epoch = 0
     let brackets: Vec<(u16, str, bool)> = []
+    let have_vars = false
     let from: u64 = 0
-    while from < text.len() {
+    while from < text.len {
         let end = std.bytes.find_byte(text, from, text.len(), '\n')
         let line = pulse.config.trimmed(text[from..end])
         from = end + 1
         if line.len == 0 || line[0] == '#' { continue }
         let ns = pulse.ctx.bytes_to_str(line)
         if ns.starts_with("vars ") {
+            if have_vars { return false }
             let parts = ns.split(" ")
-            let i: u64 = 1
-            while i + 1 < parts.len() {
-                if parts[i] == "currentEpoch" { st.current_epoch = parse_u64_bytes(std.bytes.of_str(parts[i + 1])) ?? 0 }
-                else if parts[i] == "lastVoteEpoch" { st.last_vote_epoch = parse_u64_bytes(std.bytes.of_str(parts[i + 1])) ?? 0 }
-                i += 2
-            }
+            if parts.len() != 5 || parts[1] != "currentEpoch" || parts[3] != "lastVoteEpoch" { return false }
+            let .Some(ce) = parse_u64_str(parts[2]) else { return false }
+            let .Some(lv) = parse_u64_str(parts[4]) else { return false }
+            st.current_epoch = ce
+            st.last_vote_epoch = lv
+            have_vars = true
             continue
         }
         let idx = st.nodes.len()
-        let _ = parse_node_line(line, idx, mut st, mut brackets)
+        if parse_node_line(line, idx, mut st, mut brackets) is .None { return false }
     }
-    // Find self and move it to index 0.
+    if !have_vars { return false }
+    // Exactly one self node.
+    let self_count: u64 = 0
     let self_idx: i64 = -1
     for i in 0..st.nodes.len() {
-        if st.nodes[i].flags & MYSELF != 0 { self_idx = i.to_i64() }
+        if st.nodes[i].flags & MYSELF != 0 { self_count += 1; self_idx = i.to_i64() }
     }
-    if self_idx < 0 { return false }
+    if self_count != 1 || self_idx < 0 { return false }
     let si = self_idx.to_u64()
-    // The owners are indexes into the parse order. Swap the nodes and fix all references.
     if si != 0 {
         st.nodes.swap(0, si)
-            for i in 0..SLOTS {
+        for i in 0..SLOTS {
             st.owners[i] = swap_ref(st.owners[i], si)
             st.migrating[i] = swap_ref(st.migrating[i], si)
             st.importing[i] = swap_ref(st.importing[i], si)
         }
     }
-    // Resolve importing/migrating targets by node id.
     for (slot, target, is_migrating) in brackets {
-        if st.node_index(std.bytes.of_str(target)) is .Some(ti) {
-            if is_migrating { st.migrating[slot.to_u64()] = ti.to_u16() }
-            else { st.importing[slot.to_u64()] = ti.to_u16() }
+        let .Some(ti) = st.node_index(std.bytes.of_str(target)) else { return false }
+        if is_migrating { st.migrating[slot.to_u64()] = ti.to_u16() }
+        else { st.importing[slot.to_u64()] = ti.to_u16() }
+    }
+    for i in 1..st.nodes.len() {
+        if st.nodes[i].is_slave() {
+            let .Some(_) = st.node_by_id(st.nodes[i].master_id.clone()) else { return false }
         }
     }
-    // Shard ids of masters and their replicas.
     for i in 0..st.nodes.len() {
         if st.nodes[i].is_master() && st.nodes[i].shard_id.len == 0 {
             st.nodes[i].shard_id = st.nodes[i].id.clone()
@@ -727,7 +780,7 @@ pub fn slot_stats_mode(ctx: pulse.ctx.Ctx) -> u8 {
 // Startup
 
 /// Starts cluster mode from the configuration. Reads nodes.conf or makes a new node.
-pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
+pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } fails { pulse.config.Fault } {
     if (ctx.config_get(b"cluster-enabled") ?? "no") != "yes" { return }
     let st = pulse.cluster.new_state()
     st.on = true
@@ -738,18 +791,24 @@ pub fn init(mut ctx: pulse.ctx.Ctx, now: i64) needs { std.sys.Fs } {
     let tick = now.to_u64()
     let h2 = pulse.ctx.mix(mut tick)
     ctx.rng = h1.wrapping_add(h2)
-    st.secret = ctx.new_run_id()
     st.init_slots()
     let name = ctx.config_get(b"cluster-config-file") ?? "nodes.conf"
     st.config_file = name.clone()
     let dir = ctx.config_get(b"dir") ?? "."
     st.config_path = pulse.config.absolute(name, dir)
-    let loaded = try {
-        let text = std.sys.Fs.read(st.config_path)?
-        st.parse_config(text)
-    } catch { std.sys.IoError { .. } => false }
+    let have_file = std.sys.Fs.exists(st.config_path) ?? false
+    let loaded = false
+    if have_file {
+        let text = try { std.sys.Fs.read(st.config_path)? } catch {
+            std.sys.IoError { .. } => fail pulse.config.Fault { text: "Unrecoverable error: corrupted cluster config file." }
+        }
+        if !st.parse_config(text) {
+            fail pulse.config.Fault { text: "Unrecoverable error: corrupted cluster config file." }
+        }
+        loaded = true
+    }
     if !loaded {
-        // No usable file: make a fresh node id and shard id.
+        // No existing file: make a fresh node id and shard id.
         let id = ctx.new_run_id()
         let shard = ctx.new_run_id()
         st.nodes.clear()

@@ -11306,6 +11306,20 @@ def tls_without_openssl(ctx):
 def cluster_node_line(node_id, port, bus, flags, master, epoch, slots, shard, hostname=""):
     return f"{node_id} 127.0.0.1:{port}@{bus},{hostname},tls-port=0,shard-id={shard} {flags} {master} 0 0 {epoch} connected {slots}".rstrip()
 
+def _cluster_bus_frame(kind, sender, port, bus_port, cepoch=0, epoch=0, slots=None,
+                       flags=1, payload=b"", slaveof=b"\x00" * 40):
+    slots = slots if slots is not None else b"\xff" * 2048
+    head = bytearray()
+    head += b"RCmb" + struct.pack(">IHHHH", 2256 + len(payload), 1, port, kind, 0)
+    head += struct.pack(">QQQ", cepoch, epoch, 0)
+    head += sender.encode()[:40].ljust(40, b"\x00")
+    head += slots[:2048].ljust(2048, b"\x00")
+    head += slaveof[:40].ljust(40, b"\x00")
+    head += b"127.0.0.1".ljust(46, b"\x00")
+    head += struct.pack(">H", 0) + b"\x00" * 32
+    head += struct.pack(">HHHH", bus_port, flags, 0x0104, 0)
+    return bytes(head) + payload
+
 
 def _cluster_ports(n):
     ports = []
@@ -11624,6 +11638,328 @@ def _cluster_slot_in(view_node, slot):
         elif part.isdigit() and int(part) == slot:
             return True
     return False
+
+
+class _BusPauseProxy:
+    """TCP forwarder for the cluster bus that can drop whole frames while keeping sockets open."""
+    def __init__(self, target_port):
+        self.target = target_port
+        self.paused = False
+        self.stop = False
+        self.lock = threading.Lock()
+        self.socks = []
+        self.ls = socket.socket()
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ls.bind(("127.0.0.1", 0))
+        self.ls.listen(32)
+        self.ls.settimeout(0.2)
+        self.port = self.ls.getsockname()[1]
+        self.threads = [threading.Thread(target=self._accept, daemon=True)]
+        self.threads[0].start()
+
+    def _accept(self):
+        while not self.stop:
+            try:
+                c, _ = self.ls.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                u = socket.create_connection(("127.0.0.1", self.target), timeout=1.0)
+                u.settimeout(0.2)
+                c.settimeout(0.2)
+            except OSError:
+                c.close()
+                continue
+            with self.lock:
+                self.socks += [c, u]
+            for a, b in ((c, u), (u, c)):
+                t = threading.Thread(target=self._pipe, args=(a, b), daemon=True)
+                self.threads.append(t)
+                t.start()
+
+    def _pipe(self, src, dst):
+        buf = bytearray()
+        try:
+            while not self.stop:
+                try:
+                    data = src.recv(65536)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf.extend(data)
+                while len(buf) >= 8 and buf[:4] == b"RCmb":
+                    total = struct.unpack(">I", buf[4:8])[0]
+                    if len(buf) < total:
+                        break
+                    frame = bytes(buf[:total])
+                    del buf[:total]
+                    if not self.paused:
+                        dst.sendall(frame)
+            # A non-RCmb frame boundary means a broken connection; drop it.
+        except OSError:
+            pass
+        finally:
+            for x in (src, dst):
+                try:
+                    x.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        self.stop = True
+        try:
+            self.ls.close()
+        except OSError:
+            pass
+        with self.lock:
+            xs = list(self.socks)
+        for x in xs:
+            try:
+                x.close()
+            except OSError:
+                pass
+        for t in self.threads:
+            if t is not threading.current_thread():
+                t.join(timeout=0.3)
+
+
+@test("cluster_bus_reconnect", checks=("links", "converge"), pulse_only=True, timeout=35, alone=True)
+def cluster_bus_reconnect(ctx):
+    cp0, cp1, br0, br1 = _cluster_ports(4)
+    p0 = _BusPauseProxy(br0)
+    p1 = _BusPauseProxy(br1)
+    try:
+        srvs = []
+        for i, (cp, br, pr) in enumerate(((cp0, br0, p0), (cp1, br1, p1))):
+            d = os.path.join(ctx.tmpdir, f"bus-reconnect-{i}")
+            os.makedirs(d, exist_ok=True)
+            args = [
+                "--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf",
+                "--cluster-announce-ip", "127.0.0.1", "--cluster-announce-port", str(cp),
+                "--cluster-port", str(br), "--cluster-announce-bus-port", str(pr.port),
+                "--cluster-node-timeout", "1000", "--cluster-bus-port-protected-mode", "no",
+            ]
+            srv = ServerProc("pulse", cp, d, extra_args=args)
+            ctx.servers.append(srv)
+            srv.start()
+            srvs.append(srv)
+        c0 = ctx.conn(srvs[0], timeout=3.0)
+        c1 = ctx.conn(srvs[1], timeout=3.0)
+        try:
+            id0 = _cluster2_myid(c0)
+            id1 = _cluster2_myid(c1)
+            assert c0.command("CLUSTER", "MEET", "127.0.0.1", str(cp1), str(p1.port))[0] == b"+OK\r\n"
+            _cluster2_wait_known([c0, c1], [id0, id1], 8)
+            assert c0.command("CLUSTER", "ADDSLOTSRANGE", "0", "8191")[0] == b"+OK\r\n"
+            assert c1.command("CLUSTER", "ADDSLOTSRANGE", "8192", "16383")[0] == b"+OK\r\n"
+            _cluster2_wait_state([c0, c1], "ok", 8)
+            p0.paused = True
+            p1.paused = True
+            time.sleep(2.4)
+            p0.paused = False
+            p1.paused = False
+            def both_ok():
+                for c in (c0, c1):
+                    inf = _cluster2_info(c)
+                    if inf.get("cluster_state") != "ok" or inf.get("cluster_known_nodes") != 2:
+                        return False
+                    v = _cluster2_view(c)
+                    for nid in (id0, id1):
+                        if v[nid]["link"] != "connected" or "fail" in v[nid]["flags"] or "fail?" in v[nid]["flags"]:
+                            return False
+                return True
+            ok = False
+            deadline = time.monotonic() + 7.0
+            while time.monotonic() < deadline:
+                if both_ok():
+                    ok = True
+                    break
+                time.sleep(0.1)
+            ctx.check("converge", ok, (_cluster2_info(c0), _cluster2_view(c0)))
+            kr = c0.command("CLUSTER", "KEYSLOT", "after:reconnect")[0]
+            kslot = int(kr[1:-2])
+            wc = c0 if kslot < 8192 else c1
+            w = wc.command("SET", "after:reconnect", "yes")
+            ctx.check("links", w[0] == b"+OK\r\n", w)
+        finally:
+            c0.close()
+            c1.close()
+    finally:
+        p0.close()
+        p1.close()
+
+
+@test("cluster_demote_last_slot", checks=("demoted",), pulse_only=True, timeout=25, alone=True)
+def cluster_demote_last_slot(ctx):
+    cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 3, "cdl", timeout_ms=1000)
+    try:
+        for j in (1, 2):
+            assert conns[0].command("CLUSTER", "MEET", "127.0.0.1", str(cports[j]), str(bports[j]))[0] == b"+OK\r\n"
+        _cluster2_wait_known(conns, ids)
+        # Node 0 owns only slot 0; node 1 owns 1-8192; node 2 owns 8193-16383.
+        assert conns[0].command("CLUSTER", "ADDSLOTSRANGE", "0", "0")[0] == b"+OK\r\n"
+        assert conns[1].command("CLUSTER", "ADDSLOTSRANGE", "1", "8192")[0] == b"+OK\r\n"
+        assert conns[2].command("CLUSTER", "ADDSLOTSRANGE", "8193", "16383")[0] == b"+OK\r\n"
+        _cluster2_wait_state(conns, "ok")
+        assert conns[0].command("CLUSTER", "SETSLOT", "0", "NODE", ids[1])[0] == b"+OK\r\n"
+        def demoted():
+            v = _cluster2_view(conns[0])[ids[0]]
+            return "slave" in v["flags"] and v["master"] == ids[1]
+        _cluster2_wait(demoted, 5, "source demoted after last slot")
+        ctx.check("demoted", True)
+    finally:
+        for c in conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
+@test("cluster_bus_security", checks=(
+    "auth", "unknown", "meet", "overflow", "nodesconf", "requirepass", "maxepoch",
+), pulse_only=True, timeout=45, alone=True)
+def cluster_bus_security(ctx):
+    cp, bp = _cluster_ports(2)
+    d = os.path.join(ctx.tmpdir, "bus-sec")
+    os.makedirs(d, exist_ok=True)
+    srv = ServerProc("pulse", cp, d, extra_args=_cluster2_bus_args(cp, bp, 1000))
+    ctx.servers.append(srv)
+    srv.start()
+    c = ctx.conn(srv, timeout=3.0)
+    try:
+        assert c.command("CLUSTER", "ADDSLOTSRANGE", "0", "16383")[0] == b"+OK\r\n"
+        _cluster2_wait_state([c], "ok")
+        assert c.command("SET", "key:000000000001", "value")[0] == b"+OK\r\n"
+        auth_bad, _ = c.command("AUTH", "internal connection", "A" * 40)
+        sync_bad, _ = c.command("CLUSTER", "SYNCSLOTS", "FETCH", "0", "16383")
+        mig_bad, _ = c.command("CLUSTER", "MIGRATION", "IMPORT", "100", "100")
+        ctx.check("auth", auth_bad.startswith(b"-WRONGPASS")
+                  and sync_bad.startswith(b"-ERR CLUSTER SYNCSLOTS")
+                  and mig_bad.startswith(b"-ERR CLUSTER MIGRATION is not supported"),
+                  (auth_bad, sync_bad, mig_bad))
+
+        def send_bus(data):
+            s = socket.create_connection(("127.0.0.1", bp), timeout=2)
+            try:
+                s.sendall(data)
+                time.sleep(0.04)
+            finally:
+                s.close()
+
+        maxe = (1 << 64) - 1
+        send_bus(_cluster_bus_frame(0, "f" * 40, cp + 500, bp, cepoch=maxe, slots=b"\xff" * 2048))
+        time.sleep(0.15)
+        known = _cluster2_info(c)
+        unknown_ok = (b"f" * 40 not in c.command("CLUSTER", "NODES")[0]
+                      and known.get("cluster_known_nodes") == 1
+                      and known.get("cluster_slots_assigned") == 16384
+                      and c.command("GET", "key:000000000001")[0] == reply_bulk(b"value"))
+        bump, _ = c.command("CLUSTER", "BUMPEPOCH")
+        ctx.check("overflow", unknown_ok and bump.startswith(b"+BUMPED"),
+                  (unknown_ok, bump, known))
+
+        senders = []
+        for k in range(11):
+            sender = f"{k:02x}" + "b" * 38
+            senders.append(sender)
+            payload = b""
+            if k == 3:
+                payload = ("c" * 40).encode()
+            elif k == 4 or k == 10:
+                payload = struct.pack(">II", 2, 3) + b"ch" + b"msg"
+            elif k == 7:
+                payload = struct.pack(">Q", maxe) + sender.encode() + b"\xff" * 2048
+            send_bus(_cluster_bus_frame(k, sender, cp + 500, bp, cepoch=maxe, epoch=maxe,
+                                        slots=b"\xff" * 2048, payload=payload))
+        time.sleep(0.25)
+        nodes_raw, _ = c.command("CLUSTER", "NODES")
+        info = _cluster2_info(c)
+        unknown_ok = (b"f" * 40 not in nodes_raw and info.get("cluster_slots_assigned") == 16384
+                      and c.command("GET", "key:000000000001")[0] == reply_bulk(b"value")
+                      and info.get("cluster_current_epoch") == 1)
+        for k in range(11):
+            if k == 2:
+                continue
+            if senders[k].encode() in nodes_raw:
+                unknown_ok = False
+        ctx.check("unknown", unknown_ok, (info, nodes_raw[:400]))
+        meet_ok = senders[2].encode() in nodes_raw and b"handshake" in nodes_raw
+        ctx.check("meet", meet_ok, nodes_raw[:400])
+    finally:
+        c.close()
+        srv.stop()
+
+    # Broken nodes.conf files are refused at startup instead of being rewritten.
+    cp2, bp2 = _cluster_ports(2)
+    line = cluster_node_line("a" * 40, cp2, bp2, "myself,master", "-", 5, "0-16383", "a" * 40)
+    valid = line + "\nvars currentEpoch 5 lastVoteEpoch 5\n"
+    bads = [
+        line + "\n",
+        valid[:valid.index("lastVoteEpoch") + 5],
+        valid.replace("a" * 40, "zzzz", 1),
+        line + "\n" + line + "\nvars currentEpoch 5 lastVoteEpoch 5\n",
+    ]
+    refused = True
+    details = []
+    for i, text in enumerate(bads):
+        bcp, bbp = _cluster_ports(2)
+        bd = os.path.join(ctx.tmpdir, f"bad-conf-{i}")
+        os.makedirs(bd, exist_ok=True)
+        with open(os.path.join(bd, "nodes.conf"), "w") as f:
+            f.write(text)
+        args = [PULSE_BIN, "--port", str(bcp), "--bind", "127.0.0.1",
+                "--dir", bd, "--save", "", "--cluster-enabled", "yes",
+                "--cluster-config-file", "nodes.conf", "--cluster-node-timeout", "1000",
+                "--cluster-port", str(bbp), "--cluster-bus-port-protected-mode", "no"]
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=4)
+        details.append((i, r.returncode, r.stdout[-120:]))
+        if r.returncode == 0:
+            refused = False
+    ctx.check("nodesconf", refused, details)
+
+    # An internal AUTH attempt does not bypass requirepass.
+    cp3, bp3 = _cluster_ports(2)
+    rd = os.path.join(ctx.tmpdir, "bus-sec-pass")
+    os.makedirs(rd, exist_ok=True)
+    rsrv = ServerProc("pulse", cp3, rd, extra_args=_cluster2_bus_args(cp3, bp3, 1000) + ["--requirepass", "secret"])
+    ctx.servers.append(rsrv)
+    rsrv.start()
+    rc = ctx.conn(rsrv, timeout=3.0)
+    try:
+        bad, _ = rc.command("AUTH", "internal connection", "B" * 40)
+        noauth, _ = rc.command("PING")
+        good, _ = rc.command("AUTH", "secret")
+        pong, _ = rc.command("PING")
+        ctx.check("requirepass", bad.startswith(b"-WRONGPASS") and noauth.startswith(b"-NOAUTH")
+                  and good == b"+OK\r\n" and pong == b"+PONG\r\n", (bad, noauth, good, pong))
+    finally:
+        rc.close()
+        rsrv.stop()
+
+    # Max epoch on disk must not crash BUMPEPOCH.
+    cp4, bp4 = _cluster_ports(2)
+    md = os.path.join(ctx.tmpdir, "bus-sec-max")
+    os.makedirs(md, exist_ok=True)
+    maxs = str((1 << 64) - 1)
+    mline = cluster_node_line("a" * 40, cp4, bp4, "myself,master", "-", int(maxs), "0-16383", "a" * 40)
+    with open(os.path.join(md, "nodes.conf"), "w") as f:
+        f.write(mline + f"\nvars currentEpoch {maxs} lastVoteEpoch {maxs}\n")
+    msrv = ServerProc("pulse", cp4, md, extra_args=_cluster2_bus_args(cp4, bp4, 1000))
+    ctx.servers.append(msrv)
+    msrv.start()
+    mc = ctx.conn(msrv, timeout=3.0)
+    try:
+        r, _ = mc.command("CLUSTER", "BUMPEPOCH")
+        alive = mc.command("PING")[0] == b"+PONG\r\n"
+        ctx.check("maxepoch", (r.startswith(b"-ERR") or r.startswith(b"+STILL")) and alive, (r, alive))
+    finally:
+        mc.close()
+        msrv.stop()
 
 
 @test("cluster_bus_membership", checks=(
@@ -11984,7 +12320,7 @@ def cluster_failover_actions(ctx):
             except OSError: pass
 
 
-@test("cluster_slot_migration", checks=("old", "atomic"), pulse_only=True, timeout=35, alone=True)
+@test("cluster_slot_migration", checks=("old", "atomic", "clients"), pulse_only=True, timeout=45, alone=True)
 def cluster_slot_migration(ctx):
     cports, bports, srvs, conns, ids = _cluster_start_group(ctx, 3, "cm")
     try:
@@ -12004,8 +12340,20 @@ def cluster_slot_migration(ctx):
         k1, k2, k3 = key_for(100, "a"), key_for(100, "b"), key_for(200, "c")
         assert conns[0].command("SET", k1, "v1")[0] == b"+OK\r\n"
         assert conns[0].command("SET", k2, "v2")[0] == b"+OK\r\n"
+        tag100 = next(f"t{j}" for j in range(200000) if (binascii.crc_hqx(f"t{j}".encode(), 0) & 16383) == 100)
+        sortkey = f"{{{tag100}}}list"
+        sort_get, _ = conns[0].command("SORT", sortkey, "GET", "foo_*")
+        sort_by, _ = conns[0].command("SORT", sortkey, "BY", "foo_*")
+        sort_ok, _ = conns[0].command("SORT", sortkey, "BY", f"{{{tag100}}}*", "GET", f"{{{tag100}}}*")
+        sort_restricted = (
+            sort_get == b"-ERR GET option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.\r\n"
+            and sort_by == b"-ERR BY option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.\r\n"
+            and sort_ok == b"*0\r\n")
         assert conns[0].command("CLUSTER", "SETSLOT", "100", "MIGRATING", ids[1])[0] == b"+OK\r\n"
         assert conns[1].command("CLUSTER", "SETSLOT", "100", "IMPORTING", ids[0])[0] == b"+OK\r\n"
+        assert conns[1].command("ASKING")[0] == b"+OK\r\n"
+        ask_multi, _ = conns[1].command("MGET", k1, k2)
+        ask_tryagain = ask_multi == b"-TRYAGAIN Multiple keys request during rehashing of slot\r\n"
         assert conns[0].command("GET", k1)[0] == reply_bulk(b"v1")
         ask_reply, _ = conns[0].command("GET", k3 if False else key_for(100, "z"))
         early = ask_reply == f"-ASK 100 127.0.0.1:{cports[1]}\r\n".encode()
@@ -12024,8 +12372,9 @@ def cluster_slot_migration(ctx):
         _cluster2_wait(slot_on_dest, 5, "SETSLOT NODE convergence")
         moved = conns[0].command("GET", k1)[0] == f"-MOVED 100 127.0.0.1:{cports[1]}\r\n".encode()
         dest_val = conns[1].command("GET", k1)[0] == reply_bulk(b"v1")
-        ctx.check("old", early and mig == b"+OK\r\n" and asked_after and got_imported and moved and dest_val,
-                  (early, mig, asked_after, got_imported, moved, dest_val))
+        ctx.check("old", early and mig == b"+OK\r\n" and asked_after and got_imported and moved and dest_val
+                  and sort_restricted and ask_tryagain,
+                  (early, mig, asked_after, got_imported, moved, dest_val, sort_restricted, ask_tryagain))
 
         assert conns[0].command("SET", k3, "v3")[0] == b"+OK\r\n"
         moved_expected = [(k3, b"v3")]
@@ -12039,15 +12388,43 @@ def cluster_slot_migration(ctx):
             assert conns[0].command("SET", k, f"kv{j}")[0] == b"+OK\r\n"
             keep_expected.append((k, f"kv{j}".encode()))
         task_raw, _ = conns[1].command("CLUSTER", "MIGRATION", "IMPORT", "200", "200")
-        task = _cluster2_text(task_raw).decode("ascii", "replace")
-        status_raw, _ = conns[1].command("CLUSTER", "MIGRATION", "STATUS", "ID", task)
-        moved2 = conns[0].command("GET", k3)[0] == f"-MOVED 200 127.0.0.1:{cports[1]}\r\n".encode()
-        val2 = all(conns[1].command("GET", k)[0] == reply_bulk(v)
-                   for k, v in moved_expected)
+        sync_raw, _ = conns[1].command("CLUSTER", "SYNCSLOTS", "FETCH", "0", "16383")
+        refused = (task_raw.startswith(b"-ERR CLUSTER MIGRATION is not supported")
+                   and sync_raw == b"-ERR CLUSTER SYNCSLOTS subcommands are only allowed for internal clients\r\n")
         kept = all(conns[0].command("GET", k)[0] == reply_bulk(v)
-                   for k, v in keep_expected)
-        ctx.check("atomic", len(task) == 40 and b"completed" in status_raw and moved2 and val2 and kept,
-                  (task, status_raw[:200], moved2, val2, kept))
+                   for k, v in moved_expected + keep_expected)
+        ctx.check("atomic", refused and kept, (task_raw[:100], sync_raw[:100], kept))
+
+        # Blocked clients on a slot moved away get -MOVED.
+        kbl = key_for(400, "blk")
+        bl = ctx.conn(srvs[0], timeout=3.0)
+        try:
+            bl.send(resp("BLPOP", kbl, "0"))
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                raw, _ = conns[0].command("CLIENT", "LIST")
+                if b"cmd=blpop" in raw:
+                    break
+                time.sleep(0.02)
+            assert conns[0].command("CLUSTER", "SETSLOT", "400", "NODE", ids[1])[0] == b"+OK\r\n"
+            bl_raw, _ = bl.read_reply_raw()
+            bl_moved = bl_raw == f"-MOVED 400 127.0.0.1:{cports[1]}\r\n".encode()
+        finally:
+            bl.close()
+
+        # Sharded subscribers of a slot moved away are unsubscribed.
+        kch = key_for(500, "ch")
+        sub = ctx.conn(srvs[0], timeout=3.0)
+        try:
+            sub.send(resp("SSUBSCRIBE", kch))
+            sub.read_reply_raw()
+            assert conns[0].command("CLUSTER", "SETSLOT", "500", "NODE", ids[1])[0] == b"+OK\r\n"
+            sun_raw, sun = sub.read_reply_raw()
+            sun_ok = (sun[0] == b"*" and len(sun[1]) == 3 and sun[1][0] == (b"$", b"sunsubscribe")
+                      and sun[1][1] == (b"$", kch.encode()) and sun[1][2] == (b":", b"0"))
+        finally:
+            sub.close()
+        ctx.check("clients", bl_moved and sun_ok, (bl_moved, sun_raw[:200], sun_ok))
     finally:
         for c in conns:
             try: c.close()
