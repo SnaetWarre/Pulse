@@ -177,6 +177,7 @@ def acl_category(conn, cat):
 
 def main(argv=None):
     args = parse_args(argv)
+    args.pulse = os.path.abspath(args.pulse)  # servers start in their own directory
     redis_bin = find_redis(args.redis)
     root = tempfile.mkdtemp(prefix="pulse-surface-")
     target = reference = None
