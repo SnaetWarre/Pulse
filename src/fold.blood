@@ -417,20 +417,20 @@ pub fn Db.folded_has(db: Db, i: u64, member: [u8]) -> bool {
 }
 
 /// Whether `v` is one of the integers in `b`, the bytes of a folded set.
-priv fn has_int(b: [u8], v: i64) -> bool {
-    let width = b[0]
-    if width_of(v) > width { return false }
-    // Without a way out of the loop, the compiler compares many at a time.
+priv fn has_int(b: [u8], v: i64) -> bool { find_int(b, b[0], v) != 0 }
+
+/// Where `v` is in the folded set `b`, or 0 when it is not there.
+priv fn find_int(b: [u8], width: u8, v: i64) -> u64 {
+    if width_of(v) > width { return 0 }
     let n = (b.len() - 1) / width.to_u64()
-    let hits: u64 = 0
     if width == 2 {
-        for j in 0..n { if read_int(b, 1 + j * 2, 2) == v { hits += 1 } }
+        for j in 0..n { let at = 1 + j * 2; if read_int(b, at, 2) == v { return at } }
     } else if width == 4 {
-        for j in 0..n { if read_int(b, 1 + j * 4, 4) == v { hits += 1 } }
+        for j in 0..n { let at = 1 + j * 4; if read_int(b, at, 4) == v { return at } }
     } else {
-        for j in 0..n { if read_int(b, 1 + j * 8, 8) == v { hits += 1 } }
+        for j in 0..n { let at = 1 + j * 8; if read_int(b, at, 8) == v { return at } }
     }
-    hits != 0
+    0
 }
 
 /// Adds `member` to the folded set of integers of entry `i`, and returns whether it is new. `.None`
@@ -451,10 +451,13 @@ pub fn Db.folded_add(mut db: Db, i: u64, member: [u8], most: u64) -> Option<bool
         db.entries[i].blob = move more
         refit(mut db, i, cap)
     }
-    let was = size_place(db, db.entries[i])
+    let old_place = first_step(db.entries[i].kind) + step_of(n).to_u64()
+    let new_place = first_step(db.entries[i].kind) + step_of(n + 1u64).to_u64()
     write_int(mut db.entries[i].blob, v, width)
-    db.sizes[was] -= 1
-    db.sizes[size_place(db, db.entries[i])] += 1
+    if old_place != new_place {
+        db.sizes[old_place] -= 1
+        db.sizes[new_place] += 1
+    }
     .Some(true)
 }
 
@@ -466,18 +469,21 @@ pub fn Db.folded_remove(mut db: Db, i: u64, member: [u8]) -> Option<bool> {
     let width = b[0]
     if width == PAIRS { return .None }
     let v = pulse.cmd.parse_int(member) ?? return .Some(false)
-    if !has_int(b, v) { return .Some(false) }
     let step = width.to_u64()
-    let at: u64 = 1
-    while read_int(b, at, width) != v { at += step }
+    let at = find_int(b, width, v)
+    if at == 0 { return .Some(false) }
     let last = b.len() - step
     // Commands remove the key of an empty set, so it has to be opened first.
     if last == 1 { return .None }
+    let old_n = (b.len() - 1) / step
+    let old_place = first_step(db.entries[i].kind) + step_of(old_n).to_u64()
+    let new_place = first_step(db.entries[i].kind) + step_of(old_n - 1u64).to_u64()
     let from = db.entries[i].klen.to_u64()
     for j in 0..step { db.entries[i].blob[from + at + j] = db.entries[i].blob[from + last + j] }
-    let was = size_place(db, db.entries[i])
     db.entries[i].blob.truncate(from + last)
-    db.sizes[was] -= 1
-    db.sizes[size_place(db, db.entries[i])] += 1
+    if old_place != new_place {
+        db.sizes[old_place] -= 1
+        db.sizes[new_place] += 1
+    }
     .Some(true)
 }
