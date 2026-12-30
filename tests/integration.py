@@ -1673,6 +1673,8 @@ def command_stats(ctx):
             ctx.check("large", log == ["200002"] and "fast-command" in events, f"{log} {events}")
 
         # What the doctor says depends on the events, and no threshold is too high for it.
+        # On a busy machine the reset itself can take over 1 ms and count as an event.
+        run("CONFIG SET latency-monitor-threshold 9223372036854775807")
         for c in conns:
             c.command("LATENCY", "RESET", "command", "module-acquire-GIL")
         for limits in ("40 slowlog-log-slower-than -1", "40 slowlog-log-slower-than 100000", "9223372036854775807 slowlog-log-slower-than 1000"):
