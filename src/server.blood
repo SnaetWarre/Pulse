@@ -433,6 +433,7 @@ priv fn handle_client_impl(
                 drop_client(mut c)
                 return false
             }
+            capture_upgrade(mut c)
             match recv_some(mut c, max) {
                 .Data | .Blocked => {},
                 .Closed => c.eof = true,
@@ -468,6 +469,7 @@ priv fn handle_client_impl(
             drop_client(mut c)
             return false
         }
+        capture_upgrade(mut c)
         match recv_some(mut c, max) {
             .Data => {
                 c.fresh = true
@@ -543,6 +545,18 @@ priv const SMALL: u64 = 4096
 priv const CAPTURE_MIN: u64 = 1_048_576
 /// Bytes of a large stored value copied into the output in one turn.
 priv const STREAM_CHUNK: u64 = 262_144
+/// Once this much of a captured value arrived, move its buffer to a larger mmap-backed one so later
+/// growth remaps pages instead of copying them (glibc keeps allocations up to 32 MiB on the heap).
+priv const CAPTURE_UPGRADE_AT: u64 = 12_582_912
+priv const CAPTURE_UPGRADE_TO: u64 = 34_603_008
+
+/// Moves a growing captured value to an mmap-sized block once enough bytes have arrived.
+priv fn capture_upgrade(mut c: Conn) {
+    if !c.capture || c.inbox.len() < CAPTURE_UPGRADE_AT || c.inbox.cap() >= CAPTURE_UPGRADE_TO { return }
+    let next = std.bytes.Bytes.with_capacity(CAPTURE_UPGRADE_TO)
+    next.push_bytes(c.inbox.view_of())
+    c.inbox = move next
+}
 
 @derive(Copy, Eq)
 priv enum Capture {
@@ -636,8 +650,20 @@ priv fn finish_capture(mut c: Conn, mut ctx: pulse.ctx.Ctx, adopted: i64) {
 
 /// Appends the next piece of a large GET reply. Returns whether the client has something to send.
 priv fn pump_one(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) -> bool needs { std.sys.Fs, pulse.ears.Sockets } {
-    if c.stream_watch < 0i64 || c.closing || c.dropped { return false }
+    if c.stream_watch < 0i64 || c.closing || c.dropped || c.sending { return false }
     if unsent(c) != 0u64 { return false }
+    if c.stream_off == 0u64 {
+        let waiting = c.stream_len.saturating_add(unsent(c))
+        if pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, waiting) {
+            let slot = c.session.slot
+            ctx.end_stream(slot)
+            c.stream_watch = -1i64
+            c.stream_off = 0
+            c.stream_len = 0
+            drop_client(mut c)
+            return true
+        }
+    }
     if c.stream_off < c.stream_len {
         let n = ctx.db.stream_piece(c.stream_watch.to_u32(), c.stream_off, STREAM_CHUNK, mut c.outbox)
         if n == 0u64 {
@@ -717,6 +743,10 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) need
             drop_client(mut c)
         }
     }
+    if c.stream_watch >= 0i64 {
+        record(mut c, mut ctx, true)
+        return
+    }
     if !c.closing { run_inbox(mut c, mut ctx, now, lim) }
     if !c.closing && !c.dropped && unsent(c) > SMALL && pulse.bounds.falls_behind(mut ctx, c.session.slot, c.session.monitor, unsent(c)) { drop_client(mut c) }
     record(mut c, mut ctx, true)
@@ -742,7 +772,8 @@ priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, reque
 priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
-    c.session.traffic.output = if c.paused || c.write_wanted || c.sending || unsent(c) > 0 || c.in_flight > 0 { unsent(c) + c.in_flight } else { 0 }
+    let stream_left = if c.stream_watch >= 0i64 && c.stream_off < c.stream_len { c.stream_len - c.stream_off } else { 0u64 }
+    c.session.traffic.output = if c.paused || c.write_wanted || c.sending || unsent(c) > 0 || c.in_flight > 0 || stream_left > 0 { unsent(c) + c.in_flight + stream_left } else { 0 }
     c.session.traffic.output_cap = c.outbox.cap()
     ctx.note(c.session, active)
 }

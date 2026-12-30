@@ -225,6 +225,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     if (done.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
         let buf = (done.flags >> 16).to_u16()
         if done.res > 0 && !r.closing {
+            capture_upgrade(mut r)
             if !pulse.resp.buffer_fits(r.inbox.len(), done.res.to_u64()) {
                 ring.recycle_buf(buf)
                 ctx.bounds.cut_query += 1
