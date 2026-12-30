@@ -282,6 +282,7 @@ fn read_payload(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Ba
     // The type and at least one byte come before the version and the checksum.
     if payload.len() < 12 { fail pulse.rdb.Bad {} }
     let r = pulse.rdb.Rd { d: payload[0..payload.len() - 10], i: 1 }
+    r.start()
     let v = read(ctx, payload[0], mut r)?
     if r.i != r.d.len() || is_empty(v) { fail pulse.rdb.Bad {} }
     v
@@ -297,10 +298,9 @@ pub fn is_empty(v: Ready) -> bool {
     }
 }
 
-/// Reads a value in the form `kind`.
+/// Reads a value in the form `kind`. The caller says with `start` or `start_trusted` how much memory it can take.
 pub fn read(ctx: pulse.ctx.Ctx, kind: u8, mut r: pulse.rdb.Rd) -> Ready fails { pulse.rdb.Bad } {
     let key = ctx.db.dict_key()
-    r.start()
     if kind == pulse.array.DUMP_TYPE { return Ready.Array(pulse.array.Array.read(mut r, ctx.shape)?) }
     if kind == pulse.vector.DUMP_TYPE { return Ready.Vector(read_vector(ctx, mut r)?) }
     if kind == 16 || kind == 17 || kind == 18 || kind == 20 { return read_packed(ctx, kind, mut r)? }

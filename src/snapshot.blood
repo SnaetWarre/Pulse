@@ -421,7 +421,7 @@ fn load_keys(mut ctx: pulse.ctx.Ctx, map: std.ReadMap, data: [u8], mut r: pulse.
             _ => {},
         }
         if op > 127 { fail Broken { why: "it has a part of unknown kind $op at byte ${r.i - 1}" } }
-        r.start()
+        r.start_trusted()
         let key = if place(mut r, mut key_made)? is .Some((from, to)) { data[from..to] } else { key_made.view_of() }
         if key.len() > 0x7fff_ffff { fail pulse.rdb.Bad {} }
         if !can_read(op) { fail Broken { why: "its key ${shown(key)} in database ${ctx.db.active} is ${type_name(op)}, which Pulse can't keep yet. Remove it on Redis and save again" } }

@@ -64,6 +64,10 @@ const ITEM_COST: u64 = 128u64
 /// Starts on a value.
 pub fn Rd.start(mut r: Rd) { r.room = ROOM + rd_remaining(r).saturating_mul(ROOM_PER_BYTE) }
 
+/// Starts on a value of a snapshot. Its size is not suspicious: a server that held the value wrote it,
+/// and refusing it would keep that server from starting again.
+pub fn Rd.start_trusted(mut r: Rd) { r.room = 0xffff_ffff_ffff_ffffu64 }
+
 pub fn Rd.spend(mut r: Rd, n: u64) fails { Bad } {
     if n > r.room { fail Bad {} }
     r.room -= n

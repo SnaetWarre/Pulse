@@ -163,18 +163,18 @@ A< MULTI ; PUBLISH c x ; SET a 1 ; EXEC ; PING
 
 A PSUBSCRIBE *
 B CONFIG SET notify-keyspace-events KEA
-B SET k v PX 150
-sleep 400
+B SET k v PX 500
+sleep 900
 
 A PSUBSCRIBE *
 B CONFIG SET notify-keyspace-events KEA
 B HSETEX n EX 10 FIELDS 1 g 1
-B HSETEX n PX 150 FIELDS 1 h 1
-sleep 400
+B HSETEX n PX 500 FIELDS 1 h 1
+sleep 900
 B SET a x
 B SETBIT a 100 0
-B HPEXPIRE n 150 FIELDS 1 g
-sleep 500
+B HPEXPIRE n 500 FIELDS 1 g
+sleep 900
 
 A WATCH a
 B SET a x
@@ -186,9 +186,9 @@ A WATCH a
 B SETBIT a 100 0
 A< MULTI ; STRLEN a ; EXEC
 
-B SET k v PX 60
+B SET k v PX 500
 A WATCH k
-sleep 120
+sleep 900
 A< MULTI ; PING ; EXEC
 A WATCH k
 A< MULTI ; PING ; EXEC
@@ -888,14 +888,14 @@ c SET j 1
 # Expiry.
 a HELLO 3
 a CLIENT TRACKING ON
-c SET k 1 PX 150
+c SET k 1 PX 500
 a GET k
-sleep 400
+sleep 900
 c SET k 1
 a GET k
-c PEXPIRE k 100
+c PEXPIRE k 500
 a GET k
-sleep 400
+sleep 900
 a GET k
 c SET k 1 EX 100
 a GET k

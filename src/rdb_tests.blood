@@ -385,3 +385,15 @@ test "strings are packed when that saves more than four bytes" {
     write_string(mut z, larger, true)
     assert z.len() == 26u64 && z[0] == 0xc3u8
 }
+
+test "a value of a snapshot can take any amount of memory, one of RESTORE can't" {
+    let much: u64 = 64u64 * 1_073_741_824u64
+    let own = pulse.rdb.Rd { d: b"abc" }
+    own.start_trusted()
+    own.spend(much)?
+    own.item()?
+    let sent = pulse.rdb.Rd { d: b"abc" }
+    sent.start()
+    let refused = try { sent.spend(much)?; false } catch { pulse.rdb.Bad { .. } => true }
+    assert refused
+}

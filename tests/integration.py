@@ -133,15 +133,18 @@ def unregister_server(srv):
 
 
 def free_port():
-    for _ in range(200):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        finally:
-            s.close()
-        if port not in EXCLUDED_PORTS and port // 2 % PORT_SHARE[1] == PORT_SHARE[0]:
-            return port
+    # Below the ports that the system gives to outgoing connections (from 32768 on Linux). One of those could
+    # take the port before the server that it is for listens on it.
+    for _ in range(2000):
+        port = random.SystemRandom().randrange(10000, 32768)
+        if port in EXCLUDED_PORTS or port // 2 % PORT_SHARE[1] != PORT_SHARE[0]:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
     raise RuntimeError("could not find a free port")
 
 
