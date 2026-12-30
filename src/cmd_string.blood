@@ -464,11 +464,26 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 @inline(always)
 fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
+        let len = v.len()
+        if len >= pulse.ctx.STREAM_MIN && can_stream(ctx, ses) {
+            if pulse.bounds.falls_behind(mut ctx, ses.slot, ses.monitor, len) { return .Close }
+            let watch = ctx.db.open_stream(p.arg(buf, 1))
+            pulse.resp.bulk_length(mut out, len)
+            ctx.stream = .Some(pulse.ctx.StreamStart { watch, len })
+            return .Stream
+        }
         pulse.resp.bulk(mut out, v)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
     }
     .Continue
+}
+
+/// Whether a large GET for this client may be sent in pieces.
+@cold
+fn can_stream(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
+    !ses.in_exec && !ctx.replay && ses.reply_mode == 0 && ses.skip_replies == 0
+        && !ses.tracking && !ctx.clients[ses.slot].tracking.on && !ses.monitor && !ctx.is_subscriber(ses.slot)
 }
 
 /// SET with its full option set. The plain three-argument form stays one lookup.

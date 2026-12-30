@@ -37,7 +37,6 @@ NETWORK = None
 EXCLUDED_PORTS = set(range(6379, 6391))
 # Which of how many tests at once this is. Each picks other ports. Linux gives out odd ones, so halve them first.
 PORT_SHARE = (0, 1)
-MAX_REQUEST = 64 * 1024 * 1024
 RSS_MARGIN = 24 * 1024 * 1024
 
 
@@ -2026,6 +2025,797 @@ def client_limits(ctx):
     ctx.check("steps", len(ours) == len(theirs))
 
 
+@test(
+    "large_request_limits",
+    checks=("proto_over", "proto_at_limit", "query_over", "query_at_limit", "many_total", "pipeline", "multi_over", "multi_large", "resp3", "guest"),
+    timeout=90,
+)
+def large_request_limits(ctx):
+    """Large arguments and query buffers follow proto-max-bulk-len and client-query-buffer-limit."""
+    def run(srv):
+        got = {}
+
+        def raw(payload, timeout=0.35, ping=False):
+            s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+            s.settimeout(timeout)
+            try:
+                s.sendall(payload)
+            except OSError:
+                pass
+            if ping:
+                try:
+                    s.sendall(resp("PING"))
+                except OSError:
+                    pass
+            data = b""
+            closed = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                try:
+                    part = s.recv(65536)
+                    if not part:
+                        closed = True
+                        break
+                    data += part
+                except socket.timeout:
+                    break
+                except (ConnectionResetError, OSError):
+                    closed = True
+                    break
+            s.close()
+            return data, closed
+
+        def raw_resp3(payload, timeout=0.35):
+            s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+            s.settimeout(timeout)
+            try:
+                s.sendall(resp("HELLO", "3"))
+                got_hello = False
+                deadline = time.monotonic() + 2.0
+                while not got_hello and time.monotonic() < deadline:
+                    try:
+                        hello = s.recv(65536)
+                        if not hello:
+                            break
+                        if b"8.12.2" in hello or b"server" in hello:
+                            got_hello = True
+                    except socket.timeout:
+                        break
+                try:
+                    s.sendall(payload)
+                except OSError:
+                    pass
+                data = b""
+                closed = False
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline:
+                    try:
+                        part = s.recv(65536)
+                        if not part:
+                            closed = True
+                            break
+                        data += part
+                    except socket.timeout:
+                        break
+                    except (ConnectionResetError, OSError):
+                        closed = True
+                        break
+                return data, closed
+            finally:
+                s.close()
+
+        with ctx.conn(srv) as admin:
+            admin.command("CONFIG", "SET", "proto-max-bulk-len", "1048576")
+            admin.command("CONFIG", "SET", "client-query-buffer-limit", "1048576")
+            got["proto_over"] = raw(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1048577\r\n")
+            got["query_at_limit"] = raw(resp("SET", "k", b"a" * 1048574) + resp("PING"))
+            got["query_over"] = raw(resp("SET", "k", b"a" * 1048575))
+            admin.command("CONFIG", "SET", "proto-max-bulk-len", "2097152")
+            admin.command("CONFIG", "SET", "client-query-buffer-limit", "2097152")
+            got["proto_at_limit"] = raw(resp("SET", "k", b"a" * 1048576) + resp("PING"))
+            admin.command("CONFIG", "SET", "proto-max-bulk-len", "1048576")
+            admin.command("CONFIG", "SET", "client-query-buffer-limit", "1048576")
+            many = [b"k" * 9997 + b"%03d" % i for i in range(120)]
+            got["many_total"] = raw(resp("DEL", *many) + resp("PING"))
+            pipe = resp("SET", "p1", b"x" * 600000) * 3
+            got["pipeline"] = raw(pipe + resp("PING"))
+            got["multi_over"] = raw(resp("MULTI") + b"".join(resp("SET", "q", b"m" * 500000) for _ in range(3)))
+            got["multi_large"] = raw(resp("MULTI") + resp("SET", "m", b"x" * 900000) + resp("EXEC") + resp("PING"))
+            got["resp3"] = (
+                raw_resp3(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1048577\r\n"),
+                raw_resp3(resp("DEL", *many) + b"*1\r\n$4\r\nPING\r\n"),
+            )
+            admin.command("CONFIG", "SET", "requirepass", "pw")
+            got["guest"] = (
+                raw(b"*2\r\n$3\r\nGET\r\n$2000000\r\n"),
+                raw(b"*2\r\n$3\r\nGET\r\n$16385\r\n"),
+                raw(b"*11\r\n"),
+                raw(resp("AUTH", "pw") + resp("SET", "k", b"x" * 900000) + resp("PING")),
+                raw(resp("AUTH", "pw") + resp("DEL", *many) + resp("PING")),
+            )
+        return got
+
+    ours = run(ctx.start_target())
+    theirs = run(ctx.start_redis())
+    for name in ("proto_over", "proto_at_limit", "query_over", "query_at_limit", "many_total", "pipeline", "multi_over", "multi_large", "resp3", "guest"):
+        ctx.check(name, ours[name] == theirs[name], f"pulse {ours[name]!r} redis {theirs[name]!r}")
+
+
+@test(
+    "large_request_buffers",
+    checks=("shrink", "evicted", "alive"),
+    pulse_only=True,
+    timeout=60,
+)
+def large_request_buffers(ctx):
+    """A large request gives its buffer back, and maxmemory-clients counts it while it is held."""
+    srv = ctx.start_target()
+    with ctx.conn(srv) as admin:
+        admin.command("CLIENT", "NO-EVICT", "ON")
+        admin.command("CONFIG", "SET", "proto-max-bulk-len", "4mb")
+        admin.command("CONFIG", "SET", "client-query-buffer-limit", "8mb")
+        c = ctx.conn(srv, timeout=20)
+        payload = resp("SET", "big", b"x" * 3_000_000)
+        raw, _ = c.command("SET", "big", b"x" * 3_000_000)
+        if raw != b"+OK\r\n":
+            raise AssertionError(f"SET failed: {raw!r}")
+        time.sleep(0.05)
+        lines = admin.command("CLIENT", "LIST")[0].split(b"\n")
+        line = next((x for x in lines if f"tot-net-in={len(payload)}".encode() in x), b"")
+        ctx.check("shrink", b"qbuf=0 qbuf-free=0 " in line, f"{line[:300]!r}")
+        c.close()
+        admin.command("CONFIG", "SET", "maxmemory-clients", "2mb")
+        s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+        s.settimeout(0.2)
+        header = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$4000000\r\n"
+        try:
+            s.sendall(header + b"y" * 3_000_000)
+        except OSError:
+            pass
+        closed = False
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            try:
+                part = s.recv(1)
+                if not part:
+                    closed = True
+                    break
+            except socket.timeout:
+                continue
+            except (ConnectionResetError, OSError):
+                closed = True
+                break
+        s.close()
+        stats = admin.command("INFO", "stats")[1][1]
+        evicted = int(re.search(rb"(?m)^evicted_clients:(\d+)", stats)[1])
+        ctx.check("evicted", closed and evicted > 0, f"closed={closed} evicted={evicted}")
+        ctx.check("alive", admin.command("PING")[0] == b"+PONG\r\n")
+
+
+@test(
+    "large_request_capture",
+    checks=("disconnect", "limit_change", "multi", "script", "maxmemory", "alive"),
+    pulse_only=True,
+    timeout=90,
+)
+def large_request_capture(ctx):
+    """Large SET capture: disconnect, changing limits, MULTI, scripts and maxmemory."""
+    srv = ctx.start_target()
+    size = 2 * 1024 * 1024
+    value = bytes(range(256)) * (size // 256)
+    with ctx.conn(srv, timeout=20) as admin:
+        # A client that goes away halfway leaves no key and no buffer behind.
+        s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+        s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nd\r\n$4194304\r\n" + b"x" * (512 * 1024))
+        s.close()
+        time.sleep(0.1)
+        expect_raw(admin, ("EXISTS", "d"), b":0\r\n")
+        ctx.check("disconnect", True)
+
+        # Lowering client-query-buffer-limit while the value arrives closes that client silently.
+        s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+        s.settimeout(0.2)
+        s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nq\r\n$4194304\r\n" + b"y" * (512 * 1024))
+        expect_raw(admin, ("CONFIG", "SET", "client-query-buffer-limit", "1mb"), b"+OK\r\n")
+        closed = False
+        try:
+            for _ in range(64):
+                s.sendall(b"y" * 65536)
+                time.sleep(0.002)
+        except OSError:
+            closed = True
+        if not closed:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    if not s.recv(1):
+                        closed = True
+                        break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    closed = True
+                    break
+        s.close()
+        expect_raw(admin, ("CONFIG", "SET", "client-query-buffer-limit", "1gb"), b"+OK\r\n")
+        ctx.check("limit_change", closed and admin.command("EXISTS", "q")[0] == b":0\r\n", f"closed={closed}")
+
+        expect_raw(admin, ("SET", "big", value), b"+OK\r\n")
+        expect_raw(admin, ("MULTI",), b"+OK\r\n")
+        expect_raw(admin, ("GET", "big"), b"+QUEUED\r\n")
+        raw, _ = admin.command("EXEC")
+        ctx.check("multi", raw == b"*1\r\n" + reply_bulk(value), f"len={len(raw)}")
+        raw, _ = admin.command("EVAL", "return redis.call('GET', KEYS[1])", "1", "big")
+        ctx.check("script", raw == reply_bulk(value), f"len={len(raw)}")
+
+        expect_raw(admin, ("CONFIG", "SET", "maxmemory-policy", "noeviction"), b"+OK\r\n")
+        expect_raw(admin, ("CONFIG", "SET", "maxmemory", "1mb"), b"+OK\r\n")
+        raw, _ = admin.command("SET", "over", value)
+        ctx.check("maxmemory", raw.startswith(b"-OOM"), repr(raw[:120]))
+        expect_raw(admin, ("CONFIG", "SET", "maxmemory", "0"), b"+OK\r\n")
+        expect_raw(admin, ("SET", "over", value), b"+OK\r\n")
+        ctx.check("alive", admin.command("PING")[0] == b"+PONG\r\n")
+
+
+@test(
+    "large_get_while_changed",
+    checks=("set", "append", "delete", "flushall", "pipeline", "alive"),
+    pulse_only=True,
+    timeout=90,
+)
+def large_get_while_changed(ctx):
+    """A large GET sends the value it started with while the key changes or goes away."""
+    srv = ctx.start_target()
+    size = 4 * 1024 * 1024
+    value = bytes(range(256)) * (size // 256)
+    with ctx.conn(srv, timeout=20) as admin:
+        def start_slow():
+            s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.settimeout(20.0)
+            s.sendall(resp("GET", "big"))
+            line = b""
+            while not line.endswith(b"\r\n"):
+                line += s.recv(1)
+            n = int(line[1:-2])
+            return s, n
+
+        def finish(s, n):
+            got = b""
+            while len(got) < n:
+                chunk = s.recv(min(1 << 20, n - len(got)))
+                if not chunk:
+                    raise AssertionError("connection closed mid reply")
+                got += chunk
+            if s.recv(2) != b"\r\n":
+                raise AssertionError("missing reply CRLF")
+            s.close()
+            return got
+
+        def changed(name, action, check):
+            expect_raw(admin, ("SET", "big", value), b"+OK\r\n")
+            s, n = start_slow()
+            if n != size:
+                raise AssertionError(f"header length {n}")
+            head = b""
+            while len(head) < 65536:
+                head += s.recv(65536 - len(head))
+            action()
+            got = head + finish(s, n - len(head))
+            ctx.check(name, got == value and check(), f"got len {len(got)}")
+
+        def set_new():
+            expect_raw(admin, ("SET", "big", b"new"), b"+OK\r\n")
+        changed("set", set_new, lambda: admin.command("GET", "big")[0] == b"$3\r\nnew\r\n")
+
+        def append_it():
+            expect_raw(admin, ("APPEND", "big", b"TAIL"), b":%d\r\n" % (size + 4))
+        changed("append", append_it, lambda: admin.command("STRLEN", "big")[0] == b":%d\r\n" % (size + 4))
+
+        def delete_it():
+            expect_raw(admin, ("DEL", "big"), b":1\r\n")
+        changed("delete", delete_it, lambda: admin.command("EXISTS", "big")[0] == b":0\r\n")
+
+        def flush_it():
+            expect_raw(admin, ("FLUSHALL",), b"+OK\r\n")
+        changed("flushall", flush_it, lambda: admin.command("DBSIZE")[0] == b":0\r\n")
+
+        # Replies after a streamed GET keep their order.
+        v2 = b"z" * size
+        expect_raw(admin, ("SET", "p", v2), b"+OK\r\n")
+        with ctx.conn(srv, timeout=20) as c:
+            c.send(resp("GET", "p") + resp("PING"))
+            raw1, _ = c.read_reply_raw()
+            raw2, _ = c.read_reply_raw()
+            ctx.check("pipeline", raw1 == reply_bulk(v2) and raw2 == b"+PONG\r\n", f"lens {len(raw1)} {raw2!r}")
+        ctx.check("alive", admin.command("PING")[0] == b"+PONG\r\n")
+
+
+
+@test(
+    "large_get_mutations",
+    checks=("swapdb_both", "swapdb_empty", "flushdb_async", "flushall_async", "move", "rename",
+            "copy_replace", "restore_replace", "packed_list", "packed_set", "unlink", "eviction", "debug_reload"),
+    pulse_only=True,
+    timeout=120,
+)
+def large_get_mutations(ctx):
+    """A streamed GET keeps sending its value through every way a key or database can change."""
+    size = 2 * 1024 * 1024
+    a = bytes(range(256)) * (size // 256)
+    b = bytes(reversed(range(256))) * (size // 256)
+    srv = ctx.start_pulse(extra_args=["--enable-debug-command", "yes"])
+    with ctx.conn(srv, timeout=20) as admin:
+        def start():
+            s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.settimeout(20.0)
+            s.sendall(resp("GET", "big"))
+            line = b""
+            while not line.endswith(b"\r\n"):
+                line += s.recv(1)
+            if int(line[1:-2]) != size:
+                raise AssertionError(f"header {line!r}")
+            head = b""
+            while len(head) < 65536:
+                head += s.recv(65536 - len(head))
+            return s, head
+
+        def finish(s, head):
+            got = head
+            while len(got) < size:
+                chunk = s.recv(min(1 << 20, size - len(got)))
+                if not chunk:
+                    raise AssertionError(f"closed at {len(got)}")
+                got += chunk
+            if s.recv(2) != b"\r\n":
+                raise AssertionError("missing CRLF")
+            s.close()
+            return got
+
+        def fresh():
+            admin.command("FLUSHALL")
+            expect_raw(admin, ("SET", "big", a), b"+OK\r\n")
+
+        def check(name, action, after=None):
+            fresh()
+            s, head = start()
+            action()
+            got = finish(s, head)
+            ctx.check(name, got == a and (after is None or after()), f"got {len(got)} mismatch")
+
+        check("swapdb_empty", lambda: expect_raw(admin, ("SWAPDB", "0", "1"), b"+OK\r\n"))
+
+        fresh()
+        admin.command("SELECT", 1)
+        expect_raw(admin, ("SET", "big", b), b"+OK\r\n")
+        admin.command("SELECT", 0)
+        s, head = start()
+        expect_raw(admin, ("SWAPDB", "0", "1"), b"+OK\r\n")
+        got = finish(s, head)
+        ctx.check("swapdb_both", got == a and admin.command("GET", "big")[1][1] == b, f"got {len(got)}")
+
+        check("flushdb_async", lambda: expect_raw(admin, ("FLUSHDB", "ASYNC"), b"+OK\r\n"))
+        check("flushall_async", lambda: expect_raw(admin, ("FLUSHALL", "ASYNC"), b"+OK\r\n"))
+        check("move", lambda: expect_raw(admin, ("MOVE", "big", "1"), b":1\r\n"))
+        check("rename", lambda: expect_raw(admin, ("RENAME", "big", "renamed"), b"+OK\r\n"),
+              lambda: admin.command("GET", "renamed")[1][1] == a)
+
+        def copy_replace():
+            admin.command("SET", "other", "replacement")
+            expect_raw(admin, ("COPY", "other", "big", "REPLACE"), b":1\r\n")
+        check("copy_replace", copy_replace, lambda: admin.command("GET", "big")[1][1] == b"replacement")
+
+        def restore_replace():
+            admin.command("SET", "other", "replacement")
+            payload = admin.command("DUMP", "other")[1][1]
+            expect_raw(admin, ("RESTORE", "big", "0", payload, "REPLACE"), b"+OK\r\n")
+        check("restore_replace", restore_replace, lambda: admin.command("GET", "big")[1][1] == b"replacement")
+
+        def packed_list():
+            expect_raw(admin, ("RPUSH", "smalllist", "a", "b"), b":2\r\n")
+            expect_raw(admin, ("COPY", "smalllist", "big", "REPLACE"), b":1\r\n")
+        check("packed_list", packed_list, lambda: admin.command("TYPE", "big")[1][1] == b"list")
+
+        def packed_set():
+            expect_raw(admin, ("SADD", "smallset", "1", "2"), b":2\r\n")
+            expect_raw(admin, ("COPY", "smallset", "big", "REPLACE"), b":1\r\n")
+        check("packed_set", packed_set, lambda: admin.command("TYPE", "big")[1][1] == b"set")
+
+        check("unlink", lambda: expect_raw(admin, ("UNLINK", "big"), b":1\r\n"),
+              lambda: admin.command("EXISTS", "big")[0] == b":0\r\n")
+
+        def evict():
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory-policy", "allkeys-lru"), b"+OK\r\n")
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory", "1mb"), b"+OK\r\n")
+            ctx.check("eviction", wait_until(lambda: admin.command("DBSIZE")[0] == b":0\r\n", 5.0))
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory", "0"), b"+OK\r\n")
+            expect_raw(admin, ("CONFIG", "SET", "maxmemory-policy", "noeviction"), b"+OK\r\n")
+        check("eviction", evict)
+
+        admin.command("CONFIG", "SET", "maxmemory", "0")
+        admin.command("CONFIG", "SET", "maxmemory-policy", "noeviction")
+        admin.command("FLUSHALL")
+        expect_raw(admin, ("SET", "big", a), b"+OK\r\n")
+        expect_raw(admin, ("SAVE",), b"+OK\r\n")
+        expect_raw(admin, ("SET", "big", b), b"+OK\r\n")
+        s, head = start()
+        expect_raw(admin, ("DEBUG", "RELOAD", "NOSAVE"), b"+OK\r\n")
+        got = finish(s, head)
+        ctx.check("debug_reload", got == b and admin.command("GET", "big")[1][1] == a, f"got {len(got)}")
+
+
+@test("large_get_half_closed", checks=("complete",), pulse_only=True, timeout=60)
+def large_get_half_closed(ctx):
+    """A half-closed client gets every queued reply, including a streamed GET."""
+    srv = ctx.start_target()
+    small = b"S" * 4096
+    big = b"B" * (2 * 1024 * 1024)
+    with ctx.conn(srv) as admin:
+        expect_raw(admin, ("SET", "s", small), b"+OK\r\n")
+        expect_raw(admin, ("SET", "big", big), b"+OK\r\n")
+    expected = reply_bulk(small) * 2000 + reply_bulk(big) + b"+PONG\r\n"
+    s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+    s.settimeout(10.0)
+    s.sendall(b"".join(resp("GET", "s") for _ in range(2000)) + resp("GET", "big") + resp("PING"))
+    s.shutdown(socket.SHUT_WR)
+    got = b""
+    while True:
+        part = s.recv(1 << 20)
+        if not part:
+            break
+        got += part
+    s.close()
+    ctx.check("complete", got == expected, f"got {len(got)} want {len(expected)}")
+
+
+@test("large_get_hits_once", checks=("multi",), timeout=60)
+def large_get_hits_once(ctx):
+    """A large GET that does not stream still counts one keyspace hit."""
+    value = b"h" * (2 * 1024 * 1024)
+    servers = [ctx.start_target(), ctx.start_redis()]
+    conns = [ctx.conn(srv) for srv in servers]
+    got = []
+    for c in conns:
+        expect_raw(c, ("SET", "big", value), b"+OK\r\n")
+        expect_raw(c, ("CONFIG", "RESETSTAT"), b"+OK\r\n")
+        expect_raw(c, ("MULTI",), b"+OK\r\n")
+        expect_raw(c, ("GET", "big"), b"+QUEUED\r\n")
+        raw, _ = c.command("EXEC")
+        if len(raw) < len(value):
+            raise AssertionError("EXEC reply too short")
+        info = c.command("INFO", "stats")[1][1]
+        got.append(int(re.search(rb"keyspace_hits:(\d+)", info)[1]))
+    for c in conns:
+        c.close()
+    ctx.check("multi", got[0] == got[1] == 1, repr(got))
+
+
+@test("large_get_output_limit", checks=("at_limit", "above_limit"), timeout=60)
+def large_get_output_limit(ctx):
+    """Streamed GET output limits cut before any byte, including at the exact size."""
+    size = 1 * 1024 * 1024
+    value = b"o" * size
+    expected = reply_bulk(value)
+    servers = [ctx.start_target(), ctx.start_redis()]
+    conns = [ctx.conn(srv) for srv in servers]
+
+    def cuts(c):
+        info = c.command("INFO", "stats")[1][1]
+        return int(re.search(rb"client_output_buffer_limit_disconnections:(\d+)", info)[1])
+
+    got = {}
+    for name, limit in (("at_limit", size), ("above_limit", size + 1)):
+        row = []
+        for srv, c in zip(servers, conns):
+            expect_raw(c, ("FLUSHALL",), b"+OK\r\n")
+            expect_raw(c, ("SET", "big", value), b"+OK\r\n")
+            expect_raw(c, ("CONFIG", "RESETSTAT"), b"+OK\r\n")
+            expect_raw(c, ("CONFIG", "SET", "client-output-buffer-limit", f"normal {limit} 0 0"), b"+OK\r\n")
+            s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+            s.settimeout(0.5)
+            s.sendall(resp("GET", "big"))
+            data = b""
+            closed = False
+            while True:
+                try:
+                    part = s.recv(65536)
+                except socket.timeout:
+                    break
+                except OSError:
+                    closed = True
+                    break
+                if not part:
+                    closed = True
+                    break
+                data += part
+            s.close()
+            row.append((data == expected, data == b"", closed, cuts(c)))
+            expect_raw(c, ("CONFIG", "SET", "client-output-buffer-limit", "normal 0 0 0"), b"+OK\r\n")
+        got[name] = row
+    for c in conns:
+        c.close()
+    ctx.check("at_limit", got["at_limit"] == [(False, True, True, 1), (False, True, True, 1)], repr(got))
+    ctx.check("above_limit", got["above_limit"] == [(True, False, False, 0), (True, False, False, 0)], repr(got))
+
+
+@test("blocked_query_limit_count", checks=("count",), timeout=60)
+def blocked_query_limit_count(ctx):
+    """Cutting a blocked client for its query buffer is counted."""
+    servers = [ctx.start_target(), ctx.start_redis()]
+    admins = [ctx.conn(srv) for srv in servers]
+    got = []
+    payload = resp("SET", "k", b"y" * 1_000_000)
+    for srv, admin in zip(servers, admins):
+        expect_raw(admin, ("CONFIG", "SET", "client-query-buffer-limit", "1048576"), b"+OK\r\n")
+        expect_raw(admin, ("CONFIG", "RESETSTAT"), b"+OK\r\n")
+        s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+        s.settimeout(2.0)
+        s.sendall(resp("BLPOP", "nothing", "0"))
+        closed = False
+        try:
+            for _ in range(4):
+                s.sendall(payload)
+        except OSError:
+            closed = True
+        try:
+            while s.recv(65536):
+                pass
+            closed = True
+        except socket.timeout:
+            pass
+        except OSError:
+            closed = True
+        s.close()
+        info = admin.command("INFO", "stats")[1][1]
+        cuts = int(re.search(rb"client_query_buffer_limit_disconnections:(\d+)", info)[1])
+        got.append((closed, cuts))
+    for admin in admins:
+        admin.close()
+    ctx.check("count", got == [(True, 1), (True, 1)], repr(got))
+
+
+@test("large_set_full_disk_everysec", checks=("set", "exists", "later", "status"), pulse_only=True, timeout=60)
+def large_set_full_disk_everysec(ctx):
+    """A full disk under everysec does not reject a captured SET it applied."""
+    d = os.path.join(ctx.tmpdir, "large-disk-everysec")
+    os.mkdir(d)
+    aof = os.path.join(d, "a.aof")
+    port = free_port()
+    script = "trap '' XFSZ; ulimit -f 1; exec \"$0\" --host 127.0.0.1 --port \"$1\" --dir \"$2\" --save '' --aof \"$3\" --appendfsync everysec"
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d, aof],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        with Conn("127.0.0.1", port, timeout=30.0) as c:
+            expect_raw(c, ("SET", "small", "ok"), b"+OK\r\n")
+            big = b"E" * (8 * 1024 * 1024)
+            raw, _ = c.command("SET", "big", big)
+            ctx.check("set", raw == b"+OK\r\n", repr(raw[:120]))
+            ctx.check("exists", c.command("EXISTS", "big")[0] == b":1\r\n")
+            raw, _ = c.command("PING")
+            ctx.check("later", raw == b"-MISCONF Errors writing to the AOF file: No space left on device\r\n", repr(raw[:160]))
+            info = c.command("INFO", "persistence")[0]
+            ctx.check("status", b"aof_last_write_status:err\r\n" in info, info[:200].decode(errors="replace"))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+@test("large_request_log_restart", checks=("value",), pulse_only=True, timeout=60)
+def large_request_log_restart(ctx):
+    """A large SET and GET survive the append-only file and a restart."""
+    path = os.path.join(ctx.tmpdir, "large.aof")
+    size = 2 * 1024 * 1024
+    value = bytes(range(256)) * (size // 256)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv, timeout=20) as c:
+        expect_raw(c, ("SET", "big", value), b"+OK\r\n")
+    srv.signal_and_wait(signal.SIGINT, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv, timeout=20) as c:
+        raw, _ = c.command("GET", "big")
+        ctx.check("value", raw == reply_bulk(value), f"len={len(raw)}")
+
+
+@test(
+    "large_request_log_markers",
+    checks=("multi_markers", "script_markers", "multi", "script", "always"),
+    pulse_only=True,
+    timeout=60,
+)
+def large_request_log_markers(ctx):
+    """Large SETs in MULTI and scripts are logged with their markers and replay."""
+    path = os.path.join(ctx.tmpdir, "large-markers.aof")
+    size = 2 * 1024 * 1024
+    value = bytes(range(256)) * (size // 256)
+    srv = ctx.start_pulse(aof=path, extra_args=["--appendfsync", "always"])
+    with ctx.conn(srv, timeout=20) as c:
+        expect_raw(c, ("MULTI",), b"+OK\r\n")
+        c.send(resp("SET", "txbig", value) + resp("SET", "tx2", "v2"))
+        got = [c.read_reply_raw()[0] for _ in range(2)]
+        ctx.check("multi", got == [b"+QUEUED\r\n", b"+QUEUED\r\n"], repr(got))
+        raw, _ = c.command("EXEC")
+        ctx.check("multi", raw == b"*2\r\n+OK\r\n+OK\r\n", repr(raw[:80]))
+        script = "redis.call('SET', KEYS[1], ARGV[1]); redis.call('SET', KEYS[2], 'sc2'); return 'done'"
+        raw, _ = c.command("EVAL", script, "2", "scbig", "sc2", value)
+        ctx.check("script", raw == b"$4\r\ndone\r\n", repr(raw[:80]))
+        ctx.check("always", persistence_info(c)["aof_last_write_status"] == "ok")
+    srv.signal_and_wait(signal.SIGINT, 3.0)
+    with open(path, "rb") as f:
+        log = f.read()
+    ctx.check("multi_markers", log.count(b"*1\r\n$5\r\nMULTI\r\n") >= 2 and log.count(b"*1\r\n$4\r\nEXEC\r\n") >= 2, repr(log[:80]))
+    ctx.check("script_markers", log.count(b"MULTI") == log.count(b"EXEC"), "markers differ")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv, timeout=20) as c:
+        for key in ("txbig", "scbig"):
+            raw, _ = c.command("GET", key)
+            ctx.check("multi", raw == reply_bulk(value), f"{key}: len={len(raw)}")
+        expect_raw(c, ("GET", "tx2"), reply_bulk(b"v2"))
+        expect_raw(c, ("GET", "sc2"), reply_bulk(b"sc2"))
+
+
+@test(
+    "large_request_persistence",
+    checks=("snapshot_set", "snapshot_restore", "backup_set", "backup_restore"),
+    pulse_only=True,
+    timeout=90,
+)
+def large_request_persistence(ctx):
+    """BGSAVE and BACKUP started while a large SET arrives keep the right values."""
+    size = 2 * 1024 * 1024
+    value = bytes(range(256)) * (size // 256)
+    header = b"*3\r\n$3\r\nSET\r\n$3\r\nnew\r\n$%d\r\n" % size
+    d = os.path.join(ctx.tmpdir, "large-snap")
+    os.mkdir(d)
+    srv = ctx.start_pulse(extra_args=in_dir(d, "--save", ""))
+    with ctx.conn(srv, timeout=20) as admin:
+        expect_raw(admin, ("SET", "old", value), b"+OK\r\n")
+        s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+        s.settimeout(20.0)
+        s.sendall(header + value[: size // 2])
+        expect_raw(admin, ("BGSAVE",), b"+Background saving started\r\n")
+        ctx.check("snapshot_set", wait_until(lambda: persistence_info(admin)["rdb_bgsave_in_progress"] == "0", 10.0))
+        s.sendall(value[size // 2 :] + b"\r\n")
+        reply = b""
+        while not reply.endswith(b"\r\n"):
+            reply += s.recv(1)
+        s.close()
+        ctx.check("snapshot_set", reply == b"+OK\r\n", repr(reply))
+    srv.signal_and_wait(signal.SIGTERM, 3.0)
+    with ctx.conn(ctx.start_pulse(extra_args=in_dir(d, "--save", ""))) as c:
+        old_raw, _ = c.command("GET", "old")
+        new_raw, _ = c.command("GET", "new")
+        ctx.check("snapshot_restore", old_raw == reply_bulk(value) and new_raw == b"$-1\r\n", f"old={len(old_raw)} new={new_raw!r}")
+    d2 = os.path.join(ctx.tmpdir, "large-backup")
+    os.mkdir(d2)
+    srv = ctx.start_pulse(extra_args=in_dir(d2, "--save", ""))
+    with ctx.conn(srv, timeout=20) as admin:
+        expect_raw(admin, ("SET", "old", value), b"+OK\r\n")
+        s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+        s.settimeout(20.0)
+        s.sendall(header + value[: size // 2])
+        expect_raw(admin, ("BACKUP", "START"), b"+OK\r\n")
+        ctx.check("backup_set", wait_until(lambda: b"incrementing" in admin.command("BACKUP", "STATUS")[0], 10.0))
+        s.sendall(value[size // 2 :] + b"\r\n")
+        reply = b""
+        while not reply.endswith(b"\r\n"):
+            reply += s.recv(1)
+        s.close()
+        ctx.check("backup_set", reply == b"+OK\r\n", repr(reply))
+        expect_raw(admin, ("BACKUP", "SEAL"), b"+OK\r\n")
+        raw, parsed = admin.command("BACKUP", "LIST")
+        files = [p[1].decode() if isinstance(p, tuple) else p.decode() for p in (parsed[1] or [])]
+        ctx.check("backup_set", len(files) == 3 and all(os.path.isfile(p) for p in files), repr(files))
+        combined = os.path.join(ctx.tmpdir, "large-backup.aof")
+        with open(combined, "wb") as out:
+            for path in files[:2]:
+                with open(path, "rb") as f:
+                    out.write(f.read())
+    d3 = os.path.join(ctx.tmpdir, "large-backup-load")
+    os.mkdir(d3)
+    with ctx.conn(ctx.start_pulse(aof=combined, extra_args=in_dir(d3, "--save", ""))) as c:
+        old_raw, _ = c.command("GET", "old")
+        new_raw, _ = c.command("GET", "new")
+        ctx.check("backup_restore", old_raw == reply_bulk(value) and new_raw == reply_bulk(value), f"old={len(old_raw)} new={len(new_raw)}")
+
+
+@test(
+    "large_request_disk_full",
+    checks=("small", "no_ok", "exited"),
+    pulse_only=True,
+    timeout=60,
+)
+def large_request_disk_full(ctx):
+    """A full disk during a 200 MiB SET never confirms a write missing from the log."""
+    d = os.path.join(ctx.tmpdir, "large-disk-full")
+    os.mkdir(d)
+    aof = os.path.join(d, "a.aof")
+    port = free_port()
+    script = "trap '' XFSZ; ulimit -f 1; exec \"$0\" --host 127.0.0.1 --port \"$1\" --dir \"$2\" --save '' --aof \"$3\" --appendfsync always"
+    if NETWORK == "epoll":
+        script += " --epoll"
+    proc = subprocess.Popen(["/bin/sh", "-c", script, PULSE_BIN, str(port), d, aof],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=d)
+    try:
+        wait_until(lambda: ping_ok("127.0.0.1", port), 10.0)
+        with Conn("127.0.0.1", port, timeout=30.0) as c:
+            expect_raw(c, ("SET", "small", "ok"), b"+OK\r\n")
+            ctx.check("small", True)
+            size = 200 * 1024 * 1024
+            c.send(b"*3\r\n$3\r\nSET\r\n$3\r\nbig\r\n$%d\r\n" % size)
+            block = b"Q" * (1 << 20)
+            sent = 0
+            try:
+                while sent < size:
+                    n = min(len(block), size - sent)
+                    c.send(block[:n])
+                    sent += n
+                c.send(b"\r\n")
+            except (OSError, ConnClosed):
+                pass
+            reply = b""
+            c.settimeout(5.0)
+            try:
+                reply, _ = c.read_reply_raw()
+            except (OSError, ConnClosed, TimeoutError):
+                pass
+            ctx.check("no_ok", not reply.startswith(b"+OK"), repr(reply[:120]))
+        wait_until(lambda: proc.poll() is not None, 5.0)
+        ctx.check("exited", proc.poll() is not None and proc.returncode != 0, f"rc={proc.poll()}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+@test(
+    "large_request_many_clients",
+    checks=("alive", "bounded"),
+    pulse_only=True,
+    timeout=60,
+)
+def large_request_many_clients(ctx):
+    """Many clients announcing or sending large values stay within the configured bounds."""
+    d = os.path.join(ctx.tmpdir, "large-many")
+    os.mkdir(d)
+    srv = ctx.start_pulse(extra_args=in_dir(d, "--save", ""))
+    with ctx.conn(srv) as admin:
+        expect_raw(admin, ("CONFIG", "SET", "maxmemory", "64mb"), b"+OK\r\n")
+        expect_raw(admin, ("CONFIG", "SET", "maxmemory-policy", "allkeys-lru"), b"+OK\r\n")
+        expect_raw(admin, ("CONFIG", "SET", "maxmemory-clients", "16mb"), b"+OK\r\n")
+        def rss():
+            with open(f"/proc/{srv.proc.pid}/status") as f:
+                return int(re.search(r"^VmRSS:\s+(\d+)", f.read(), re.M)[1]) / 1024.0
+        before = rss()
+        clients = []
+        try:
+            for i in range(10):
+                c = socket.create_connection((srv.host, srv.port), timeout=5.0)
+                c.settimeout(5.0)
+                c.sendall(b"*3\r\n$3\r\nSET\r\n$%d\r\nk%d\r\n$%d\r\n" % (len(f"k{i}"), i, 64 * 1024 * 1024))
+                clients.append(c)
+            time.sleep(0.25)
+            ctx.check("bounded", rss() - before < 128.0 and rss() < before + 128.0, f"rss {before:.1f} -> {rss():.1f}")
+            for c in clients:
+                try:
+                    c.sendall(b"z" * 65536)
+                except OSError:
+                    pass
+            time.sleep(0.25)
+            ctx.check("alive", admin.command("PING")[0] == b"+PONG\r\n", "server not alive")
+            ctx.check("bounded", rss() - before < 160.0, f"rss {before:.1f} -> {rss():.1f}")
+        finally:
+            for c in clients:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+
 @test("files_of_commands", checks=("steps",) + tuple(f"step {i}" for i in range(25)), timeout=60)
 def files_of_commands(ctx):
     """ACL SAVE, ACL LOAD and CONFIG REWRITE, compared with Redis."""
@@ -2611,12 +3401,13 @@ def protected_mode(ctx):
 
 
 def raw_answers(host, port):
-    """Whether a server listens there, also one that wants a password."""
+    """Whether a ready server listens there, also one that wants a password."""
     try:
         with socket.create_connection((host, port), timeout=0.3) as s:
             s.settimeout(0.3)
-            s.sendall(resp("PING"))
-            return len(s.recv(64)) > 0
+            s.sendall(resp("DBSIZE"))
+            data = s.recv(64)
+            return len(data) > 0 and not data.startswith(b"-LOADING")
     except OSError:
         return False
 
@@ -2992,18 +3783,20 @@ def subscriber_behind(ctx):
 @test("blocked_client_input", checks=("closed", "alive"), pulse_only=True, timeout=60)
 def blocked_client_input(ctx):
     srv = ctx.start_pulse()
-    with socket.create_connection((srv.host, srv.port), timeout=5) as s:
-        s.sendall(resp("BLPOP", "nothing", "0"))
-        sent = 0
-        chunk = resp("SET", "k", b"x" * 1_000_000)
-        try:
-            while sent < 400_000_000:
-                s.sendall(chunk)
-                sent += len(chunk)
-            closed = False
-        except OSError:
-            closed = not isinstance(sys.exc_info()[1], socket.timeout)
-        ctx.check("closed", closed, f"sent {sent} bytes")
+    with ctx.conn(srv) as admin:
+        expect_raw(admin, ("CONFIG", "SET", "client-query-buffer-limit", "4mb"), b"+OK\r\n")
+        with socket.create_connection((srv.host, srv.port), timeout=5) as s:
+            s.sendall(resp("BLPOP", "nothing", "0"))
+            sent = 0
+            chunk = resp("SET", "k", b"x" * 1_000_000)
+            try:
+                while sent < 20_000_000:
+                    s.sendall(chunk)
+                    sent += len(chunk)
+                closed = False
+            except OSError:
+                closed = not isinstance(sys.exc_info()[1], socket.timeout)
+            ctx.check("closed", closed, f"sent {sent} bytes")
     ctx.check("alive", ping_ok(srv.host, srv.port))
 
 
@@ -4104,9 +4897,11 @@ def malformed_huge_multibulk(ctx):
     ]
     for name, payload, shut in cases:
         status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
-        # Redis takes what is over the limit of Pulse, and closes as the rest never comes.
-        fine = ("error",) if PULSE_BIN and name == "over_pulse_limit" else ("error", "closed")
-        ctx.check(name, status in fine, f"status={status} data={data[:160]!r}")
+        # A count under INT_MAX is accepted; the connection closes when the rest never comes.
+        if name == "over_pulse_limit":
+            ctx.check(name, status == "closed", f"status={status} data={data[:160]!r}")
+        else:
+            ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
         if not ping_ok(srv.host, srv.port):
             raise AssertionError(f"PING failed after {name}")
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after huge multibulk")
@@ -4168,8 +4963,11 @@ def malformed_oversized_bulk(ctx):
     ]
     for name, payload, shut in cases:
         status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
-        fine = ("error",) if PULSE_BIN and name == "over_pulse_limit" else ("error", "closed")
-        ctx.check(name, status in fine, f"status={status} data={data[:160]!r}")
+        # A bulk up to proto-max-bulk-len is accepted; the connection closes when the rest never comes.
+        if name == "over_pulse_limit":
+            ctx.check(name, status == "closed", f"status={status} data={data[:160]!r}")
+        else:
+            ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
         if not ping_ok(srv.host, srv.port):
             raise AssertionError(f"PING failed after {name}")
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after oversized bulk")
@@ -4288,8 +5086,9 @@ def malformed_huge_bulk_rss(ctx):
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         header = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100000000\r\n"
         if PULSE_BIN:
+            # A valid header under proto-max-bulk-len waits for its data without reserving it.
             status, data = malformed_case(srv.host, srv.port, header)
-            ctx.check("rss_bounded", status == "error", f"status={status} data={data[:160]!r}")
+            ctx.check("rss_bounded", status == "timeout", f"status={status} data={data[:160]!r}")
         try:
             s.sendall(header)
         except (BrokenPipeError, ConnectionResetError, OSError):
@@ -4313,7 +5112,7 @@ def malformed_huge_bulk_rss(ctx):
             pass
     finally:
         s.close()
-    limit = MAX_REQUEST + RSS_MARGIN
+    limit = 128 * 65536 + RSS_MARGIN
     ctx.check(
         "rss_bounded",
         max_rss <= limit,
@@ -6337,7 +7136,7 @@ def aof_write_error(ctx):
                     failed = raw
                     break
             ctx.check("first", first == b"+OK\r\n", repr(first))
-            ctx.check("refused", failed == b"-MISCONF Errors writing to the AOF file: File too large\r\n", repr(failed))
+            ctx.check("refused", failed == b"-MISCONF Errors writing to the AOF file: No space left on device\r\n", repr(failed))
             expect_raw(c, ("PING",), failed)
             ctx.check("reads", c.command("GET", "k0")[1][1] == b"x" * 100)
             ctx.check("info", persistence_info(c)["aof_last_write_status"] == "err")
@@ -7901,6 +8700,35 @@ def tls_server(ctx):
     plain.close()
 
 
+@test("tls_large_request", checks=("set", "get", "memory"), pulse_only=True, timeout=60)
+def tls_large_request(ctx):
+    """Large SET and streamed GET work over TLS without a whole value copy."""
+    port, tls_port = two_ports()
+    srv = ctx.start_pulse(port=port, extra_args=tls_server_args(ctx, tls_port, auth="no"))
+    size = 16 * 1024 * 1024
+    value = bytes(range(256)) * (size // 256)
+    c = TLSConn(tls_port, tls_context(ctx), timeout=60.0)
+    try:
+        expect_raw(c, ("PING",), b"+PONG\r\n")
+        def status_key(key):
+            with open(f"/proc/{srv.proc.pid}/status") as f:
+                return int(re.search(rf"^{key}:\s+(\d+)", f.read(), re.M)[1]) * 1024
+        base = status_key("VmRSS")
+        try:
+            with open(f"/proc/{srv.proc.pid}/clear_refs", "w") as f:
+                f.write("5")
+        except OSError:
+            pass
+        expect_raw(c, ("SET", "big", value), b"+OK\r\n")
+        ctx.check("set", True)
+        peak = status_key("VmHWM")
+        ctx.check("memory", peak - base <= size * 1.2, f"{(peak - base) / 1048576:.1f} MiB for {size / 1048576:.0f} MiB")
+        raw, _ = c.command("GET", "big")
+        ctx.check("get", raw == reply_bulk(value), f"len={len(raw)}")
+    finally:
+        c.close()
+
+
 @test("tls_certificates", checks=("rsa", "chain", "encrypted_key", "client_encrypted_key"), pulse_only=True, timeout=40)
 def tls_certificates(ctx):
     files = tls_files(ctx)
@@ -8508,17 +9336,11 @@ def tls_fork_children_quiet(ctx):
     expect_raw(tls, ("PING",), b"+PONG\r\n")
 
     def children():
-        out = []
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                fields = open(f"/proc/{entry}/stat").read().rsplit(")", 1)[1].split()
-                if int(fields[1]) == srv.proc.pid:
-                    out.append(int(entry))
-            except (OSError, ValueError, IndexError):
-                continue
-        return out
+        try:
+            with open(f"/proc/{srv.proc.pid}/task/{srv.proc.pid}/children") as f:
+                return [int(x) for x in f.read().split()]
+        except (OSError, ValueError):
+            return []
 
     def run_child(command, reply, check, key):
         stop = threading.Event()
@@ -8529,8 +9351,6 @@ def tls_fork_children_quiet(ctx):
             first = True
             while not stop.is_set():
                 for child in children():
-                    if seen.get(child):
-                        continue
                     try:
                         seen[child] = [os.readlink(f"/proc/{child}/fd/{fd}") for fd in os.listdir(f"/proc/{child}/fd")]
                     except OSError:
@@ -8538,7 +9358,7 @@ def tls_fork_children_quiet(ctx):
                 if first:
                     ready.set()
                     first = False
-                time.sleep(0.001)
+                time.sleep(0.0002)
 
         th = threading.Thread(target=scan)
         th.start()

@@ -1,11 +1,31 @@
 /// RESP2: an incremental request parser and the reply encoders. Nothing here does I/O.
 namespace pulse.resp
 
-/// Most bytes one request may take on the wire, and so the most a client can make us buffer.
-pub const MAX_REQUEST: u64 = 67_108_864
+/// Longest argument a client may send by default, as `proto-max-bulk-len` starts at 512 MiB.
+pub const MAX_BULK: u64 = 536_870_912
 
-/// Most arguments one request may carry.
-pub const MAX_ARGS: u64 = 1_048_576
+/// Input buffers stay below 4 GiB so that `std.bytes.Span` (32-bit offsets and lengths) can hold
+/// every argument. A client that would make its buffer this large is closed without a reply.
+pub const MAX_BUFFER: u64 = 4_294_967_296
+
+/// Whether `have` buffered bytes plus `add` more stay below 4 GiB.
+pub fn buffer_fits(have: u64, add: u64) -> bool {
+    have.saturating_add(add) < MAX_BUFFER
+}
+
+/// How many of `got` received bytes fit after `have` into a buffer below `limit`.
+pub fn clip_read(have: u64, got: u64, limit: u64) -> u64 {
+    if limit == 0u64 || have >= limit - 1u64 { return 0u64 }
+    let room = limit - 1u64 - have
+    if got < room { got } else { room }
+}
+
+/// Largest bulk length the fast parser can read. When `proto-max-bulk-len` is below this, requests
+/// go through the general parser so that its per-argument limit answer is checked there.
+pub const FAST_BULK: u64 = 99_999_999
+
+/// Most arguments one request may carry: Redis takes a multibulk count up to INT_MAX.
+pub const MAX_ARGS: u64 = 2_147_483_647
 
 /// Longest inline request or length line, without its CRLF.
 pub const MAX_LINE: u64 = 65_536
@@ -29,8 +49,8 @@ pub enum Step {
 /// Where parsing stands in a client's buffer. It keeps its place between calls, so bytes already
 /// scanned are never scanned again however the request is split.
 pub struct Parser {
-    /// Most bytes one request may take on the wire.
-    max: u64 = MAX_REQUEST
+    /// Most bytes one bulk argument may take on the wire (`proto-max-bulk-len`).
+    max_bulk: u64 = MAX_BULK
     /// Most arguments one request may carry.
     max_args: u64 = MAX_ARGS
     /// Offset of the current request's first byte.
@@ -46,6 +66,11 @@ pub struct Parser {
 }
 
 pub fn Parser.new() -> Parser { Parser {} }
+
+/// Chooses the parser's bulk limit.
+pub fn Parser.limit_bulk(mut p: Parser, max_bulk: u64) {
+    p.max_bulk = max_bulk
+}
 
 @derive(Copy)
 priv struct Number {
@@ -178,7 +203,7 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
             len = (d0 - 48u32).to_u64() * 10u64 + (d1 - 48u32).to_u64()
             data_start = i + 5u64
             if (w >> 16u32) != 0x0A0Du32 {
-                // Eight digits are enough for any length `max` allows.
+                // Eight digits are as far as this path goes; longer ones are read by `slow_next`.
                 let j: u64 = i + 3u64
                 while j < n && j < i + 9u64 && buf[j] >= 48u8 && buf[j] <= 57u8 {
                     len = len * 10u64 + (buf[j] - 48u8).to_u64()
@@ -197,27 +222,37 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
         i = data_end + 2u64
         k += 1u64
     }
-    if i - start > p.max { return .Miss }
     p.pos = i
     .Done
 }
 
-/// Parses on from `pos`. Empty requests (`*0`, `*-1`, a blank line) are skipped, as Redis does.
-pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
-    if p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
+/// Parses on from `pos` with the server's current bulk limit. Empty requests (`*0`, `*-1`, a
+/// blank line) are skipped, as Redis does.
+pub fn Parser.next_limit(mut p: Parser, buf: [u8], max_bulk: u64) -> Step {
+    if max_bulk >= FAST_BULK && p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
         let pos = p.pos
         if pos < buf.len() && buf[pos] == 42u8 {
             if fast_multibulk(mut p, buf) is .Done { return .Ready }
             p.args.clear()
         }
     }
-    slow_next(mut p, buf, false)
+    slow_next(mut p, buf, false, max_bulk)
+}
+
+/// Parses on from `pos` using the parser's own bulk limit.
+pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
+    p.next_limit(buf, p.max_bulk)
 }
 
 /// `next` for a client that may have to log in first: a `guest` can't make us buffer much.
-@inline(never)
 pub fn Parser.next_for(mut p: Parser, buf: [u8], guest: bool) -> Step {
-    if guest { slow_next(mut p, buf, true) } else { p.next(buf) }
+    p.next_for_limit(buf, guest, p.max_bulk)
+}
+
+/// `next_limit` for a client that may have to log in first.
+@inline(never)
+pub fn Parser.next_for_limit(mut p: Parser, buf: [u8], guest: bool, max_bulk: u64) -> Step {
+    if guest { slow_next(mut p, buf, true, max_bulk) } else { p.next_limit(buf, max_bulk) }
 }
 
 /// Parses the request at `pos` if it is a whole array of at most nine arguments. A quick look for
@@ -227,11 +262,11 @@ pub fn Parser.whole(mut p: Parser, buf: [u8]) -> bool {
 }
 
 @cold
-priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
+priv fn slow_next(mut p: Parser, buf: [u8], guest: bool, max_bulk: u64) -> Step {
     loop {
         if p.left > 0u64 {
             if p.bulk is .Some(len) {
-                let need: u64 = len + 2u64
+                let need: u64 = len.saturating_add(2u64)
                 let avail: u64 = buf.len() - p.pos
                 if avail < need { return .Need }
                 let data_end: u64 = p.pos + len
@@ -256,15 +291,11 @@ priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
                         let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
                             return .Bad("Protocol error: invalid bulk length")
                         }
-                        if guest && !num.neg && num.mag > GUEST_ARG {
-                            return .Bad("Protocol error: unauthenticated bulk length")
-                        }
-                        if num.neg || num.mag > p.max {
+                        if num.neg || num.mag > max_bulk {
                             return .Bad("Protocol error: invalid bulk length")
                         }
-                        let total: u64 = (next - p.start) + num.mag + 2u64
-                        if total > p.max {
-                            return .Bad("Protocol error: request too large")
+                        if guest && !num.neg && num.mag > GUEST_ARG {
+                            return .Bad("Protocol error: unauthenticated bulk length")
                         }
                         p.bulk = .Some(num.mag)
                         p.pos = next
@@ -513,6 +544,13 @@ pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {
         out.push_u16_le(0x0a0d)
     }
     out.push_bytes(data)
+    out.push_u16_le(0x0a0du16)
+}
+
+/// `$len\r\n`, without the data yet (see `Parser` streaming replies).
+pub fn bulk_length(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(36u8)
+    push_dec(mut out, n)
     out.push_u16_le(0x0a0du16)
 }
 
