@@ -239,6 +239,11 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     }
     if done.res == 0 {
         r.eof = true
+        if r.link == 1 {
+            r.dropped = true
+            r.closing = true
+            return
+        }
     } else if done.res < 0 {
         // Out of buffers or cancelled: settle_client receives again if it should.
         if done.res != -ENOBUFS && done.res != -ECANCELED && done.res != -std.os.EINTR && done.res != -std.os.EAGAIN {

@@ -65,6 +65,7 @@ pub struct Peer {
     /// 0 handshake, 1 waiting for snapshot, 2 syncing, 3 online, 255 failed.
     pub state: u8 = 0
     pub ack_offset: i64 = -1
+    pub ack_seq: u64 = 0
     pub last_ack_ms: i64 = 0
     pub connected_ms: i64 = 0
     pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -186,6 +187,7 @@ pub struct State {
     pub failover_deadline_ms: i64 = 0
     pub failover_force: bool = false
     pub failover_target_offset: i64 = 0
+    pub failover_need_ack_seq: u64 = 0
     pub failover_old_replid: str = ""
     pub failover_old_offset: i64 = 0
     pub link: Link = Link {}
@@ -678,6 +680,7 @@ pub fn replconf(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
             if pulse.cmd.parse_int(val) is .Some(off0) {
                 let off = if off0 < 0 { 0 } else { off0 }
                 ctx.repl.peers[at].ack_offset = off
+                ctx.repl.peers[at].ack_seq += 1
                 ctx.repl.peers[at].last_ack_ms = now
                 check_waiters(mut ctx, now)
             }
@@ -2013,6 +2016,7 @@ pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8],
     ctx.repl.failover_deadline_ms = now + ms
     ctx.repl.failover_force = force
     ctx.repl.failover_target_offset = ctx.repl.offset
+    ctx.repl.failover_need_ack_seq = peer.ack_seq
     ctx.repl.failover_old_replid = ctx.repl.replid.clone()
     ctx.repl.failover_old_offset = ctx.repl.offset
     master_stream(mut ctx, b"*3\r\n$8\r\nREPLCONF\r\n$6\r\nGETACK\r\n$1\r\n*\r\n")
@@ -2025,6 +2029,19 @@ pub fn failover_command(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8],
 fn abort_failover(mut ctx: pulse.ctx.Ctx, now: i64, reject: bool) {
     let host = ctx.repl.failover_host.clone()
     let port = ctx.repl.failover_port
+    if ctx.repl.failover_state == 2 && ctx.repl.role == ROLE_REPLICA {
+        let old = ctx.repl.failover_old_replid.clone()
+        ctx.repl.role = ROLE_MASTER
+        ctx.db.replica = false
+        ctx.repl.replid = old
+        ctx.repl.replid2 = zero_replid()
+        ctx.repl.second_offset = -1
+        ctx.repl.link.failover = false
+        ctx.repl.link.configured = false
+        let _ = ctx.config_set(b"replicaof", "")
+        if ctx.repl.link.fd >= 0 || ctx.repl.link.state != 0 { link_set_down(mut ctx, now, 0) }
+        refresh_gates(mut ctx)
+    }
     ctx.repl.failover_state = 0
     ctx.repl.failover_force = false
     ctx.repl.failover_deadline_ms = 0
@@ -2044,7 +2061,8 @@ fn failover_tend(mut ctx: pulse.ctx.Ctx, now: i64) {
         abort_failover(mut ctx, now, true)
         return
     }
-    let acked = ctx.repl.peers[pi.to_u64()].ack_offset >= ctx.repl.failover_target_offset
+    let p = ctx.repl.peers[pi.to_u64()]
+    let acked = p.ack_seq > ctx.repl.failover_need_ack_seq && p.ack_offset >= ctx.repl.failover_target_offset
     let expired = now >= ctx.repl.failover_deadline_ms
     if acked || expired && ctx.repl.failover_force {
         // Demote this master to a replica of the target and hand off with PSYNC ... FAILOVER.
