@@ -1130,7 +1130,9 @@ fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let dangling: Vec<pulse.stream.Id> = []
     if do_log {
         for di in 0..ids.len() {
-            if !ctx.db.streams.at[f.id].contains(ids[di]) { dangling.push(ids[di]) }
+            if !ctx.db.streams.at[f.id].contains(ids[di]) && ctx.db.streams.at[f.id].group_pending_has(g, ids[di]) {
+                dangling.push(ids[di])
+            }
         }
     }
     let eff_now = use_time(ctx, now)
@@ -1165,10 +1167,10 @@ fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                 log_claim_line(mut ctx, k, g, c, lines[li].id, lines[li].dt, lines[li].count, after_last)
             }
         } else {
-            if new_consumer { log_createconsumer(mut ctx, k, g, c) }
             if after_last != before_last {
-                log_claim_line(mut ctx, k, g, c, pulse.stream.Id.max(), now, 1i64, after_last)
+                log_setid(mut ctx, k, g, after_last, ctx.db.streams.at[f.id].group_entries_read(g))
             }
+            if new_consumer { log_createconsumer(mut ctx, k, g, c) }
         }
         if dangling.len() > 0 { log_xack(mut ctx, k, g, dangling.view_of()) }
     }
@@ -1584,7 +1586,7 @@ fn cmd_xreadgroup(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             ctx.wake_claimers(k)
         }
         if !logging { continue }
-        for l in lines { log_claim_line(mut ctx, k, group, consumer, l.id, l.dt, l.count, new_last) }
+        for l in lines { log_claim_line(mut ctx, k, group, consumer, l.id, l.dt, l.count, last) }
         if new_consumer && lines.len() == 0u64 { log_createconsumer(mut ctx, k, group, consumer) }
         if new_last != last || new_read != read { log_setid(mut ctx, k, group, new_last, new_read) }
     }
